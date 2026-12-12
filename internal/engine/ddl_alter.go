@@ -156,10 +156,12 @@ func (s *Session) alterOne(ctx context.Context, tx *txState, t *txTable, op sql.
 		}
 		nm := m.Clone()
 		nm.Name = newName
+		old := t.name
 		tx.drop(t)
 		if _, err := tx.create(ctx, nm, false); err != nil {
 			return "", err
 		}
+		tx.secMaybe(func(sec *catalog.Security) { sec.RenameObject("table", old, newName) })
 		return newName, nil
 
 	case sql.AlterAddColumn:

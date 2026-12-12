@@ -260,6 +260,8 @@ func (p *parser) statement() (Stmt, error) {
 			return nil, err
 		}
 		return &Explain{Stmt: s, Analyze: an}, nil
+	case nativeSecurity(p.word(), strings.ToLower(p.peekN(1).text), strings.ToLower(p.peekN(2).text)):
+		return p.securityStmt()
 	case p.acceptKw("create"):
 		return p.create()
 	case p.acceptKw("drop"):

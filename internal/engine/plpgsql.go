@@ -184,6 +184,12 @@ func (s *Session) call(ctx context.Context, st *sql.Call) (*types.Result, error)
 	s.callCanTx = canTx
 	defer func() { s.callDepth--; s.callCanTx = savedCan }()
 
+	if def.SecurityDefiner {
+		// run with the owner's privileges
+		saved := s.user
+		s.user = res.userName(def.OwnerID)
+		defer func() { s.user = saved }()
+	}
 	p := &plExec{s: s, ctx: ctx, names: map[string]int{}, canTx: canTx, proc: def.Name}
 	out, err := p.run(fn, def, args)
 	if err != nil {

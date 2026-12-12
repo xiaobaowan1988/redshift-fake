@@ -74,6 +74,7 @@ type QueryInfo struct {
 	Error     string
 	Started   time.Time
 	PlanText  string
+	User      string // the session user that ran it
 }
 
 // New creates an engine.
@@ -152,6 +153,15 @@ type Session struct {
 	// stored procedures; otherwise they are kept in Notices.
 	OnNotice func(level, msg string)
 	Notices  []string
+	// user is the logged-in user ("" = the bootstrap superuser).
+	user string
+	// login is the user the session logged in as; loginSuper marks a
+	// superuser login (SET SESSION AUTHORIZATION is allowed).
+	login      string
+	loginSuper bool
+	// pendingSets are set_config calls of the running statement, applied
+	// once it succeeds (a statement is planned more than once).
+	pendingSets []pendingSet
 	// stored procedure state: call nesting, and whether COMMIT is allowed
 	callDepth int
 	callCanTx bool
@@ -223,6 +233,12 @@ func msg(format string, args ...any) *types.Result {
 }
 
 func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) {
+	r, err := s.execStmt(ctx, st)
+	s.applyPendingSets(err == nil)
+	return r, err
+}
+
+func (s *Session) execStmt(ctx context.Context, st sql.Stmt) (*types.Result, error) {
 	if s.tx != nil && s.tx.failed {
 		switch st.(type) {
 		case *sql.Rollback, *sql.Commit:
@@ -230,10 +246,23 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 			return nil, errors.New("current transaction is aborted, commands ignored until end of transaction block")
 		}
 	}
+	if err := s.authorize(ctx, st); err != nil {
+		return nil, err
+	}
 	switch st := st.(type) {
 	case *sql.Select:
 		r, _, err := s.query(ctx, st, false)
 		return r, err
+	case *sql.UserStmt:
+		return s.userStmt(ctx, st)
+	case *sql.GrantStmt:
+		return s.grant(ctx, st)
+	case *sql.DefaultPrivsStmt:
+		return s.defaultPrivs(ctx, st)
+	case *sql.AlterOwner:
+		return s.alterOwner(ctx, st)
+	case *sql.SessionAuth:
+		return s.sessionAuth(ctx, st)
 	case *sql.Explain:
 		return s.explain(ctx, st)
 	case *sql.CreateTable:
@@ -414,7 +443,7 @@ func (s *Session) query(ctx context.Context, sel *sql.Select, explainOnly bool) 
 		}
 	}
 	start := time.Now()
-	qi := &QueryInfo{ID: s.e.newQueryID(), SQL: sel.Text, Started: start}
+	qi := &QueryInfo{ID: s.e.newQueryID(), SQL: sel.Text, Started: start, User: s.User()}
 	defer func() {
 		qi.Elapsed = time.Since(start)
 		s.Last = qi
@@ -470,7 +499,8 @@ func (s *Session) query(ctx context.Context, sel *sql.Select, explainOnly bool) 
 // changes between executions (its result must not be cached).
 func volatileSQL(text string) bool {
 	t := strings.ToLower(text)
-	for _, f := range []string{"getdate", "sysdate", "now(", "current_date", "current_timestamp", "localtimestamp", "random(", "timeofday"} {
+	for _, f := range []string{"getdate", "sysdate", "now(", "current_date", "current_timestamp", "localtimestamp", "random(", "timeofday",
+		"set_config", "current_setting", "slice_num"} {
 		if strings.Contains(t, f) {
 			return true
 		}
@@ -565,7 +595,7 @@ type inSubqueryKey struct{}
 // scalarSubquery evaluates an uncorrelated scalar subquery for the planner
 // (in the calling query's snapshot).
 func (s *Session) scalarSubquery(ctx context.Context, res *txView, sub *sql.Select) (types.Value, error) {
-	qi := &QueryInfo{ID: s.e.newQueryID(), SQL: sub.Text}
+	qi := &QueryInfo{ID: s.e.newQueryID(), SQL: sub.Text, User: s.User()}
 	// The enclosing query already holds a WLM slot.
 	r, err := s.runOnce(context.WithValue(ctx, inSubqueryKey{}, true), res, sub, qi, false)
 	if err != nil {
@@ -796,5 +826,9 @@ func cacheKey(ctx context.Context, res *txView, sel *sql.Select) (string, error)
 		}
 	}
 	sort.Strings(parts)
+	// session-dependent values (CURRENT_USER, current_schema, privileges)
+	if res.s != nil {
+		parts = append(parts, "user="+res.s.User(), "path="+res.s.Params["search_path"])
+	}
 	return strings.Join(strings.Fields(sel.Text), " ") + "|" + strings.Join(parts, ","), nil
 }

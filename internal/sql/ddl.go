@@ -82,9 +82,11 @@ type CreateFunction struct {
 	// plpythonu. ArgNames and ArgModes (in, out, inout) are the declared
 	// parameters.
 	Procedure bool
-	Language  string
-	ArgNames  []string
-	ArgModes  []string
+	// SecurityDefiner is SECURITY DEFINER (run as the owner).
+	SecurityDefiner bool
+	Language        string
+	ArgNames        []string
+	ArgModes        []string
 }
 
 // Call is CALL procedure(args).
@@ -113,6 +115,11 @@ func (t *translator) alterTable(a *pg.AlterTableStmt) (Stmt, error) {
 	case pg.ObjectType_OBJECT_TABLE, pg.ObjectType_OBJECT_VIEW, pg.ObjectType_OBJECT_MATVIEW, pg.ObjectType_OBJECT_FOREIGN_TABLE:
 	default:
 		return &Noop{What: "ALTER " + strings.TrimPrefix(a.Objtype.String(), "OBJECT_")}, nil
+	}
+	if len(a.Cmds) == 1 {
+		if cmd := a.Cmds[0].GetAlterTableCmd(); cmd != nil && cmd.Subtype == pg.AlterTableType_AT_ChangeOwner && cmd.Newowner != nil {
+			return &AlterOwner{Kind: "table", Name: at.Name, Owner: roleName(cmd.Newowner)}, nil
+		}
 	}
 	for _, c := range a.Cmds {
 		cmd := c.GetAlterTableCmd()
@@ -252,6 +259,8 @@ func (t *translator) createFunction(f *pg.CreateFunctionStmt) (Stmt, error) {
 			lang = strings.ToLower(constText(d.Arg))
 		case "volatility":
 			cf.Volatile = strings.ToLower(constText(d.Arg))
+		case "security":
+			cf.SecurityDefiner = constText(d.Arg) == "true"
 		}
 	}
 	cf.Language = lang
@@ -368,6 +377,26 @@ func (t *translator) ddlStmt(n *pg.Node) (Stmt, bool, error) {
 	case *pg.Node_DropdbStmt:
 		return &Noop{What: "DROP DATABASE"}, true, nil
 	case *pg.Node_AlterOwnerStmt:
+		a := x.AlterOwnerStmt
+		owner := roleName(a.Newowner)
+		switch a.ObjectType {
+		case pg.ObjectType_OBJECT_TABLE, pg.ObjectType_OBJECT_VIEW, pg.ObjectType_OBJECT_MATVIEW:
+			if a.Relation != nil {
+				return &AlterOwner{Kind: "table", Name: rangeVarName(a.Relation), Owner: owner}, true, nil
+			}
+		case pg.ObjectType_OBJECT_SCHEMA:
+			return &AlterOwner{Kind: "schema", Name: strings.ToLower(constText(a.Object)), Owner: owner}, true, nil
+		case pg.ObjectType_OBJECT_DATABASE:
+			return &AlterOwner{Kind: "database", Name: strings.ToLower(constText(a.Object)), Owner: owner}, true, nil
+		case pg.ObjectType_OBJECT_FUNCTION, pg.ObjectType_OBJECT_PROCEDURE:
+			if ow := a.Object.GetObjectWithArgs(); ow != nil {
+				kind := "function"
+				if a.ObjectType == pg.ObjectType_OBJECT_PROCEDURE {
+					kind = "procedure"
+				}
+				return &AlterOwner{Kind: kind, Name: qualName(strList(ow.Objname)) + "/" + fmt.Sprint(len(ow.Objargs)), Owner: owner}, true, nil
+			}
+		}
 		return &Noop{What: "ALTER OWNER"}, true, nil
 	case *pg.Node_LockStmt:
 		return &Noop{What: "LOCK TABLE"}, true, nil
@@ -513,4 +542,21 @@ func (t *translator) merge(m *pg.MergeStmt) (Stmt, error) {
 		}
 	}
 	return out, nil
+}
+
+// roleName is the name a RoleSpec designates (CURRENT_USER / SESSION_USER
+// are resolved by the engine).
+func roleName(r *pg.RoleSpec) string {
+	if r == nil {
+		return ""
+	}
+	switch r.Roletype {
+	case pg.RoleSpecType_ROLESPEC_CURRENT_USER, pg.RoleSpecType_ROLESPEC_CURRENT_ROLE:
+		return "current_user"
+	case pg.RoleSpecType_ROLESPEC_SESSION_USER:
+		return "session_user"
+	case pg.RoleSpecType_ROLESPEC_PUBLIC:
+		return "public"
+	}
+	return r.Rolename
 }

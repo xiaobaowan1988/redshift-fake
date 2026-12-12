@@ -30,7 +30,7 @@ func (b *builder) colStats(id int) *catalog.ColStats {
 		return nil
 	}
 	m := c.owner.rels[c.rel].m
-	if m == nil || m.Stats == nil {
+	if m == nil || m.Stats == nil || c.col >= len(m.Schema.Cols) {
 		return nil
 	}
 	return m.Stats.Cols[m.Schema.Cols[c.col].Name]

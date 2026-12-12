@@ -1084,6 +1084,14 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 			return &expr.Expr{Kind: expr.KUnary, Op: expr.IsNotNull, T: types.Bool, Args: []*expr.Expr{a}}, nil
 		}
 	case sql.NFunc:
+		if n.Name == "slice_num" && len(args) == 0 {
+			return b.sliceNum(), nil
+		}
+		if se, ok := b.res.(SessionFuncs); ok {
+			if e, handled, err := se.SessionFunc(n.Name, args); handled || err != nil {
+				return e, err
+			}
+		}
 		if n.Name == "nvl" {
 			n.Name = "coalesce"
 		}
@@ -1345,6 +1353,11 @@ func (b *builder) scanNode(ri int) *Node {
 	}
 	n := &Node{Kind: KScan, Table: r.table, ManifestKey: r.key, ScanCols: cols, External: r.m.External, Limit: -1, Shared: r.m.ReadOnly}
 	for _, c := range cols {
+		if c == SliceCol {
+			n.Out = append(n.Out, types.Column{Name: "slice_num", Type: types.Int64})
+			n.OutIDs = append(n.OutIDs, r.ids[c])
+			continue
+		}
 		n.Out = append(n.Out, types.Column{Name: r.m.Schema.Cols[c].Name, Type: r.m.Schema.Cols[c].Type})
 		n.OutIDs = append(n.OutIDs, r.ids[c])
 	}

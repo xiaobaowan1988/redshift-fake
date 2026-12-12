@@ -56,7 +56,7 @@ func (s *Session) createMV(ctx context.Context, st *sql.CreateMaterializedView) 
 		}
 		m := &catalog.Manifest{Name: st.Name, Schema: types.Schema{Cols: uniqueNames(cols)}, DistStyle: catalog.DistEven,
 			MV: &catalog.MVDef{SQL: st.Query.Text, Bases: bases}}
-		if _, err := tx.create(ctx, m, false); err != nil {
+		if err := tx.createNew(ctx, m); err != nil {
 			return nil, err
 		}
 		files, err := s.e.Cat.WriteFiles(m, batches, s.e.writeOpts())

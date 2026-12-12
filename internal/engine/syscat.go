@@ -705,6 +705,9 @@ func init() {
 			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
 				var out [][]types.Value
 				for _, q := range c.s.e.History() {
+					if !c.seesAllLogs() && q.User != c.s.User() {
+						continue // users see their own queries
+					}
 					aborted := int64(0)
 					if q.Error != "" {
 						aborted = 1
@@ -714,7 +717,11 @@ func init() {
 					if label == "" {
 						label = "default"
 					}
-					out = append(out, []types.Value{i(100), s(q.ID), s(label), i(1), s(expr.CurrentDatabase), s(truncate(q.SQL, 4000)),
+					uid := c.res.userID(q.User)
+					if uid == 0 {
+						uid = catalog.BootstrapID
+					}
+					out = append(out, []types.Value{i(uid), s(q.ID), s(label), i(1), s(expr.CurrentDatabase), s(truncate(q.SQL, 4000)),
 						types.TimestampValue(start), types.TimestampValue(start + q.Elapsed.Microseconds()), i(aborted),
 						i(q.Elapsed.Microseconds()), i(int64(q.Rows)), b(q.CacheHit), s(q.Queue)})
 				}

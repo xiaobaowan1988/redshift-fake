@@ -237,7 +237,25 @@ func init() {
 			x, y := m1*30*types.MicrosPerDay+u1, m2*30*types.MicrosPerDay+u2
 			return int64(types.CmpInt(x, y))
 		})},
-		"slice_num":           {max: 0, typ: fixed(types.Int64), eval: intFn(func([]types.Value) int64 { return 0 })},
+		// rsf_lookup(json object, key, on_missing): CURRENT_SETTING with a
+		// computed parameter name, over the session's parameters.
+		"rsf_lookup": {min: 3, max: 3, typ: fixed(types.String), eval: func(_ *Expr, a []types.Value) types.Value {
+			if a[1].Null {
+				return types.NullValue(types.String)
+			}
+			var m map[string]string
+			json.Unmarshal([]byte(a[0].String()), &m)
+			if v, ok := m[strings.ToLower(a[1].String())]; ok {
+				return types.StringValue(v)
+			}
+			switch a[2].String() {
+			case "null":
+				return types.NullValue(types.String)
+			case "uid":
+				return types.StringValue("unknown (UID = " + a[1].String() + ")")
+			}
+			panic(RuntimeError("unrecognized configuration parameter \"" + a[1].String() + "\""))
+		}},
 		"current_aws_account": {max: 0, typ: fixed(types.String), eval: strFn(func([]types.Value) string { return AWSAccount })},
 	}
 	for k, v := range more {

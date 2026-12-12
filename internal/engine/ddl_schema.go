@@ -132,6 +132,14 @@ func (s *Session) createSchema(ctx context.Context, st *sql.CreateSchema) (*type
 			tx.schemas = map[string]bool{}
 		}
 		tx.schemas[name] = true
+		if id := tx.view().userID(tx.user); tx.user != "" && tx.user != BootstrapUser && id != 0 {
+			if err := tx.secMutate(func(sec *catalog.Security) error {
+				sec.Owners[catalog.ObjectKey("schema", name)] = id
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
 		tx.meta = append(tx.meta, func(c *catalog.Catalog) error {
 			if c.Schemas[name] {
 				return fmt.Errorf("schema %q already exists", name)
@@ -177,11 +185,23 @@ func (s *Session) dropSchemas(ctx context.Context, st *sql.Drop) (*types.Result,
 					return nil, err
 				}
 				tx.drop(t)
+				dropped := t.name
+				tx.secMaybe(func(sec *catalog.Security) { sec.DropObject("table", dropped) })
 			}
 			if tx.schemas == nil {
 				tx.schemas = map[string]bool{}
 			}
 			tx.schemas[name] = false
+			tx.secMaybe(func(sec *catalog.Security) {
+				sec.DropObject("schema", name)
+				out := sec.DefaultPrivs[:0]
+				for _, d := range sec.DefaultPrivs {
+					if d.Schema != name {
+						out = append(out, d)
+					}
+				}
+				sec.DefaultPrivs = out
+			})
 			tx.meta = append(tx.meta, func(c *catalog.Catalog) error {
 				delete(c.Schemas, name)
 				delete(c.ExternalSchemas, name)
@@ -260,7 +280,7 @@ func (v *txView) funcKeys(name string, procs bool) []string {
 
 func (s *Session) createFunction(ctx context.Context, st *sql.CreateFunction) (*types.Result, error) {
 	def := &catalog.FuncDef{Name: st.Name, ArgTypes: st.ArgTypes, Ret: st.Ret, Volatile: st.Volatile,
-		ArgNames: st.ArgNames, ArgModes: st.ArgModes, Procedure: st.Procedure}
+		ArgNames: st.ArgNames, ArgModes: st.ArgModes, Procedure: st.Procedure, SecurityDefiner: st.SecurityDefiner}
 	key := catalog.FuncKey(st.Name, len(st.ArgTypes))
 	what := "FUNCTION"
 	switch {
@@ -290,8 +310,23 @@ func (s *Session) createFunction(ctx context.Context, st *sql.CreateFunction) (*
 		def.Body = body
 	}
 	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
-		if !st.Replace && tx.view().funcByKey(key) != nil {
+		prev := tx.view().funcByKey(key)
+		if !st.Replace && prev != nil {
 			return nil, fmt.Errorf("%s %s already exists with the same argument types", strings.ToLower(what), st.Name)
+		}
+		if prev != nil {
+			def.OwnerID = prev.OwnerID // OR REPLACE keeps the owner and privileges
+		} else {
+			if id := tx.view().userID(tx.user); tx.user != BootstrapUser && id != catalog.BootstrapID {
+				def.OwnerID = id
+			}
+			kind := "function"
+			if st.Procedure {
+				kind = "procedure"
+			}
+			if err := tx.applyDefaultPrivs(kind, strings.TrimPrefix(key, "proc:"), "public", tx.user); err != nil {
+				return nil, err
+			}
 		}
 		if tx.funcs == nil {
 			tx.funcs = map[string]*catalog.FuncDef{}
@@ -354,6 +389,11 @@ func (s *Session) dropFunctions(ctx context.Context, st *sql.Drop) (*types.Resul
 			}
 			tx.funcs[key] = nil
 			k := key
+			kind := "function"
+			if procs {
+				kind = "procedure"
+			}
+			tx.secMaybe(func(sec *catalog.Security) { sec.DropObject(kind, strings.TrimPrefix(k, "proc:")) })
 			tx.meta = append(tx.meta, func(c *catalog.Catalog) error {
 				delete(c.Functions, k)
 				return nil
@@ -395,6 +435,14 @@ func (s *Session) renameSchema(ctx context.Context, st *sql.RenameSchema) (*type
 			}
 		}
 		tx.schemas[old] = false
+		tx.secMaybe(func(sec *catalog.Security) {
+			sec.RenameObject("schema", old, nw)
+			for i := range sec.DefaultPrivs {
+				if sec.DefaultPrivs[i].Schema == old {
+					sec.DefaultPrivs[i].Schema = nw
+				}
+			}
+		})
 		tx.meta = append(tx.meta, func(c *catalog.Catalog) error {
 			if !c.Schemas[old] {
 				return fmt.Errorf("schema %q does not exist", old)

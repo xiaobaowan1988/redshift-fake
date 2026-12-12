@@ -676,3 +676,109 @@ func (s *Select) Tables() []string {
 	visit(s)
 	return out
 }
+
+// Nodes returns every expression node of the query, its subqueries and
+// derived tables.
+func (s *Select) Nodes() []*Node {
+	var out []*Node
+	var visit func(*Select)
+	node := func(n *Node) {
+		n.Walk(func(x *Node) {
+			out = append(out, x)
+			if x.Sub != nil {
+				visit(x.Sub)
+			}
+		})
+	}
+	visit = func(s *Select) {
+		if s == nil {
+			return
+		}
+		if s.SetOp != nil {
+			visit(s.SetOp.Left)
+			visit(s.SetOp.Right)
+		}
+		for _, it := range s.Items {
+			node(it.Expr)
+		}
+		for _, f := range s.From {
+			visit(f.Sub)
+			node(f.On)
+		}
+		node(s.Where)
+		node(s.Having)
+		for _, g := range s.GroupBy {
+			node(g)
+		}
+		for _, o := range s.OrderBy {
+			node(o.Expr)
+		}
+		for _, r := range s.Recursive {
+			visit(r.Anchor)
+			visit(r.Step)
+		}
+	}
+	visit(s)
+	return out
+}
+
+// ColumnsOf conservatively lists the columns of table the query may read:
+// columns referenced through an alias of the table, unqualified names the
+// table has, and all columns for * or alias.*. columnsOf returns a table's
+// columns.
+func (s *Select) ColumnsOf(table, rel string, columnsOf func(string) []string) []string {
+	all := columnsOf(table)
+	has := map[string]bool{}
+	for _, c := range all {
+		has[c] = true
+	}
+	aliases := map[string]bool{table: true, rel: true}
+	var visit func(*Select)
+	var stars bool
+	used := map[string]bool{}
+	visit = func(s *Select) {
+		if s == nil {
+			return
+		}
+		if s.SetOp != nil {
+			visit(s.SetOp.Left)
+			visit(s.SetOp.Right)
+		}
+		for _, f := range s.From {
+			if f.Sub != nil {
+				visit(f.Sub)
+			} else if f.Table == table && f.Alias != "" {
+				aliases[f.Alias] = true
+			}
+		}
+		for _, it := range s.Items {
+			if it.Star && (it.StarTable == "" || aliases[it.StarTable]) {
+				stars = true
+			}
+		}
+	}
+	visit(s)
+	for _, n := range s.Nodes() {
+		if n.Kind != NCol {
+			continue
+		}
+		name := n.Name
+		if i := strings.IndexByte(name, '.'); i >= 0 && n.Table == "" {
+			// SUPER navigation: first part is the column
+			name = name[:i]
+		}
+		if (n.Table == "" || aliases[n.Table]) && has[name] {
+			used[name] = true
+		}
+	}
+	if stars {
+		return all
+	}
+	var out []string
+	for _, c := range all {
+		if used[c] {
+			out = append(out, c)
+		}
+	}
+	return out
+}

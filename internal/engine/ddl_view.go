@@ -24,10 +24,12 @@ func (s *Session) createView(ctx context.Context, st *sql.CreateView) (*types.Re
 			return nil, err
 		}
 		st.Name = name
+		replaced, prevOwner := false, int64(0)
 		if t, err := tx.table(ctx, st.Name); err == nil {
 			if !st.Replace || t.m.View == nil {
 				return nil, fmt.Errorf("%w: %s", catalog.ErrExists, st.Name)
 			}
+			replaced, prevOwner = true, t.m.OwnerID
 			tx.drop(t)
 		}
 		root, _, err := plan.BuildSelect(ctx, tx.view(), st.Query, plan.Options{Workers: 1})
@@ -49,7 +51,14 @@ func (s *Session) createView(ctx context.Context, st *sql.CreateView) (*types.Re
 		}
 		m := &catalog.Manifest{Name: st.Name, Schema: types.Schema{Cols: uniqueNames(cols)}, DistStyle: catalog.DistEven,
 			View: &catalog.ViewDef{SQL: st.Query.Text, Cols: st.Cols}}
-		if _, err := tx.create(ctx, m, false); err != nil {
+		if replaced {
+			m.OwnerID = prevOwner // CREATE OR REPLACE keeps the owner and privileges
+			if _, err := tx.create(ctx, m, false); err != nil {
+				return nil, err
+			}
+			return msg("CREATE VIEW"), nil
+		}
+		if err := tx.createNew(ctx, m); err != nil {
 			return nil, err
 		}
 		return msg("CREATE VIEW"), nil

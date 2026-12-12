@@ -163,6 +163,8 @@ type Manifest struct {
 	// like Redshift, only NOT NULL is enforced.
 	Constraints *Constraints `json:"constraints,omitempty"`
 	Temp        bool         `json:"temp,omitempty"`
+	// OwnerID is the usesysid of the owner (0: the bootstrap superuser).
+	OwnerID int64 `json:"owner_id,omitempty"`
 	// Comment and ColComments are set by COMMENT ON.
 	Comment     string            `json:"comment,omitempty"`
 	ColComments map[string]string `json:"col_comments,omitempty"`
@@ -235,7 +237,9 @@ type Catalog struct {
 	ExternalSchemas map[string]ExternalSchema `json:"external_schemas,omitempty"`
 	// Functions are scalar SQL UDFs, keyed by "name/arity".
 	Functions map[string]*FuncDef `json:"functions,omitempty"`
-	Seq       int64               `json:"seq"`
+	// Security: users, groups, roles, object owners and privileges.
+	Security *Security `json:"security,omitempty"`
+	Seq      int64     `json:"seq"`
 }
 
 // ExternalSchema is the source of an external schema.
@@ -256,6 +260,10 @@ type FuncDef struct {
 	Procedure bool     `json:"procedure,omitempty"`
 	ArgNames  []string `json:"arg_names,omitempty"`
 	ArgModes  []string `json:"arg_modes,omitempty"`
+	// OwnerID is the owner's usesysid (0: the bootstrap superuser);
+	// SecurityDefiner runs a procedure with its owner's privileges.
+	OwnerID         int64 `json:"owner_id,omitempty"`
+	SecurityDefiner bool  `json:"security_definer,omitempty"`
 }
 
 // ProcKey is the Functions key of a procedure with n IN / INOUT

@@ -2,6 +2,8 @@ package pgwire
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -491,4 +493,78 @@ func TestProcedureNotices(t *testing.T) {
 	if len(notices) != 1 || notices[0] != "NOTICE squared 7" {
 		t.Fatalf("notices: %v", notices)
 	}
+}
+
+// TestCatalogUserLogin logs in as users created with CREATE USER.
+func TestCatalogUserLogin(t *testing.T) {
+	for _, m := range []AuthMethod{AuthTrust, AuthPassword, AuthMD5, AuthSCRAM} {
+		t.Run(string(m), func(t *testing.T) {
+			_, addr := startServer(t, m, map[string]string{"admin": "Admin123"})
+			ctx := context.Background()
+			adm, err := pgx.Connect(ctx, connString(addr, "admin", "Admin123"))
+			if err != nil {
+				t.Fatalf("admin: %v", err)
+			}
+			defer adm.Close(ctx)
+			for _, q := range []string{
+				`create user dana password 'Dana1234' connection limit 1`,
+				`create user old password 'Old12345' valid until '2001-01-01'`,
+				`create user nopw password disable`,
+				`alter user dana set datestyle to 'ISO, DMY'`,
+			} {
+				if _, err := adm.Exec(ctx, q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			c, err := pgx.Connect(ctx, connString(addr, "dana", "Dana1234"))
+			if err != nil {
+				t.Fatalf("dana: %v", err)
+			}
+			var u, ds string
+			if err := c.QueryRow(ctx, "select current_user, current_setting('datestyle')").Scan(&u, &ds); err != nil {
+				t.Fatal(err)
+			}
+			if u != "dana" || ds != "ISO, DMY" {
+				t.Errorf("current_user %q, datestyle %q", u, ds)
+			}
+			var pe *pgconn.PgError
+			// CONNECTION LIMIT 1
+			if _, err := pgx.Connect(ctx, connString(addr, "dana", "Dana1234")); !errors.As(err, &pe) || pe.Code != "53300" {
+				t.Errorf("second connection: %v", err)
+			}
+			c.Close(ctx)
+			if _, err := pgx.Connect(ctx, connString(addr, "nobody", "x")); err == nil {
+				t.Error("unknown user logged in")
+			}
+			if m == AuthTrust {
+				return
+			}
+			if _, err := pgx.Connect(ctx, connString(addr, "dana", "wrong")); !errors.As(err, &pe) || pe.Code != "28P01" {
+				t.Errorf("wrong password: %v", err)
+			}
+			if _, err := pgx.Connect(ctx, connString(addr, "old", "Old12345")); err == nil {
+				t.Error("expired user logged in")
+			}
+			if _, err := pgx.Connect(ctx, connString(addr, "nopw", "")); err == nil {
+				t.Error("user with a disabled password logged in")
+			}
+			// md5 hashes given to CREATE USER work for md5 and cleartext
+			if _, err := adm.Exec(ctx, `alter user dana password 'md5`+md5hex("Other123dana")+`'`); err != nil {
+				t.Fatal(err)
+			}
+			if m == AuthSCRAM {
+				return // no SCRAM verifier can be derived from an md5 hash
+			}
+			c2, err := pgx.Connect(ctx, connString(addr, "dana", "Other123"))
+			if err != nil {
+				t.Fatalf("md5-hashed password: %v", err)
+			}
+			c2.Close(ctx)
+		})
+	}
+}
+
+func md5hex(s string) string {
+	h := md5.Sum([]byte(s))
+	return hex.EncodeToString(h[:])
 }

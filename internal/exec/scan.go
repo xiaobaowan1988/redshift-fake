@@ -19,6 +19,7 @@ type scanFile struct {
 	dv      string
 	rows    int64
 	deleted []int64 // lake files: deleted row positions
+	bucket  int     // slice that stores the file (SLICE_NUM())
 	ids     []int   // lake files: field ids of the table columns
 }
 
@@ -59,7 +60,7 @@ func TableFiles(env *Env, m *catalog.Manifest) ([]scanFile, error) {
 	}
 	out := make([]scanFile, len(m.Files))
 	for i, f := range m.Files {
-		out[i] = scanFile{key: f.Key, format: f.Format, dv: f.DV, rows: f.Rows}
+		out[i] = scanFile{key: f.Key, format: f.Format, dv: f.DV, rows: f.Rows, bucket: f.Bucket}
 	}
 	return out, nil
 }
@@ -77,9 +78,10 @@ type scanSource struct {
 func newScanSource(env *Env, n *plan.Node) *scanSource { return &scanSource{env: env, n: n} }
 
 type openFile struct {
-	r   format.FileReader
-	dv  *catalog.DeletionVector
-	rgs []int // row offset of each rowgroup within the file
+	r      format.FileReader
+	dv     *catalog.DeletionVector
+	rgs    []int // row offset of each rowgroup within the file
+	bucket int
 }
 
 func (s *scanSource) morsels(env *Env) ([]morsel, error) {
@@ -113,7 +115,7 @@ func (s *scanSource) morsels(env *Env) ([]morsel, error) {
 				errs[i] = err
 				return
 			}
-			of := &openFile{r: r}
+			of := &openFile{r: r, bucket: f.bucket}
 			if f.dv != "" {
 				if of.dv, err = env.Catalog.LoadDV(catalog.DataFile{DV: f.dv}); err != nil {
 					errs[i] = err
@@ -147,7 +149,7 @@ func (s *scanSource) morsels(env *Env) ([]morsel, error) {
 
 	var simple []simplePred
 	for _, c := range expr.Conjuncts(s.n.Filter) {
-		if col, op, val, ok := expr.SimpleCompare(c); ok {
+		if col, op, val, ok := expr.SimpleCompare(c); ok && s.n.ScanCols[col] != plan.SliceCol {
 			simple = append(simple, simplePred{col: s.n.ScanCols[col], op: op, val: val})
 		}
 	}
@@ -236,6 +238,10 @@ func (s *scanSource) scanRowGroup(env *Env, of *openFile, rg int, emit func(*vec
 	cols := make([]*vector.Vector, len(s.n.ScanCols))
 	load := func(pos int) error {
 		if cols[pos] != nil {
+			return nil
+		}
+		if s.n.ScanCols[pos] == plan.SliceCol {
+			cols[pos] = vector.Const(types.IntValue(int64(of.bucket)), n)
 			return nil
 		}
 		v, err := of.r.ReadColumn(rg, s.n.ScanCols[pos])

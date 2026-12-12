@@ -110,6 +110,20 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// connsOf counts the authenticated connections of user, including the
+// one being opened.
+func (s *Server) connsOf(user string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 1
+	for _, c := range s.conns {
+		if c.user == user {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Server) logf(format string, args ...any) {
 	if s.Logf != nil {
 		s.Logf(format, args...)
@@ -123,6 +137,7 @@ type conn struct {
 	r      reader
 	w      writer
 	sess   *engine.Session
+	user   string // set once authenticated
 	id     int32
 	secret int32
 

@@ -39,7 +39,7 @@ func TestRedshiftValues2(t *testing.T) {
 		{`select json_serialize(array_distinct(array(1, 1, 2))), json_serialize(array_union(array(1), array(2, 1))), json_serialize(array_intersection(array(1, 2), array(2, 3))), json_serialize(array_except(array(1, 2), array(2)))`, "[1,2],[1,2],[2],[1]"},
 		{`select arrays_overlap(array(1, 2), array(2)), json_serialize(array_sort(array(3, 1, 2))), json_serialize(array_sort(array(3, 1, 2), true))`, "true,[1,2,3],[3,2,1]"},
 		{`select json_serialize(object_transform(json_parse('{"a":1,"b":{"c":2,"d":3}}') keep '"b"."c"' set '"e"', 5))`, `{"b":{"c":2},"e":5}`},
-		{`select current_setting('search_path'), set_config('search_path', 'public', false), slice_num(), current_aws_account()`, "$user, public,public,0,123456789012"},
+		{`select current_setting('search_path'), set_config('search_path', 'public', false), slice_num(), current_aws_account()`, "$user, public,public,NULL,123456789012"},
 		{`select table_name, table_type from svv_all_tables where schema_name = 's2'`, "vv,VIEW"},
 		{`select schema_name, schema_type, source_database from svv_all_schemas where schema_name in ('ext1', 's2') order by 1`, "ext1,external,spectrum;s2,local,NULL"},
 		{`select schemaname, databasename from svv_external_schemas`, "ext1,spectrum"},

@@ -29,6 +29,14 @@ type txState struct {
 	schemas map[string]bool
 	funcs   map[string]*catalog.FuncDef
 	meta    []func(*catalog.Catalog) error
+	// explicit is set for a BEGIN ... COMMIT block; localSaved holds the
+	// values set_config(..., true) replaced, restored when it ends.
+	explicit   bool
+	localSaved map[string]*string
+	// user is the session user that runs the transaction (owner of the
+	// objects it creates); sec overlays the catalog's security state.
+	user string
+	sec  *catalog.Security
 }
 
 type txTable struct {
@@ -261,6 +269,8 @@ func (s *Session) begin(ctx context.Context) (*types.Result, error) {
 		return nil, err
 	}
 	tx.path = s.searchPath()
+	tx.user = s.User()
+	tx.explicit = true
 	s.tx = tx
 	return msg("BEGIN"), nil
 }
@@ -271,6 +281,7 @@ func (s *Session) commit(ctx context.Context) (*types.Result, error) {
 	}
 	tx := s.tx
 	s.tx = nil
+	s.restoreLocal(tx)
 	if tx.failed {
 		return msg("ROLLBACK"), nil
 	}
@@ -281,6 +292,9 @@ func (s *Session) commit(ctx context.Context) (*types.Result, error) {
 }
 
 func (s *Session) rollback() (*types.Result, error) {
+	if s.tx != nil {
+		s.restoreLocal(s.tx)
+	}
 	s.tx = nil // overlay objects are unreferenced and will be GC'd
 	return msg("ROLLBACK"), nil
 }
@@ -299,6 +313,7 @@ func (s *Session) withTx(ctx context.Context, fn func(tx *txState) (*types.Resul
 			return nil, err
 		}
 		tx.path = s.searchPath()
+		tx.user = s.User()
 		s.tx = tx
 		r, err := fn(tx)
 		s.tx = nil
@@ -314,4 +329,28 @@ func (s *Session) withTx(ctx context.Context, fn func(tx *txState) (*types.Resul
 		}
 	}
 	return nil, lastErr
+}
+
+// own makes the transaction's user the owner of a new object.
+func (tx *txState) own(m *catalog.Manifest) {
+	if m.OwnerID != 0 || tx.user == "" || tx.user == BootstrapUser {
+		return
+	}
+	sec := tx.sec
+	if sec == nil {
+		sec = tx.snap.Cat.Security
+	}
+	if sec != nil && sec.Users[tx.user] != nil {
+		m.OwnerID = sec.Users[tx.user].ID
+	}
+}
+
+// createNew creates a table, view or materialized view owned by the
+// transaction's user, with the matching default privileges.
+func (tx *txState) createNew(ctx context.Context, m *catalog.Manifest) error {
+	tx.own(m)
+	if _, err := tx.create(ctx, m, false); err != nil {
+		return err
+	}
+	return tx.applyDefaultPrivs("table", m.Name, nsName(m.Name), tx.user)
 }

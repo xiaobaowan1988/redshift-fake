@@ -571,8 +571,24 @@ var CodegenEligible func(agg *Node) bool
 
 func markCodegen(n *Node) {
 	n.Walk(func(x *Node) {
-		if x.Kind == KAgg && (x.AggMode == AggComplete || x.AggMode == AggPartial) && CodegenEligible != nil && CodegenEligible(x) {
+		if x.Kind == KAgg && (x.AggMode == AggComplete || x.AggMode == AggPartial) && CodegenEligible != nil && !readsSlice(x) && CodegenEligible(x) {
 			x.Codegen = true
 		}
 	})
+}
+
+// readsSlice reports whether a scan under n produces the SLICE_NUM()
+// pseudo-column (compiled pipelines read only stored columns).
+func readsSlice(n *Node) bool {
+	found := false
+	n.Walk(func(x *Node) {
+		if x.Kind == KScan {
+			for _, c := range x.ScanCols {
+				if c == SliceCol {
+					found = true
+				}
+			}
+		}
+	})
+	return found
 }

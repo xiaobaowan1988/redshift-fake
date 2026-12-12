@@ -95,7 +95,7 @@ func (s *Session) createTable(ctx context.Context, st *sql.CreateTable) (*types.
 			if err != nil {
 				return nil, err
 			}
-			if _, err := tx.create(ctx, m, false); err != nil {
+			if err := tx.createNew(ctx, m); err != nil {
 				return nil, err
 			}
 			files, err := s.e.Cat.WriteFiles(m, batches, s.e.writeOpts())
@@ -115,9 +115,15 @@ func (s *Session) createTable(ctx context.Context, st *sql.CreateTable) (*types.
 		if err != nil {
 			return nil, err
 		}
+		tx.own(m)
 		created, err := tx.create(ctx, m, st.IfNotExists)
 		if err != nil {
 			return nil, err
+		}
+		if created {
+			if err := tx.applyDefaultPrivs("table", m.Name, nsName(m.Name), tx.user); err != nil {
+				return nil, err
+			}
 		}
 		if !created {
 			return msg("CREATE TABLE (exists)"), nil
@@ -152,7 +158,7 @@ func (s *Session) createExternal(ctx context.Context, st *sql.CreateExternalTabl
 	m := &catalog.Manifest{Name: st.Name, Schema: types.Schema{Cols: cols}, DistStyle: catalog.DistEven,
 		External: &catalog.External{Format: fm, Location: st.Location, Header: st.Header}}
 	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
-		if _, err := tx.create(ctx, m, false); err != nil {
+		if err := tx.createNew(ctx, m); err != nil {
 			return nil, err
 		}
 		return msg("CREATE EXTERNAL TABLE (%d files at %s)", len(files), st.Location), nil
@@ -199,6 +205,8 @@ func dropOne(ctx context.Context, tx *txState, st *sql.Drop) (*types.Result, err
 			return nil, fmt.Errorf("%s is a view; use DROP VIEW or DROP MATERIALIZED VIEW", st.Name)
 		}
 		tx.drop(t)
+		dropped := t.name
+		tx.secMaybe(func(sec *catalog.Security) { sec.DropObject("table", dropped) })
 		if isView {
 			return msg("DROP VIEW"), nil
 		}

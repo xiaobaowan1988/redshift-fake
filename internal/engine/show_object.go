@@ -64,10 +64,7 @@ func (s *Session) showObject(ctx context.Context, st *sql.ShowObject) (*types.Re
 	case "functions":
 		return s.showFunctions(ctx, st)
 	case "grants":
-		return &types.Result{Columns: []types.Column{
-			col("database_name", tStr), col("schema_name", tStr), col("object_name", tStr), col("object_type", tStr),
-			col("privilege_type", tStr), col("identity_id", tInt), col("identity_name", tStr), col("identity_type", tStr),
-			col("admin_option", tBool), col("privilege_scope", tStr), col("grantor_name", tStr)}}, nil
+		return s.showGrants(ctx, st)
 	default:
 		return s.showDDL(ctx, st)
 	}
@@ -264,3 +261,102 @@ func (s *Session) showFunctions(ctx context.Context, st *sql.ShowObject) (*types
 	}
 	return r, nil
 }
+
+// showGrants lists the privileges on an object (SHOW GRANTS ON ...) and/or
+// those that apply to a user, group or role (SHOW GRANTS FOR ...).
+func (s *Session) showGrants(ctx context.Context, st *sql.ShowObject) (*types.Result, error) {
+	res := &types.Result{Columns: []types.Column{
+		col("database_name", tStr), col("schema_name", tStr), col("object_name", tStr), col("object_type", tStr),
+		col("privilege_type", tStr), col("identity_id", tInt), col("identity_name", tStr), col("identity_type", tStr),
+		col("admin_option", tBool), col("privilege_scope", tStr), col("grantor_name", tStr)}}
+	v, err := s.resolver(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sec := v.security()
+	kind, object := st.On, ""
+	switch kind {
+	case "":
+	case "table", "view":
+		kind = "table"
+		m, _, err := v.Table(ctx, strings.Join(st.Name, "."))
+		if err != nil || m == nil {
+			return nil, fmt.Errorf("relation %q does not exist", strings.Join(st.Name, "."))
+		}
+		object = m.Name
+	case "function", "procedure":
+		object = strings.ToLower(st.Name[len(st.Name)-1])
+	default:
+		object = strings.ToLower(st.Name[len(st.Name)-1])
+	}
+	forName := strings.ToLower(st.For)
+	if forName != "" && v.userID(forName) == 0 && sec.Groups[forName] == nil && sec.Roles[forName] == nil && forName != "public" {
+		return nil, fmt.Errorf("user, group or role %q does not exist", st.For)
+	}
+	db := expr.CurrentDatabase
+	for _, g := range sec.Grants {
+		if kind != "" {
+			if g.Kind != kind {
+				continue
+			}
+			if kind == "function" || kind == "procedure" {
+				if n, _ := funcParts(g.Object); n != object {
+					continue
+				}
+			} else if g.Object != object {
+				continue
+			}
+		}
+		if g.Kind == "system" {
+			continue
+		}
+		if forName != "" {
+			direct := g.Grantee == forName || (forName == "public" && g.GKind == catalog.GranteePublic)
+			if !direct && (g.GKind == catalog.GranteePublic || !sec.Applies(g, forName)) {
+				continue
+			}
+		}
+		schema, name, otype := null(tStr), s2(g.Object), strings.ToUpper(g.Kind)
+		switch g.Kind {
+		case "table":
+			schema, name = s2(nsName(g.Object)), s2(relName(g.Object))
+			if m, _, err := v.Table(ctx, g.Object); err == nil && m != nil && (m.View != nil || m.MV != nil) {
+				otype = "VIEW"
+			}
+			if g.Column != "" {
+				otype = "COLUMN"
+				name = s2(relName(g.Object) + "." + g.Column)
+			}
+		case "schema":
+			schema, name = s2(g.Object), null(tStr)
+		case "function", "procedure":
+			n, _ := funcParts(g.Object)
+			schema, name = s2(nsName(n)), s2(relName(n))
+		}
+		id, in, it := identity(sec, g.Grantee, g.GKind)
+		grantor := g.Grantor
+		if grantor == "" {
+			grantor = BootstrapUser
+		}
+		res.Rows = append(res.Rows, []types.Value{s2(db), schema, name, s2(otype), s2(g.Privilege), types.IntValue(id),
+			s2(in), s2(it), types.BoolValue(g.Grantable), s2("TABLES"), s2(grantor)})
+		if g.Kind != "table" {
+			res.Rows[len(res.Rows)-1][9] = s2(strings.ToUpper(g.Kind) + "S")
+		}
+	}
+	sort.SliceStable(res.Rows, func(a, b int) bool {
+		x, y := res.Rows[a], res.Rows[b]
+		for _, k := range []int{1, 2, 6, 4} {
+			if x[k].String() != y[k].String() {
+				return x[k].String() < y[k].String()
+			}
+		}
+		return false
+	})
+	if st.Limit >= 0 && int64(len(res.Rows)) > st.Limit {
+		res.Rows = res.Rows[:st.Limit]
+	}
+	return res, nil
+}
+
+func s2(v string) types.Value { return types.StringValue(v) }

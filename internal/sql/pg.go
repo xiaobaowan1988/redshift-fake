@@ -83,15 +83,22 @@ func native(src string) bool {
 		return true
 	case "show":
 		return nativeShow(at(1), at(2), at(3))
+	case "grant", "revoke":
+		return true
 	case "create":
 		switch at(1) {
-		case "external", "datashare":
+		case "external", "datashare", "user", "group", "role":
 			return true
 		case "database":
 			return at(3) == "from"
 		}
+	case "drop":
+		switch at(1) {
+		case "user", "group", "role":
+			return true
+		}
 	case "alter":
-		if at(1) == "datashare" {
+		if at(1) == "datashare" || nativeSecurity("alter", at(1), at(2)) {
 			return true
 		}
 		if at(1) == "table" {
@@ -386,6 +393,12 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 		return nil, errUnsupported(strings.TrimPrefix(x.TransactionStmt.Kind.String(), "TRANS_STMT_"))
 	case *pg.Node_VariableSetStmt:
 		v := x.VariableSetStmt
+		if strings.EqualFold(v.Name, "session_authorization") {
+			if v.Kind == pg.VariableSetKind_VAR_SET_VALUE && len(v.Args) == 1 {
+				return &SessionAuth{User: constText(v.Args[0])}, nil
+			}
+			return &SessionAuth{}, nil
+		}
 		switch v.Kind {
 		case pg.VariableSetKind_VAR_SET_VALUE:
 			var vals []string
@@ -1363,9 +1376,10 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 		case pg.SQLValueFunctionOp_SVFOP_CURRENT_TIMESTAMP, pg.SQLValueFunctionOp_SVFOP_CURRENT_TIMESTAMP_N,
 			pg.SQLValueFunctionOp_SVFOP_LOCALTIMESTAMP, pg.SQLValueFunctionOp_SVFOP_LOCALTIMESTAMP_N:
 			return fn("getdate"), nil
-		case pg.SQLValueFunctionOp_SVFOP_CURRENT_USER, pg.SQLValueFunctionOp_SVFOP_USER,
-			pg.SQLValueFunctionOp_SVFOP_SESSION_USER, pg.SQLValueFunctionOp_SVFOP_CURRENT_ROLE:
+		case pg.SQLValueFunctionOp_SVFOP_CURRENT_USER, pg.SQLValueFunctionOp_SVFOP_USER, pg.SQLValueFunctionOp_SVFOP_CURRENT_ROLE:
 			return fn("current_user"), nil
+		case pg.SQLValueFunctionOp_SVFOP_SESSION_USER:
+			return fn("session_user"), nil
 		case pg.SQLValueFunctionOp_SVFOP_CURRENT_CATALOG:
 			return fn("current_database"), nil
 		case pg.SQLValueFunctionOp_SVFOP_CURRENT_SCHEMA:

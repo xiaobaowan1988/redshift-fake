@@ -703,6 +703,15 @@ func init() {
 		"has_database_privilege": {min: 2, max: 3, typ: fixed(types.Bool), eval: func(*Expr, []types.Value) types.Value {
 			return types.BoolValue(true)
 		}},
+		"has_function_privilege": {min: 2, max: 3, typ: fixed(types.Bool), eval: func(*Expr, []types.Value) types.Value {
+			return types.BoolValue(true)
+		}},
+		"has_language_privilege": {min: 2, max: 3, typ: fixed(types.Bool), eval: func(*Expr, []types.Value) types.Value {
+			return types.BoolValue(true)
+		}},
+		"has_column_privilege": {min: 3, max: 4, typ: fixed(types.Bool), eval: func(*Expr, []types.Value) types.Value {
+			return types.BoolValue(true)
+		}},
 		"pg_get_userbyid": {min: 1, max: 1, typ: fixed(types.String), eval: strFn(func([]types.Value) string { return CurrentUser })},
 		"obj_description": {min: 1, max: 2, nullOK: true, typ: fixed(types.String), eval: func(*Expr, []types.Value) types.Value {
 			return types.NullValue(types.String)
