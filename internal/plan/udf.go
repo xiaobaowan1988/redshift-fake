@@ -1,11 +1,13 @@
 package plan
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
 	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
 	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
+	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
 
 // FuncResolver is implemented by resolvers that know SQL user-defined
@@ -38,6 +40,9 @@ func (b *builder) expandUDF(n *sql.Node) (*sql.Node, error) {
 	if b.udfDepth >= maxUDFDepth {
 		return nil, fmt.Errorf("function %s: too many nested SQL function calls", n.Name)
 	}
+	if def.Language == "plpythonu" {
+		return pythonCall(def, n), nil
+	}
 	body := def.Body
 	refs := sql.ScanParams(body)
 	lits := make([]string, len(n.Args))
@@ -56,4 +61,17 @@ func (b *builder) expandUDF(n *sql.Node) (*sql.Node, error) {
 		return nil, fmt.Errorf("function %s: %w", n.Name, err)
 	}
 	return sel.Items[0].Expr, nil
+}
+
+// pythonCall turns a call of a Python UDF into rsf_pyudf(name, arg names,
+// arg types, body, return type, CAST(arg AS type)...).
+func pythonCall(def *catalog.FuncDef, n *sql.Node) *sql.Node {
+	str := func(s string) *sql.Node { return &sql.Node{Kind: sql.NLit, Val: types.StringValue(s)} }
+	names, _ := json.Marshal(def.ArgNames)
+	ts, _ := json.Marshal(def.ArgTypes)
+	args := []*sql.Node{str(def.Name), str(string(names)), str(string(ts)), str(def.Body), str(def.Ret)}
+	for i, a := range n.Args {
+		args = append(args, &sql.Node{Kind: sql.NCast, Args: []*sql.Node{a}, TypeName: def.ArgTypes[i]})
+	}
+	return &sql.Node{Kind: sql.NFunc, Name: "rsf_pyudf", Args: args}
 }
