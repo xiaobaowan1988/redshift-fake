@@ -399,7 +399,7 @@ func (p *parser) colDefs() ([]ColDef, error) {
 		}
 		p.acceptKw("precision") // DOUBLE PRECISION
 		p.acceptKw("varying")   // CHARACTER VARYING
-		if p.acceptSym("(") { // varchar(20), decimal(10,2)
+		if p.acceptSym("(") {   // varchar(20), decimal(10,2)
 			for !p.acceptSym(")") {
 				if p.next().kind == tEOF {
 					return nil, p.errf("unterminated type")

@@ -262,7 +262,15 @@ type Session struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	abandon atomic.Bool
-	Err     error
+	mu      sync.Mutex
+	err     error
+}
+
+// Err returns the error that stopped the keep-alive loop (lease lost).
+func (s *Session) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
 }
 
 // NewSession grants a lease and refreshes it every ttl/3 until Close.
@@ -286,7 +294,9 @@ func NewSession(s Store, ttl time.Duration) (*Session, error) {
 				return
 			case <-t.C:
 				if err := s.KeepAlive(ctx, id); err != nil && ctx.Err() == nil {
-					sess.Err = err
+					sess.mu.Lock()
+					sess.err = err
+					sess.mu.Unlock()
 					return
 				}
 			}

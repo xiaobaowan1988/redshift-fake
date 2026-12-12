@@ -429,7 +429,9 @@ func (s *Session) runOnce(ctx context.Context, res *txView, sel *sql.Select, qi 
 	if s.Settings.Codegen {
 		opts.Codegen = s.e.Codegen
 	}
-	col, st, err := runner.Run(ctx, qi.ID, workers, frags, opts)
+	// Each attempt gets its own id: a failed attempt's exchanges stay
+	// canceled on every node.
+	col, st, err := runner.Run(ctx, fmt.Sprintf("%s.%d", qi.ID, qi.Retries), workers, frags, opts)
 	qi.Stats = st
 	if err != nil {
 		return nil, err
