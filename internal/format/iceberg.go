@@ -2,7 +2,6 @@ package format
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -11,22 +10,42 @@ import (
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/storage"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
 )
 
 // Apache Iceberg tables (read-only). An Iceberg table's data files are not
 // found by listing a prefix: the current snapshot in the newest
 // metadata/vN.metadata.json names a manifest list (Avro), whose manifests
-// (Avro) name the live data files. Data files are Parquet and are read by
-// the Parquet reader, mapping columns by name.
+// (Avro) name the live data and delete files. Data files are Parquet or
+// Avro; columns are matched by Iceberg field id (so renamed columns still
+// read their old files), falling back to names. Row-level deletes (format
+// v2) are resolved into deleted row positions per data file: position
+// delete files list (file, position) pairs, equality delete files list
+// column values whose matching rows are deleted, each applying only to
+// data files of an older sequence number.
 
 func init() {
 	Register("iceberg", openParquet)
 }
 
+type icebergField struct {
+	ID   int             `json:"id"`
+	Name string          `json:"name"`
+	Type json.RawMessage `json:"type"`
+}
+
+type icebergSchema struct {
+	SchemaID int            `json:"schema-id"`
+	Fields   []icebergField `json:"fields"`
+}
+
 type icebergMeta struct {
-	FormatVersion     int    `json:"format-version"`
-	Location          string `json:"location"`
-	CurrentSnapshotID *int64 `json:"current-snapshot-id"`
+	FormatVersion     int             `json:"format-version"`
+	Location          string          `json:"location"`
+	CurrentSchemaID   int             `json:"current-schema-id"`
+	Schemas           []icebergSchema `json:"schemas"`
+	Schema            *icebergSchema  `json:"schema"` // format v1
+	CurrentSnapshotID *int64          `json:"current-snapshot-id"`
 	Snapshots         []struct {
 		SnapshotID   int64    `json:"snapshot-id"`
 		ManifestList string   `json:"manifest-list"`
@@ -34,9 +53,92 @@ type icebergMeta struct {
 	} `json:"snapshots"`
 }
 
-// icebergFiles resolves the live data files of the Iceberg table at
-// location.
+func (md *icebergMeta) currentSchema() *icebergSchema {
+	for i := range md.Schemas {
+		if md.Schemas[i].SchemaID == md.CurrentSchemaID {
+			return &md.Schemas[i]
+		}
+	}
+	if md.Schema != nil {
+		return md.Schema
+	}
+	if len(md.Schemas) > 0 {
+		return &md.Schemas[len(md.Schemas)-1]
+	}
+	return &icebergSchema{}
+}
+
+// icebergType maps a primitive Iceberg type to a column type.
+func icebergType(raw json.RawMessage) (types.Type, bool) {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return types.Unknown, false // nested type
+	}
+	switch {
+	case s == "int" || s == "long" || s == "date" || s == "time" || strings.HasPrefix(s, "timestamp"):
+		return types.Int64, true
+	case s == "float" || s == "double" || strings.HasPrefix(s, "decimal"):
+		return types.Float64, true
+	case s == "boolean":
+		return types.Bool, true
+	case s == "string" || s == "uuid":
+		return types.String, true
+	}
+	return types.Unknown, false
+}
+
+// LakeFile is one data file of an external table to scan.
+type LakeFile struct {
+	Key      string
+	Format   string // reader format name
+	Size     int64
+	Deleted  []int64 // sorted deleted row positions (Iceberg row-level deletes)
+	FieldIDs []int   // per table column (Iceberg), nil to match by name
+}
+
+// ListLakeFiles lists the data files of an external table for scanning.
+func ListLakeFiles(objs storage.ObjectStore, location, name string, schema *types.Schema) ([]LakeFile, error) {
+	if strings.EqualFold(name, "iceberg") {
+		return icebergTable(objs, location, schema)
+	}
+	fs, err := ListFiles(objs, location, name)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]LakeFile, len(fs))
+	for i, f := range fs {
+		out[i] = LakeFile{Key: f.Key, Format: name, Size: f.Size}
+	}
+	return out, nil
+}
+
+// icebergFiles lists the live data files of the Iceberg table at location.
 func icebergFiles(objs storage.ObjectStore, location string) ([]storage.ObjectInfo, error) {
+	fs, err := icebergTable(objs, location, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.ObjectInfo, len(fs))
+	for i, f := range fs {
+		out[i] = storage.ObjectInfo{Key: f.Key, Size: f.Size}
+	}
+	return out, nil
+}
+
+type icebergEntry struct {
+	path    string // as recorded (URI)
+	key     string // object key
+	format  string
+	content int64
+	seq     int64
+	size    int64
+	eqIDs   []int
+}
+
+// icebergTable resolves the current snapshot of the Iceberg table at
+// location: its data files with their deleted positions, and the field
+// ids of schema's columns (when schema is given).
+func icebergTable(objs storage.ObjectStore, location string, schema *types.Schema) ([]LakeFile, error) {
 	root := strings.TrimSuffix(strings.TrimPrefix(location, "/"), "/")
 	metaKey, err := icebergMetadataKey(objs, root)
 	if err != nil {
@@ -53,11 +155,27 @@ func icebergFiles(objs storage.ObjectStore, location string) ([]storage.ObjectIn
 	if md.FormatVersion > 2 {
 		return nil, fmt.Errorf("iceberg: unsupported format version %d", md.FormatVersion)
 	}
+	cur := md.currentSchema()
+	var ids []int
+	if schema != nil {
+		ids = make([]int, len(schema.Cols))
+		for i, c := range schema.Cols {
+			for _, f := range cur.Fields {
+				if strings.EqualFold(f.Name, c.Name) {
+					ids[i] = f.ID
+				}
+			}
+		}
+	}
 	if md.CurrentSnapshotID == nil || *md.CurrentSnapshotID == -1 {
 		return nil, nil // table has no snapshot yet: empty
 	}
 	mapPath := func(p string) string { return icebergKey(p, md.Location, root) }
-	var manifests []string
+	type manifest struct {
+		path string
+		seq  int64
+	}
+	var manifests []manifest
 	found := false
 	for _, s := range md.Snapshots {
 		if s.SnapshotID != *md.CurrentSnapshotID {
@@ -65,7 +183,9 @@ func icebergFiles(objs storage.ObjectStore, location string) ([]storage.ObjectIn
 		}
 		found = true
 		if s.ManifestList == "" {
-			manifests = s.Manifests
+			for _, m := range s.Manifests {
+				manifests = append(manifests, manifest{path: m})
+			}
 			break
 		}
 		ml, err := readAvroObject(objs, mapPath(s.ManifestList))
@@ -75,22 +195,16 @@ func icebergFiles(objs storage.ObjectStore, location string) ([]storage.ObjectIn
 		for _, r := range ml {
 			rec, _ := r.(map[string]any)
 			p, _ := rec["manifest_path"].(string)
-			if c, _ := rec["content"].(int64); c != 0 {
-				// Delete manifest: only allowed when it holds no live files.
-				if n := liveCount(rec); n != 0 {
-					return nil, errors.New("iceberg: row-level deletes (delete files) are not supported")
-				}
-				continue
-			}
-			manifests = append(manifests, p)
+			seq, _ := rec["sequence_number"].(int64)
+			manifests = append(manifests, manifest{path: p, seq: seq})
 		}
 	}
 	if !found {
 		return nil, fmt.Errorf("iceberg: current snapshot %d not found", *md.CurrentSnapshotID)
 	}
-	var out []storage.ObjectInfo
-	for _, mp := range manifests {
-		entries, err := readAvroObject(objs, mapPath(mp))
+	var data, posDel, eqDel []icebergEntry
+	for _, mf := range manifests {
+		entries, err := readAvroObject(objs, mapPath(mf.path))
 		if err != nil {
 			return nil, err
 		}
@@ -101,31 +215,163 @@ func icebergFiles(objs storage.ObjectStore, location string) ([]storage.ObjectIn
 			}
 			df, _ := rec["data_file"].(map[string]any)
 			if df == nil {
-				return nil, fmt.Errorf("iceberg: manifest %s: entry without data_file", mp)
+				return nil, fmt.Errorf("iceberg: manifest %s: entry without data_file", mf.path)
 			}
-			if c, _ := df["content"].(int64); c != 0 {
-				return nil, errors.New("iceberg: row-level deletes (delete files) are not supported")
+			ent := icebergEntry{seq: mf.seq}
+			if s, ok := rec["sequence_number"].(int64); ok {
+				ent.seq = s
 			}
-			if f, _ := df["file_format"].(string); f != "" && !strings.EqualFold(f, "parquet") {
-				return nil, fmt.Errorf("iceberg: data file format %s is not supported (only PARQUET)", f)
+			ent.content, _ = df["content"].(int64)
+			ent.path, _ = df["file_path"].(string)
+			ent.key = mapPath(ent.path)
+			ent.size, _ = df["file_size_in_bytes"].(int64)
+			f, _ := df["file_format"].(string)
+			switch strings.ToUpper(f) {
+			case "", "PARQUET":
+				ent.format = "parquet"
+			case "AVRO":
+				ent.format = "avro"
+			default:
+				return nil, fmt.Errorf("iceberg: %s data files are not supported (PARQUET and AVRO are)", f)
 			}
-			fp, _ := df["file_path"].(string)
-			size, _ := df["file_size_in_bytes"].(int64)
-			out = append(out, storage.ObjectInfo{Key: mapPath(fp), Size: size})
+			if eq, ok := df["equality_ids"].([]any); ok {
+				for _, x := range eq {
+					id, _ := x.(int64)
+					ent.eqIDs = append(ent.eqIDs, int(id))
+				}
+			}
+			switch ent.content {
+			case 0:
+				data = append(data, ent)
+			case 1:
+				posDel = append(posDel, ent)
+			case 2:
+				eqDel = append(eqDel, ent)
+			default:
+				return nil, fmt.Errorf("iceberg: unknown file content %d", ent.content)
+			}
 		}
+	}
+	deleted := make([]map[int64]bool, len(data))
+	mark := func(i int, pos int64) {
+		if deleted[i] == nil {
+			deleted[i] = map[int64]bool{}
+		}
+		deleted[i][pos] = true
+	}
+	// Position deletes apply to data files with sequence number <= theirs.
+	byPath := map[string][]int{}
+	for i, d := range data {
+		byPath[d.path] = append(byPath[d.path], i)
+	}
+	posSchema := &types.Schema{Cols: []types.Column{{Name: "file_path", Type: types.String}, {Name: "pos", Type: types.Int64}}}
+	for _, pd := range posDel {
+		err := scanAll(objs, pd.key, pd.format, posSchema, nil, func(_ int64, row []types.Value) {
+			if row[0].Null || row[1].Null {
+				return
+			}
+			for _, i := range byPath[row[0].S] {
+				if data[i].seq <= pd.seq {
+					mark(i, row[1].I)
+				}
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Equality deletes apply to data files with a lower sequence number.
+	for _, ed := range eqDel {
+		if len(ed.eqIDs) == 0 {
+			return nil, fmt.Errorf("iceberg: equality delete file %s without equality_ids", ed.path)
+		}
+		es := &types.Schema{}
+		for _, id := range ed.eqIDs {
+			var col *types.Column
+			for _, f := range cur.Fields {
+				if f.ID == id {
+					t, ok := icebergType(f.Type)
+					if !ok {
+						return nil, fmt.Errorf("iceberg: equality delete on non-primitive field %s", f.Name)
+					}
+					col = &types.Column{Name: f.Name, Type: t}
+				}
+			}
+			if col == nil {
+				return nil, fmt.Errorf("iceberg: equality delete on unknown field id %d", id)
+			}
+			es.Cols = append(es.Cols, *col)
+		}
+		keys := map[string]bool{}
+		err := scanAll(objs, ed.key, ed.format, es, ed.eqIDs, func(_ int64, row []types.Value) {
+			keys[string(rowKey(row))] = true
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		for i, d := range data {
+			if d.seq >= ed.seq {
+				continue
+			}
+			err := scanAll(objs, d.key, d.format, es, ed.eqIDs, func(pos int64, row []types.Value) {
+				if keys[string(rowKey(row))] {
+					mark(i, pos)
+				}
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	out := make([]LakeFile, len(data))
+	for i, d := range data {
+		out[i] = LakeFile{Key: d.key, Format: d.format, Size: d.size, FieldIDs: ids}
+		for p := range deleted[i] {
+			out[i].Deleted = append(out[i].Deleted, p)
+		}
+		sort.Slice(out[i].Deleted, func(a, b int) bool { return out[i].Deleted[a] < out[i].Deleted[b] })
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, nil
 }
 
-func liveCount(rec map[string]any) int64 {
-	var n int64
-	for _, k := range []string{"added_files_count", "existing_files_count", "added_data_files_count", "existing_data_files_count"} {
-		if v, ok := rec[k].(int64); ok {
-			n += v
+func rowKey(row []types.Value) []byte {
+	var k []byte
+	for _, v := range row {
+		k = types.AppendKey(k, v)
+	}
+	return k
+}
+
+// scanAll reads every row of a file (with the given columns), calling fn
+// with each row's position in the file.
+func scanAll(objs storage.ObjectStore, key, fm string, schema *types.Schema, ids []int, fn func(pos int64, row []types.Value)) error {
+	r, err := Open(objs, key, fm, schema, Options{FieldIDs: ids})
+	if err != nil {
+		return fmt.Errorf("iceberg: %w", err)
+	}
+	defer r.Close()
+	var pos int64
+	row := make([]types.Value, len(schema.Cols))
+	for rg := 0; rg < r.NumRowGroups(); rg++ {
+		vecs := make([]*vector.Vector, len(schema.Cols))
+		for c := range vecs {
+			if vecs[c], err = r.ReadColumn(rg, c); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < r.RowGroupRows(rg); i++ {
+			for c, v := range vecs {
+				row[c] = v.Value(i)
+			}
+			fn(pos, row)
+			pos++
 		}
 	}
-	return n
+	return nil
 }
 
 // icebergMetadataKey finds the current metadata file: the version named by
@@ -227,7 +473,8 @@ const (
  {"name":"partition","type":{"type":"record","name":"r102","fields":[]}},
  {"name":"record_count","type":"long"},
  {"name":"file_size_in_bytes","type":"long"},
- {"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}]}
+ {"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}]},
+ {"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}
 ]}}]}`
 )
 
@@ -235,90 +482,157 @@ var icebergTypes = map[types.Type]string{
 	types.Bool: "boolean", types.Int64: "long", types.Float64: "double", types.String: "string",
 }
 
-// IcebergDataFile is one Parquet data file of an Iceberg snapshot.
+// IcebergField is a column of an Iceberg schema.
+type IcebergField struct {
+	ID   int
+	Name string
+	Type types.Type
+}
+
+// IcebergFields numbers a schema's columns 1..n.
+func IcebergFields(s *types.Schema) []IcebergField {
+	out := make([]IcebergField, len(s.Cols))
+	for i, c := range s.Cols {
+		out[i] = IcebergField{ID: i + 1, Name: c.Name, Type: c.Type}
+	}
+	return out
+}
+
+// IcebergDataFile is one file of an Iceberg snapshot.
 type IcebergDataFile struct {
-	Path  string // full URI or path recorded in the manifest
-	Rows  int64
-	Bytes int64
+	Path        string // full URI or path recorded in the manifest
+	Rows        int64
+	Bytes       int64
+	Content     int    // 0 data, 1 position deletes, 2 equality deletes
+	Format      string // PARQUET (default) or AVRO
+	EqualityIDs []int  // equality deletes: the field ids compared
+	Seq         int64  // data sequence number (0: the snapshot's)
 }
 
 // IcebergSnapshot describes a snapshot for WriteIcebergTable: all of its
-// live data files, plus files removed since the previous snapshot (written
-// as DELETED manifest entries, which readers skip).
+// live data and delete files, files removed since the previous snapshot
+// (written as DELETED manifest entries, which readers skip) and, when the
+// schema changed, the new schema.
 type IcebergSnapshot struct {
 	Files   []IcebergDataFile
 	Deleted []IcebergDataFile
+	Schema  []IcebergField
 }
 
 // WriteIcebergTable writes Iceberg (format v2) metadata for a table whose
-// Parquet data files already exist: one metadata version, manifest list
-// and manifest per snapshot, the last snapshot current. tableLoc is the
+// data files already exist: one metadata version, manifest list and data /
+// delete manifests per snapshot, the last snapshot current. tableLoc is the
 // location URI recorded in metadata (paths in Files are under it); root is
 // the object key prefix the metadata is stored under.
-func WriteIcebergTable(objs storage.ObjectStore, root, tableLoc string, schema *types.Schema, snaps []IcebergSnapshot, deflate bool) error {
+func WriteIcebergTable(objs storage.ObjectStore, root, tableLoc string, schema []IcebergField, snaps []IcebergSnapshot, deflate bool) error {
 	root = strings.TrimSuffix(strings.TrimPrefix(root, "/"), "/")
 	tableLoc = strings.TrimSuffix(tableLoc, "/")
-	var fields []map[string]any
-	for i, c := range schema.Cols {
-		t, ok := icebergTypes[c.Type]
-		if !ok {
-			return fmt.Errorf("iceberg: no type for %s", c.Type)
+	var schemas []any
+	addSchema := func(fs []IcebergField) error {
+		var fields []map[string]any
+		for _, f := range fs {
+			t, ok := icebergTypes[f.Type]
+			if !ok {
+				return fmt.Errorf("iceberg: no type for %s", f.Type)
+			}
+			fields = append(fields, map[string]any{"id": f.ID, "name": f.Name, "required": false, "type": t})
 		}
-		fields = append(fields, map[string]any{"id": i + 1, "name": c.Name, "required": false, "type": t})
+		schemas = append(schemas, map[string]any{"type": "struct", "schema-id": len(schemas), "fields": fields})
+		return nil
 	}
+	if err := addSchema(schema); err != nil {
+		return err
+	}
+	lastID := 0
 	var snapMeta []map[string]any
 	for i, s := range snaps {
+		if s.Schema != nil {
+			if err := addSchema(s.Schema); err != nil {
+				return err
+			}
+			schema = s.Schema
+		}
+		for _, f := range schema {
+			lastID = max(lastID, f.ID)
+		}
 		id := int64(1000 + i)
 		seq := int64(i + 1)
-		var entries []any
-		for _, st := range []struct {
-			files  []IcebergDataFile
-			status int64
-		}{{s.Files, 1}, {s.Deleted, 2}} {
-			for _, f := range st.files {
-				entries = append(entries, map[string]any{
-					"status": st.status, "snapshot_id": id, "sequence_number": seq, "file_sequence_number": seq,
-					"data_file": map[string]any{
-						"content": int64(0), "file_path": f.Path, "file_format": "PARQUET",
-						"partition": map[string]any{}, "record_count": f.Rows, "file_size_in_bytes": f.Bytes,
-						"column_sizes": nil,
-					},
-				})
+		var list []any
+		for content, kind := range []string{"data", "deletes"} {
+			var entries []any
+			counts := [3]int64{}
+			for _, st := range []struct {
+				files  []IcebergDataFile
+				status int64
+			}{{s.Files, 1}, {s.Deleted, 2}} {
+				for _, f := range st.files {
+					if (f.Content != 0) != (content == 1) {
+						continue
+					}
+					counts[st.status]++
+					fseq := f.Seq
+					if fseq == 0 {
+						fseq = seq
+					}
+					fm := f.Format
+					if fm == "" {
+						fm = "PARQUET"
+					}
+					var eq any
+					if len(f.EqualityIDs) > 0 {
+						var l []any
+						for _, x := range f.EqualityIDs {
+							l = append(l, int64(x))
+						}
+						eq = l
+					}
+					entries = append(entries, map[string]any{
+						"status": st.status, "snapshot_id": id, "sequence_number": fseq, "file_sequence_number": fseq,
+						"data_file": map[string]any{
+							"content": int64(f.Content), "file_path": f.Path, "file_format": fm,
+							"partition": map[string]any{}, "record_count": f.Rows, "file_size_in_bytes": f.Bytes,
+							"column_sizes": nil, "equality_ids": eq,
+						},
+					})
+				}
 			}
+			if len(entries) == 0 {
+				continue
+			}
+			man, err := WriteAvroFile(icebergManifestSchema, entries, map[string]string{"format-version": "2", "content": kind}, deflate)
+			if err != nil {
+				return err
+			}
+			manName := fmt.Sprintf("metadata/manifest-%d-%s.avro", id, kind)
+			if err := storage.PutBytes(objs, root+"/"+manName, man); err != nil {
+				return err
+			}
+			list = append(list, map[string]any{
+				"manifest_path": tableLoc + "/" + manName, "manifest_length": int64(len(man)),
+				"partition_spec_id": int64(0), "content": int64(content), "sequence_number": seq,
+				"min_sequence_number": int64(1), "added_snapshot_id": id,
+				"added_files_count": counts[1], "existing_files_count": int64(0),
+				"deleted_files_count": counts[2], "added_rows_count": int64(0),
+				"existing_rows_count": int64(0), "deleted_rows_count": int64(0),
+			})
 		}
-		man, err := WriteAvroFile(icebergManifestSchema, entries, map[string]string{"format-version": "2", "content": "data"}, deflate)
-		if err != nil {
-			return err
-		}
-		manName := fmt.Sprintf("metadata/manifest-%d.avro", id)
-		if err := storage.PutBytes(objs, root+"/"+manName, man); err != nil {
-			return err
-		}
-		list, err := WriteAvroFile(icebergManifestListSchema, []any{map[string]any{
-			"manifest_path": tableLoc + "/" + manName, "manifest_length": int64(len(man)),
-			"partition_spec_id": int64(0), "content": int64(0), "sequence_number": seq,
-			"min_sequence_number": seq, "added_snapshot_id": id,
-			"added_files_count": int64(len(s.Files)), "existing_files_count": int64(0),
-			"deleted_files_count": int64(len(s.Deleted)), "added_rows_count": int64(0),
-			"existing_rows_count": int64(0), "deleted_rows_count": int64(0),
-		}}, map[string]string{"format-version": "2"}, deflate)
+		lb, err := WriteAvroFile(icebergManifestListSchema, list, map[string]string{"format-version": "2"}, deflate)
 		if err != nil {
 			return err
 		}
 		listName := fmt.Sprintf("metadata/snap-%d.avro", id)
-		if err := storage.PutBytes(objs, root+"/"+listName, list); err != nil {
+		if err := storage.PutBytes(objs, root+"/"+listName, lb); err != nil {
 			return err
 		}
 		snapMeta = append(snapMeta, map[string]any{
 			"snapshot-id": id, "sequence-number": seq, "timestamp-ms": 1700000000000 + int64(i),
 			"manifest-list": tableLoc + "/" + listName, "summary": map[string]string{"operation": "append"},
-			"schema-id": 0,
+			"schema-id": len(schemas) - 1,
 		})
 		md := map[string]any{
 			"format-version": 2, "table-uuid": "00000000-0000-0000-0000-000000000001",
 			"location": tableLoc, "last-sequence-number": seq, "last-updated-ms": 1700000000000 + int64(i),
-			"last-column-id": len(schema.Cols), "current-schema-id": 0,
-			"schemas":         []any{map[string]any{"type": "struct", "schema-id": 0, "fields": fields}},
+			"last-column-id": lastID, "current-schema-id": len(schemas) - 1, "schemas": schemas,
 			"default-spec-id": 0, "partition-specs": []any{map[string]any{"spec-id": 0, "fields": []any{}}},
 			"last-partition-id": 999, "default-sort-order-id": 0,
 			"sort-orders":         []any{map[string]any{"order-id": 0, "fields": []any{}}},

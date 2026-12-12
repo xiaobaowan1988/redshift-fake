@@ -34,6 +34,10 @@ type Opener func(obj storage.Object, schema *types.Schema, opts Options) (FileRe
 type Options struct {
 	Header    bool
 	Delimiter rune
+	// FieldIDs, when set, map each table column to a field id (Iceberg)
+	// that columns of Parquet / Avro files are matched by; 0 matches by
+	// name.
+	FieldIDs []int
 }
 
 var (

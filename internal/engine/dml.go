@@ -766,13 +766,13 @@ func (s *Session) analyzeTable(ctx context.Context, tx *txState, name string) er
 	m := t.m
 	files := m.Files
 	if m.External != nil {
-		objs, err := format.ListFiles(s.e.Cat.Objects, m.External.Location, m.External.Format)
+		objs, err := format.ListLakeFiles(s.e.Cat.Objects, m.External.Location, m.External.Format, &m.Schema)
 		if err != nil {
 			return err
 		}
 		files = nil
 		for _, o := range objs {
-			files = append(files, catalog.DataFile{Key: o.Key, Format: m.External.Format})
+			files = append(files, catalog.DataFile{Key: o.Key, Format: o.Format, LakeDeletes: o.Deleted, FieldIDs: o.FieldIDs})
 		}
 	}
 	accs := make([]*colAcc, len(m.Schema.Cols))

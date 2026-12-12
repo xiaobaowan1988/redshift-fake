@@ -51,6 +51,25 @@ type DataFile struct {
 	DV      string `json:"dv,omitempty"`      // deletion vector object
 	Deleted int64  `json:"deleted,omitempty"` // rows marked deleted
 	Format  string `json:"format,omitempty"`  // "" = col
+
+	// External (data lake) files only, resolved when listed: deleted row
+	// positions and the field ids columns are matched by (Iceberg).
+	LakeDeletes []int64 `json:"-"`
+	FieldIDs    []int   `json:"-"`
+}
+
+// DVFromPositions builds a deletion vector for a file of n rows.
+func DVFromPositions(n int, pos []int64) *DeletionVector {
+	if len(pos) == 0 {
+		return nil
+	}
+	dv := NewDV(n)
+	for _, p := range pos {
+		if p >= 0 && p < int64(n) {
+			dv.Set(int(p))
+		}
+	}
+	return dv
 }
 
 // Live returns the number of non-deleted rows.

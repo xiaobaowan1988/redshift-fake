@@ -124,13 +124,14 @@ func (s *Session) createExternal(ctx context.Context, st *sql.CreateExternalTabl
 		cols[i] = types.Column{Name: c.Name, Type: c.Type}
 	}
 	fm := strings.ToLower(st.Format)
-	files, err := format.ListFiles(s.e.Cat.Objects, st.Location, fm)
+	schema := &types.Schema{Cols: cols}
+	files, err := format.ListLakeFiles(s.e.Cat.Objects, st.Location, fm, schema)
 	if err != nil {
 		return nil, err
 	}
 	// Validate the first file against the declared schema.
 	if len(files) > 0 {
-		r, err := format.Open(s.e.Cat.Objects, files[0].Key, fm, &types.Schema{Cols: cols}, format.Options{Header: st.Header})
+		r, err := format.Open(s.e.Cat.Objects, files[0].Key, files[0].Format, schema, format.Options{Header: st.Header, FieldIDs: files[0].FieldIDs})
 		if err != nil {
 			return nil, err
 		}

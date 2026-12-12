@@ -14,10 +14,12 @@ import (
 
 // scanFile is one data file to scan on this worker.
 type scanFile struct {
-	key    string
-	format string
-	dv     string
-	rows   int64
+	key     string
+	format  string
+	dv      string
+	rows    int64
+	deleted []int64 // lake files: deleted row positions
+	ids     []int   // lake files: field ids of the table columns
 }
 
 // AssignFiles returns the files of a table this worker must scan.
@@ -45,13 +47,13 @@ func AssignFiles(m *catalog.Manifest, files []scanFile, worker, workers int, rep
 // their location).
 func TableFiles(env *Env, m *catalog.Manifest) ([]scanFile, error) {
 	if m.External != nil {
-		fs, err := format.ListFiles(env.Objects, m.External.Location, m.External.Format)
+		fs, err := format.ListLakeFiles(env.Objects, m.External.Location, m.External.Format, &m.Schema)
 		if err != nil {
 			return nil, err
 		}
 		out := make([]scanFile, len(fs))
 		for i, f := range fs {
-			out[i] = scanFile{key: f.Key, format: m.External.Format}
+			out[i] = scanFile{key: f.Key, format: f.Format, deleted: f.Deleted, ids: f.FieldIDs}
 		}
 		return out, nil
 	}
@@ -101,7 +103,9 @@ func (s *scanSource) morsels(env *Env) ([]morsel, error) {
 		wg.Add(1)
 		go func(i int, f scanFile) {
 			defer wg.Done()
-			r, err := format.Open(env.Objects, f.key, f.format, schema, opts)
+			fo := opts
+			fo.FieldIDs = f.ids
+			r, err := format.Open(env.Objects, f.key, f.format, schema, fo)
 			if err != nil {
 				errs[i] = err
 				return
@@ -118,6 +122,9 @@ func (s *scanSource) morsels(env *Env) ([]morsel, error) {
 			for rg := 0; rg < r.NumRowGroups(); rg++ {
 				of.rgs = append(of.rgs, off)
 				off += r.RowGroupRows(rg)
+			}
+			if of.dv == nil {
+				of.dv = catalog.DVFromPositions(off, f.deleted)
 			}
 			opened[i] = of
 		}(i, f)

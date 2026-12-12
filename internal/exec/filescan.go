@@ -18,6 +18,7 @@ func ScanFile(cat *catalog.Service, objs storage.ObjectStore, m *catalog.Manifes
 	if m.External != nil {
 		opts.Header = m.External.Header
 	}
+	opts.FieldIDs = f.FieldIDs
 	r, err := format.Open(objs, f.Key, f.Format, &m.Schema, opts)
 	if err != nil {
 		return err
@@ -26,6 +27,13 @@ func ScanFile(cat *catalog.Service, objs storage.ObjectStore, m *catalog.Manifes
 	dv, err := cat.LoadDV(f)
 	if err != nil {
 		return err
+	}
+	if dv == nil && len(f.LakeDeletes) > 0 {
+		total := 0
+		for rg := 0; rg < r.NumRowGroups(); rg++ {
+			total += r.RowGroupRows(rg)
+		}
+		dv = catalog.DVFromPositions(total, f.LakeDeletes)
 	}
 	off := 0
 	for rg := 0; rg < r.NumRowGroups(); rg++ {

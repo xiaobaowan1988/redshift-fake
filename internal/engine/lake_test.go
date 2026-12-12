@@ -221,7 +221,7 @@ func TestIcebergTables(t *testing.T) {
 			// Same data files, metadata in a second location (deflate Avro).
 			name, root = "ice_z", "lake/ice_z"
 		}
-		if err := format.WriteIcebergTable(f.l.Objects, root, loc, &eventsSchema, snaps, deflate); err != nil {
+		if err := format.WriteIcebergTable(f.l.Objects, root, loc, format.IcebergFields(&eventsSchema), snaps, deflate); err != nil {
 			t.Fatal(err)
 		}
 		if deflate {
@@ -265,4 +265,114 @@ func TestIcebergTables(t *testing.T) {
 	if _, err := f.s.Query(context.Background(), `CREATE EXTERNAL TABLE bad (a BIGINT) STORED AS ICEBERG LOCATION 'lake/nothing/'`); err == nil || !strings.Contains(err.Error(), "iceberg") {
 		t.Fatalf("expected iceberg metadata error, got %v", err)
 	}
+}
+
+// TestIcebergDeletesAndEvolution covers Avro data files, position and
+// equality delete files (with sequence-number scoping) and a column rename
+// resolved through field ids.
+func TestIcebergDeletesAndEvolution(t *testing.T) {
+	f := newFixture(t, 3)
+	rng := rand.New(rand.NewSource(12))
+	const loc = "s3://wh/db/evo"
+	put := func(name string, b []byte) format.IcebergDataFile {
+		if err := storage.PutBytes(f.l.Objects, "lake/evo/"+name, b); err != nil {
+			t.Fatal(err)
+		}
+		return format.IcebergDataFile{Path: loc + "/" + name, Bytes: int64(len(b))}
+	}
+	ids := []int{1, 2, 3, 4, 5}
+	parquetFile := func(name string, schema *types.Schema, fieldIDs []int, rows [][]types.Value) format.IcebergDataFile {
+		var buf bytes.Buffer
+		if err := format.WriteParquetIDs(&buf, schema, fieldIDs, rows, 700); err != nil {
+			t.Fatal(err)
+		}
+		df := put(name, buf.Bytes())
+		df.Rows = int64(len(rows))
+		return df
+	}
+	avroFields := func(s *types.Schema, fieldIDs []int) []format.AvroField {
+		var out []format.AvroField
+		for i, c := range s.Cols {
+			id := 0
+			if fieldIDs != nil {
+				id = fieldIDs[i]
+			}
+			out = append(out, format.AvroField{ID: id, Name: c.Name, Type: c.Type})
+		}
+		return out
+	}
+	rowsA := eventRows(rng, 0, 3000, 0)
+	rowsB := eventRows(rng, 3000, 3000, 30)
+	rowsC := eventRows(rng, 6000, 500, 60)
+	for _, r := range rowsC[:50] {
+		r[1] = types.IntValue(2) // same sequence number as the equality delete: kept
+	}
+	a := parquetFile("data/a.parquet", &eventsSchema, ids, rowsA)
+	bb, err := format.WriteAvroData(avroFields(&eventsSchema, ids), rowsB, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := put("data/b.avro", bb)
+	b.Format, b.Rows = "AVRO", int64(len(rowsB))
+	c := parquetFile("data/c.parquet", &eventsSchema, ids, rowsC)
+
+	// position deletes (Avro): every 7th row of a, every 11th of b
+	posSchema := &types.Schema{Cols: []types.Column{{Name: "file_path", Type: types.String}, {Name: "pos", Type: types.Int64}}}
+	var posRows [][]types.Value
+	gone := map[int64]bool{} // ev_id
+	for i := 0; i < len(rowsA); i += 7 {
+		posRows = append(posRows, []types.Value{types.StringValue(a.Path), types.IntValue(int64(i))})
+		gone[rowsA[i][0].I] = true
+	}
+	for i := 3; i < len(rowsB); i += 11 {
+		posRows = append(posRows, []types.Value{types.StringValue(b.Path), types.IntValue(int64(i))})
+		gone[rowsB[i][0].I] = true
+	}
+	pb, err := format.WriteAvroData(avroFields(posSchema, nil), posRows, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := put("deletes/pos.avro", pb)
+	pos.Content, pos.Format, pos.Rows = 1, "AVRO", int64(len(posRows))
+	// equality deletes (Parquet) on ev_cust (field 2)
+	eqSchema := &types.Schema{Cols: []types.Column{{Name: "ev_cust", Type: types.Int64}}}
+	eq := parquetFile("deletes/eq.parquet", eqSchema, []int{2}, [][]types.Value{{types.IntValue(1)}, {types.IntValue(2)}, {types.IntValue(3)}})
+	eq.Content, eq.EqualityIDs = 2, []int{2}
+
+	// snapshot 3 renames ev_kind -> kind and ev_value -> amount; file d
+	// uses the new names
+	renamed := types.Schema{Cols: append([]types.Column(nil), eventsSchema.Cols...)}
+	renamed.Cols[2].Name, renamed.Cols[3].Name = "kind", "amount"
+	rowsD := eventRows(rng, 7000, 400, 70)
+	d := parquetFile("data/d.parquet", &renamed, ids, rowsD)
+
+	a.Seq, b.Seq = 1, 1
+	pos.Seq, eq.Seq, c.Seq = 2, 2, 2
+	snaps := []format.IcebergSnapshot{
+		{Files: []format.IcebergDataFile{a, b}},
+		{Files: []format.IcebergDataFile{a, b, c, pos, eq}},
+		{Files: []format.IcebergDataFile{a, b, c, pos, eq, d}, Schema: format.IcebergFields(&renamed)},
+	}
+	if err := format.WriteIcebergTable(f.l.Objects, "lake/evo", loc, format.IcebergFields(&eventsSchema), snaps, true); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`CREATE EXTERNAL TABLE evo (ev_id BIGINT, ev_cust BIGINT, kind VARCHAR, amount DOUBLE, ev_day INT) STORED AS ICEBERG LOCATION 'lake/evo/'`)
+	var live [][]types.Value
+	for _, r := range append(append([][]types.Value(nil), rowsA...), rowsB...) {
+		if !gone[r[0].I] && (r[1].Null || r[1].I < 1 || r[1].I > 3) {
+			live = append(live, r)
+		}
+	}
+	live = append(append(live, rowsC...), rowsD...)
+	f.tables["evo"] = &rowstore.Table{Schema: renamed, Rows: live}
+	for _, q := range []string{
+		`SELECT count(*), count(amount), sum(amount), count(DISTINCT kind), max(ev_id) FROM evo`,
+		`SELECT ev_cust, count(*), sum(amount) FROM evo WHERE ev_cust < 6 GROUP BY ev_cust`,
+		`SELECT kind, min(ev_day), max(ev_day) FROM evo WHERE ev_day >= 40 GROUP BY kind`,
+		`SELECT ev_id, amount FROM evo WHERE ev_id % 997 = 3 ORDER BY ev_id`,
+	} {
+		f.check(q)
+	}
+	f.exec(`ANALYZE evo`)
+	f.check(`SELECT count(*) FROM evo e JOIN customers ON e.ev_cust = c_id`)
 }

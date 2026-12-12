@@ -31,8 +31,9 @@ type avroSchema struct {
 }
 
 type avroField struct {
-	Name string
-	T    *avroSchema
+	Name    string
+	T       *avroSchema
+	FieldID int // Iceberg "field-id" attribute (0 if absent)
 }
 
 func parseAvroSchema(raw json.RawMessage, named map[string]*avroSchema) (*avroSchema, error) {
@@ -63,8 +64,9 @@ func parseAvroSchema(raw json.RawMessage, named map[string]*avroSchema) (*avroSc
 		Type   json.RawMessage `json:"type"`
 		Name   string          `json:"name"`
 		Fields []struct {
-			Name string          `json:"name"`
-			Type json.RawMessage `json:"type"`
+			Name    string          `json:"name"`
+			Type    json.RawMessage `json:"type"`
+			FieldID int             `json:"field-id"`
 		} `json:"fields"`
 		Items   json.RawMessage `json:"items"`
 		Values  json.RawMessage `json:"values"`
@@ -91,7 +93,7 @@ func parseAvroSchema(raw json.RawMessage, named map[string]*avroSchema) (*avroSc
 			if err != nil {
 				return nil, err
 			}
-			n.Fields = append(n.Fields, avroField{Name: f.Name, T: t})
+			n.Fields = append(n.Fields, avroField{Name: f.Name, T: t, FieldID: f.FieldID})
 		}
 	case "array":
 		t, err := parseAvroSchema(obj.Items, named)
@@ -263,13 +265,19 @@ func (d *avroDecoder) value(s *avroSchema) (any, error) {
 // ReadAvroFile decodes every record of an Avro object container file and
 // returns them with the file's metadata.
 func ReadAvroFile(b []byte) ([]any, map[string][]byte, error) {
+	recs, meta, _, err := readAvro(b)
+	return recs, meta, err
+}
+
+// readAvro also returns the writer schema.
+func readAvro(b []byte) ([]any, map[string][]byte, *avroSchema, error) {
 	if !bytes.HasPrefix(b, avroMagic) {
-		return nil, nil, errors.New("avro: not an object container file")
+		return nil, nil, nil, errors.New("avro: not an object container file")
 	}
 	d := &avroDecoder{b: b, pos: 4}
 	metaV, err := d.value(&avroSchema{Type: "map", Values: &avroSchema{Type: "bytes"}})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	meta := map[string][]byte{}
 	for k, v := range metaV.(map[string]any) {
@@ -277,50 +285,50 @@ func ReadAvroFile(b []byte) ([]any, map[string][]byte, error) {
 	}
 	sync, err := d.fixed(16)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	schema, err := parseAvroSchema(meta["avro.schema"], map[string]*avroSchema{})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	codec := string(meta["avro.codec"])
 	var out []any
 	for d.pos < len(b) {
 		count, err := d.long()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		data, err := d.bytes()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		switch codec {
 		case "", "null":
 		case "deflate":
 			data, err = io.ReadAll(flate.NewReader(bytes.NewReader(data)))
 			if err != nil {
-				return nil, nil, fmt.Errorf("avro: deflate: %w", err)
+				return nil, nil, nil, fmt.Errorf("avro: deflate: %w", err)
 			}
 		default:
-			return nil, nil, fmt.Errorf("avro: unsupported codec %q", codec)
+			return nil, nil, nil, fmt.Errorf("avro: unsupported codec %q", codec)
 		}
 		bd := &avroDecoder{b: data}
 		for i := int64(0); i < count; i++ {
 			v, err := bd.value(schema)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			out = append(out, v)
 		}
 		s, err := d.fixed(16)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if !bytes.Equal(s, sync) {
-			return nil, nil, errors.New("avro: sync marker mismatch")
+			return nil, nil, nil, errors.New("avro: sync marker mismatch")
 		}
 	}
-	return out, meta, nil
+	return out, meta, schema, nil
 }
 
 type avroEncoder struct{ bytes.Buffer }

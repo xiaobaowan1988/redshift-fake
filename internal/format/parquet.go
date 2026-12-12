@@ -42,19 +42,40 @@ func (c countingReaderAt) ReadAt(b []byte, off int64) (int, error) {
 	return n, err
 }
 
-func openParquet(obj storage.Object, schema *types.Schema, _ Options) (FileReader, error) {
+func openParquet(obj storage.Object, schema *types.Schema, opts Options) (FileReader, error) {
 	pr := &parquetReader{obj: obj, schema: schema}
 	f, err := parquet.OpenFile(countingReaderAt{obj, &pr.read}, obj.Size(), parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
 	if err != nil {
 		return nil, err
 	}
 	pr.f = f
-	for _, c := range schema.Cols {
+	byID := map[int]int{} // field id -> leaf column index
+	var walk func(c *parquet.Column)
+	walk = func(c *parquet.Column) {
+		if c.Leaf() {
+			if c.ID() > 0 {
+				byID[c.ID()] = c.Index()
+			}
+			return
+		}
+		for _, ch := range c.Columns() {
+			walk(ch)
+		}
+	}
+	walk(f.Root())
+	for i, c := range schema.Cols {
 		idx := -1
-		for _, path := range [][]string{{c.Name}, {strings.ToLower(c.Name)}} {
-			if l, ok := f.Schema().Lookup(path...); ok {
-				idx = l.ColumnIndex
-				break
+		// files written without field ids are matched by name
+		if i < len(opts.FieldIDs) && opts.FieldIDs[i] > 0 && len(byID) > 0 {
+			if l, ok := byID[opts.FieldIDs[i]]; ok {
+				idx = l
+			}
+		} else {
+			for _, path := range [][]string{{c.Name}, {strings.ToLower(c.Name)}} {
+				if l, ok := f.Schema().Lookup(path...); ok {
+					idx = l.ColumnIndex
+					break
+				}
 			}
 		}
 		pr.leaf = append(pr.leaf, idx)
@@ -207,8 +228,14 @@ func appendParquet(b *vector.Builder, v parquet.Value, t types.Type) error {
 // columns and the given number of rows per row group (data lake export,
 // tests).
 func WriteParquet(w io.Writer, schema *types.Schema, rows [][]types.Value, rowGroupRows int) error {
+	return WriteParquetIDs(w, schema, nil, rows, rowGroupRows)
+}
+
+// WriteParquetIDs is WriteParquet with a field id per column (Iceberg
+// data files); ids may be nil.
+func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]types.Value, rowGroupRows int) error {
 	g := parquet.Group{}
-	for _, c := range schema.Cols {
+	for ci, c := range schema.Cols {
 		var node parquet.Node
 		switch c.Type {
 		case types.Int64:
@@ -220,7 +247,11 @@ func WriteParquet(w io.Writer, schema *types.Schema, rows [][]types.Value, rowGr
 		default:
 			node = parquet.String()
 		}
-		g[c.Name] = parquet.Optional(node)
+		node = parquet.Optional(node)
+		if ci < len(ids) && ids[ci] > 0 {
+			node = parquet.FieldID(node, ids[ci])
+		}
+		g[c.Name] = node
 	}
 	ps := parquet.NewSchema("table", g)
 	idx := make([]int, len(schema.Cols))
