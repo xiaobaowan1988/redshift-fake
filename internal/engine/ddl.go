@@ -1,0 +1,171 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
+	"github.com/xiaobaowan1988/redshift-fake/internal/format"
+	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
+	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+)
+
+func manifestFromDDL(st *sql.CreateTable, cols []types.Column) (*catalog.Manifest, error) {
+	m := &catalog.Manifest{Name: st.Name, Schema: types.Schema{Cols: cols}, DistStyle: strings.ToUpper(st.DistStyle), DistKey: st.DistKey, SortKey: st.SortKey}
+	seen := map[string]bool{}
+	for _, c := range cols {
+		if seen[c.Name] {
+			return nil, fmt.Errorf("column %q specified more than once", c.Name)
+		}
+		seen[c.Name] = true
+	}
+	if m.DistKey != "" {
+		if m.DistStyle == "" {
+			m.DistStyle = catalog.DistKey
+		}
+		if m.DistStyle != catalog.DistKey {
+			return nil, errors.New("DISTKEY requires DISTSTYLE KEY")
+		}
+		if !seen[m.DistKey] {
+			return nil, fmt.Errorf("DISTKEY column %q does not exist", m.DistKey)
+		}
+	}
+	switch m.DistStyle {
+	case "", "AUTO":
+		m.DistStyle = catalog.DistEven
+	case catalog.DistEven, catalog.DistAll:
+	case catalog.DistKey:
+		if m.DistKey == "" {
+			return nil, errors.New("DISTSTYLE KEY requires DISTKEY")
+		}
+	default:
+		return nil, fmt.Errorf("unknown DISTSTYLE %s", st.DistStyle)
+	}
+	for _, k := range m.SortKey {
+		if !seen[k] {
+			return nil, fmt.Errorf("SORTKEY column %q does not exist", k)
+		}
+	}
+	return m, nil
+}
+
+func (s *Session) createTable(ctx context.Context, st *sql.CreateTable) (*types.Result, error) {
+	if strings.Contains(st.Name, ".") {
+		return nil, errors.New("cannot create tables in another database")
+	}
+	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
+		cols := make([]types.Column, len(st.Cols))
+		for i, c := range st.Cols {
+			cols[i] = types.Column{Name: c.Name, Type: c.Type}
+		}
+		if st.As != nil {
+			if _, _, err := tx.view().Table(ctx, st.Name); err == nil {
+				if st.IfNotExists {
+					return msg("CREATE TABLE (exists)"), nil
+				}
+				return nil, fmt.Errorf("%w: %s", catalog.ErrExists, st.Name)
+			}
+			batches, rcols, err := s.runSelectBatches(ctx, st.As)
+			if err != nil {
+				return nil, err
+			}
+			cols = make([]types.Column, len(rcols))
+			for i, c := range rcols {
+				t := c.Type
+				if t == types.Unknown {
+					t = types.String
+				}
+				cols[i] = types.Column{Name: c.Name, Type: t}
+			}
+			m, err := manifestFromDDL(st, cols)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tx.create(ctx, m, false); err != nil {
+				return nil, err
+			}
+			files, err := s.e.Cat.WriteFiles(m, batches, s.e.writeOpts())
+			if err != nil {
+				return nil, err
+			}
+			if err := tx.addFiles(tx.tables[st.Name], files); err != nil {
+				return nil, err
+			}
+			var n int64
+			for _, f := range files {
+				n += f.Rows
+			}
+			return msg("SELECT %d", n), nil
+		}
+		m, err := manifestFromDDL(st, cols)
+		if err != nil {
+			return nil, err
+		}
+		created, err := tx.create(ctx, m, st.IfNotExists)
+		if err != nil {
+			return nil, err
+		}
+		if !created {
+			return msg("CREATE TABLE (exists)"), nil
+		}
+		return msg("CREATE TABLE"), nil
+	})
+}
+
+func (e *Engine) writeOpts() catalog.WriteOptions {
+	return catalog.WriteOptions{RowGroupSize: e.Config.RowGroupSize, TempDir: e.Config.TempDir}
+}
+
+func (s *Session) createExternal(ctx context.Context, st *sql.CreateExternalTable) (*types.Result, error) {
+	cols := make([]types.Column, len(st.Cols))
+	for i, c := range st.Cols {
+		cols[i] = types.Column{Name: c.Name, Type: c.Type}
+	}
+	fm := strings.ToLower(st.Format)
+	files, err := format.ListFiles(s.e.Cat.Objects, st.Location, fm)
+	if err != nil {
+		return nil, err
+	}
+	// Validate the first file against the declared schema.
+	if len(files) > 0 {
+		r, err := format.Open(s.e.Cat.Objects, files[0].Key, fm, &types.Schema{Cols: cols}, format.Options{Header: st.Header})
+		if err != nil {
+			return nil, err
+		}
+		r.Close()
+	}
+	m := &catalog.Manifest{Name: st.Name, Schema: types.Schema{Cols: cols}, DistStyle: catalog.DistEven,
+		External: &catalog.External{Format: fm, Location: st.Location, Header: st.Header}}
+	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
+		if _, err := tx.create(ctx, m, false); err != nil {
+			return nil, err
+		}
+		return msg("CREATE EXTERNAL TABLE (%d files at %s)", len(files), st.Location), nil
+	})
+}
+
+func (s *Session) drop(ctx context.Context, st *sql.Drop) (*types.Result, error) {
+	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
+		t, err := tx.table(ctx, st.Name)
+		if err != nil {
+			if st.IfExists && errors.Is(err, catalog.ErrNoTable) {
+				return msg("DROP (does not exist)"), nil
+			}
+			return nil, err
+		}
+		isMV := t.m.MV != nil
+		if st.What == "view" && !isMV {
+			return nil, fmt.Errorf("%s is not a materialized view", st.Name)
+		}
+		if st.What == "table" && isMV {
+			return nil, fmt.Errorf("%s is a materialized view; use DROP MATERIALIZED VIEW", st.Name)
+		}
+		tx.drop(t)
+		if isMV {
+			return msg("DROP MATERIALIZED VIEW"), nil
+		}
+		return msg("DROP TABLE"), nil
+	})
+}

@@ -1,0 +1,363 @@
+package exec
+
+import (
+	"fmt"
+	"sync"
+
+	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
+	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
+	"github.com/xiaobaowan1988/redshift-fake/internal/format"
+	"github.com/xiaobaowan1988/redshift-fake/internal/plan"
+	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
+)
+
+// scanFile is one data file to scan on this worker.
+type scanFile struct {
+	key    string
+	format string
+	dv     string
+	rows   int64
+}
+
+// AssignFiles returns the files of a table this worker must scan.
+// DISTKEY/EVEN data is served by bucket (bucket b -> worker b % N, which
+// keeps co-located joins local); replicated scans read every file; other
+// files are spread round-robin.
+func AssignFiles(m *catalog.Manifest, files []scanFile, worker, workers int, replicated bool) []scanFile {
+	if workers <= 1 || worker < 0 || replicated {
+		return files
+	}
+	var out []scanFile
+	for i, f := range files {
+		b := i
+		if m != nil && m.External == nil && m.DistStyle != catalog.DistAll && i < len(m.Files) {
+			b = m.Files[i].Bucket
+		}
+		if b%workers == worker {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// TableFiles lists a table's data files (external tables are listed from
+// their location).
+func TableFiles(env *Env, m *catalog.Manifest) ([]scanFile, error) {
+	if m.External != nil {
+		fs, err := format.ListFiles(env.Objects, m.External.Location, m.External.Format)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]scanFile, len(fs))
+		for i, f := range fs {
+			out[i] = scanFile{key: f.Key, format: m.External.Format}
+		}
+		return out, nil
+	}
+	out := make([]scanFile, len(m.Files))
+	for i, f := range m.Files {
+		out[i] = scanFile{key: f.Key, format: f.Format, dv: f.DV, rows: f.Rows}
+	}
+	return out, nil
+}
+
+type scanSource struct {
+	env    *Env
+	n      *plan.Node
+	opened []*openFile
+	kernel Kernel // set for a compiled (codegen) pipeline
+}
+
+func newScanSource(env *Env, n *plan.Node) *scanSource { return &scanSource{env: env, n: n} }
+
+type openFile struct {
+	r   format.FileReader
+	dv  *catalog.DeletionVector
+	rgs []int // row offset of each rowgroup within the file
+}
+
+func (s *scanSource) morsels(env *Env) ([]morsel, error) {
+	m, err := env.Catalog.LoadManifest(s.n.ManifestKey)
+	if err != nil {
+		return nil, err
+	}
+	all, err := TableFiles(env, m)
+	if err != nil {
+		return nil, err
+	}
+	files := AssignFiles(m, all, env.Worker, env.Workers, s.n.Replicated)
+	schema := &m.Schema
+	opts := format.Options{Delimiter: ','}
+	if m.External != nil {
+		opts.Header = m.External.Header
+	}
+
+	// Open footers in parallel: they are tiny and every morsel needs them.
+	opened := make([]*openFile, len(files))
+	errs := make([]error, len(files))
+	var wg sync.WaitGroup
+	for i, f := range files {
+		wg.Add(1)
+		go func(i int, f scanFile) {
+			defer wg.Done()
+			r, err := format.Open(env.Objects, f.key, f.format, schema, opts)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			of := &openFile{r: r}
+			if f.dv != "" {
+				if of.dv, err = env.Catalog.LoadDV(catalog.DataFile{DV: f.dv}); err != nil {
+					errs[i] = err
+					r.Close()
+					return
+				}
+			}
+			off := 0
+			for rg := 0; rg < r.NumRowGroups(); rg++ {
+				of.rgs = append(of.rgs, off)
+				off += r.RowGroupRows(rg)
+			}
+			opened[i] = of
+		}(i, f)
+	}
+	wg.Wait()
+	for _, e := range errs {
+		if e != nil {
+			for _, of := range opened {
+				if of != nil {
+					of.r.Close()
+				}
+			}
+			return nil, e
+		}
+	}
+	env.Stats.FilesScanned.Add(int64(len(files)))
+
+	var simple []simplePred
+	for _, c := range expr.Conjuncts(s.n.Filter) {
+		if col, op, val, ok := expr.SimpleCompare(c); ok {
+			simple = append(simple, simplePred{col: s.n.ScanCols[col], op: op, val: val})
+		}
+	}
+	s.opened = opened
+	var ms []morsel
+	for _, of := range opened {
+		for rg := 0; rg < of.r.NumRowGroups(); rg++ {
+			env.Stats.RowGroups.Add(1)
+			if !zoneMapMayMatch(of.r, rg, simple) {
+				env.Stats.ZoneMapPruned.Add(1)
+				continue
+			}
+			of, rg := of, rg
+			ms = append(ms, func(emit func(*vector.Batch) error) error {
+				if s.kernel != nil {
+					return s.runKernel(env, of, rg, emit)
+				}
+				return s.scanRowGroup(env, of, rg, emit)
+			})
+		}
+	}
+	return ms, nil
+}
+
+// cleanup closes the readers once the pipeline is done with them.
+func (s *scanSource) cleanup() {
+	for _, of := range s.opened {
+		if of != nil {
+			s.env.Stats.BytesScanned.Add(of.r.BytesRead())
+			of.r.Close()
+		}
+	}
+	s.opened = nil
+}
+
+type simplePred struct {
+	col int // table column
+	op  expr.Op
+	val types.Value
+}
+
+// zoneMapMayMatch is the RowGroup skip test: false means no row can
+// satisfy all simple predicates, judging only by the footer's min/max.
+func zoneMapMayMatch(r format.FileReader, rg int, preds []simplePred) bool {
+	for _, p := range preds {
+		lo, hi, nulls, ok := r.ColumnStats(rg, p.col)
+		if !ok {
+			if nulls >= int64(r.RowGroupRows(rg)) && nulls > 0 {
+				return false // all NULL: no comparison holds
+			}
+			continue
+		}
+		if lo.Type != p.val.Type && !(lo.Type.IsNumeric() && p.val.Type.IsNumeric()) {
+			continue
+		}
+		cl, ch := types.Compare(lo, p.val), types.Compare(hi, p.val)
+		var may bool
+		switch p.op {
+		case expr.Eq:
+			may = cl <= 0 && ch >= 0
+		case expr.Ne:
+			may = !(cl == 0 && ch == 0)
+		case expr.Lt:
+			may = cl < 0
+		case expr.Le:
+			may = cl <= 0
+		case expr.Gt:
+			may = ch > 0
+		case expr.Ge:
+			may = ch >= 0
+		default:
+			may = true
+		}
+		if !may {
+			return false
+		}
+	}
+	return true
+}
+
+// scanRowGroup reads the filter columns, evaluates the filter batch by
+// batch into selection vectors, and only if any row survives reads the
+// remaining output columns (late materialization).
+func (s *scanSource) scanRowGroup(env *Env, of *openFile, rg int, emit func(*vector.Batch) error) error {
+	n := of.r.RowGroupRows(rg)
+	cols := make([]*vector.Vector, len(s.n.ScanCols))
+	load := func(pos int) error {
+		if cols[pos] != nil {
+			return nil
+		}
+		v, err := of.r.ReadColumn(rg, s.n.ScanCols[pos])
+		if err != nil {
+			return err
+		}
+		if v.Len != n {
+			return fmt.Errorf("column %d has %d rows, rowgroup has %d", s.n.ScanCols[pos], v.Len, n)
+		}
+		cols[pos] = v
+		return nil
+	}
+	var filterCols []int
+	if s.n.Filter != nil {
+		filterCols = s.n.Filter.Columns()
+	}
+	for _, c := range filterCols {
+		if err := load(c); err != nil {
+			return err
+		}
+	}
+	bs := env.batchSize()
+	type part struct {
+		start, n int
+		sel      []int32
+		all      bool
+	}
+	var parts []part
+	live := 0
+	base := of.rgs[rg]
+	for start := 0; start < n; start += bs {
+		bn := min(bs, n-start)
+		b := &vector.Batch{N: bn, Vecs: make([]*vector.Vector, len(cols))}
+		for _, c := range filterCols {
+			b.Vecs[c] = cols[c].Window(start, bn)
+		}
+		if of.dv != nil {
+			sel := make([]int32, 0, bn)
+			for i := 0; i < bn; i++ {
+				if !of.dv.Deleted(base + start + i) {
+					sel = append(sel, int32(i))
+				}
+			}
+			if len(sel) < bn {
+				b.Sel = sel
+			}
+		}
+		if s.n.Filter != nil {
+			expr.Filter(s.n.Filter, b)
+		}
+		if c := b.Count(); c > 0 {
+			parts = append(parts, part{start: start, n: bn, sel: b.Sel, all: b.Sel == nil})
+			live += c
+		}
+	}
+	env.Stats.RowsScanned.Add(int64(n))
+	if live == 0 {
+		env.Stats.LatePruned.Add(1)
+		return nil
+	}
+	for pos := range cols {
+		if err := load(pos); err != nil {
+			return err
+		}
+	}
+	for _, p := range parts {
+		b := &vector.Batch{N: p.n, Vecs: make([]*vector.Vector, len(cols))}
+		for i, c := range cols {
+			b.Vecs[i] = c.Window(p.start, p.n)
+		}
+		if !p.all {
+			b.Sel = p.sel
+		}
+		if err := emit(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runKernel feeds whole column chunks of a RowGroup to a compiled pipeline
+// (step 5) that filters and aggregates in one fused loop, and emits its
+// partial aggregate state.
+func (s *scanSource) runKernel(env *Env, of *openFile, rg int, emit func(*vector.Batch) error) error {
+	n := of.r.RowGroupRows(rg)
+	cols := make([]*vector.Vector, len(s.n.ScanCols))
+	for i, c := range s.n.ScanCols {
+		v, err := of.r.ReadColumn(rg, c)
+		if err != nil {
+			return err
+		}
+		cols[i] = v
+	}
+	var deleted []byte
+	if of.dv != nil {
+		base := of.rgs[rg]
+		for i := 0; i < n; i++ {
+			if of.dv.Deleted(base + i) {
+				if deleted == nil {
+					deleted = make([]byte, (n+7)/8)
+				}
+				deleted[i>>3] |= 1 << (i & 7)
+			}
+		}
+	}
+	env.Stats.RowsScanned.Add(int64(n))
+	env.Stats.CodegenBatches.Add(1)
+	env.Stats.CodegenUsed.Store(true)
+	out, err := s.kernel.Run(cols, n, deleted)
+	if err != nil {
+		return err
+	}
+	return emit(out)
+}
+
+// compileCodegenAgg replaces Scan->(Filter|Project)*->HashAgg with a
+// compiled kernel per RowGroup feeding a state-merging aggregation.
+func compileCodegenAgg(env *Env, n *plan.Node, k Kernel) (*pipeBuilder, error) {
+	scan := n.Inputs[0]
+	for scan.Kind != plan.KScan {
+		scan = scan.Inputs[0]
+	}
+	src := newScanSource(env, scan)
+	src.kernel = k
+	m := *n
+	if n.AggMode == plan.AggPartial {
+		m.AggMode = plan.AggMerge
+	} else {
+		m.AggMode = plan.AggFinal
+	}
+	m.Groups = nil
+	agg := newAggBreaker(env, &m)
+	ap := &pipeline{src: src, sink: agg}
+	return &pipeBuilder{src: agg, deps: []*pipeline{ap}}, nil
+}

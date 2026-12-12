@@ -1,112 +1,117 @@
 package exec
 
 import (
-	"encoding/binary"
-	"math"
+	"sync"
 
-	"github.com/xiaobaowan1988/redshift-fake/internal/colfile"
+	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
+	"github.com/xiaobaowan1988/redshift-fake/internal/plan"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
 )
 
-// sink is the terminal operator of a pipeline; Push is called once per batch.
-// Each worker owns its own sink, so Push needs no locking; partial states
-// are merged when the pipeline finishes (the blocking boundary).
-type sink interface {
-	Push(b *Batch)
-	Merge(other sink)
-	Rows() [][]types.Value
+// aggState holds one aggregate's state for every group, column-wise.
+type aggState struct {
+	call plan.AggCall
+	i    []int64   // int sum, int/bool min/max
+	f    []float64 // float sum / avg sum / float min/max
+	s    []string  // string min/max
+	cnt  []int64   // inputs seen (non-NULL); also "has value" for min/max
 }
 
-// aggCol holds one aggregate's state for every group, column-wise.
-type aggCol struct {
-	types.BoundAgg
-	i   []int64   // int sum / min / max
-	f   []float64 // float sum / min / max, and avg's running sum
-	s   []string  // string min / max
-	cnt []int64   // non-NULL inputs seen (also the "has value" flag)
-}
-
-func (a *aggCol) grow() {
+func (a *aggState) grow() {
 	a.i, a.f, a.s, a.cnt = append(a.i, 0), append(a.f, 0), append(a.s, ""), append(a.cnt, 0)
 }
 
-// hashAgg is the HashAgg operator.
-type hashAgg struct {
-	bq      *types.BoundQuery
-	noGroup bool
-	groups  map[string]int32
-	keys    []string        // encoded key per group
-	vals    [][]types.Value // group-by values per group
-	aggs    []aggCol
-	gids    []int32
-	kb      []byte
+// aggTable is a hash table from group key to aggregate states.
+type aggTable struct {
+	n         *plan.Node
+	groupT    []types.Type
+	index     map[string]int32
+	keys      []string
+	groupVals [][]types.Value
+	states    []aggState
+	size      int64
+	kb        []byte
+	gids      []int32
 }
 
-func newHashAgg(bq *types.BoundQuery) *hashAgg {
-	h := &hashAgg{bq: bq, noGroup: len(bq.GroupBy) == 0, groups: map[string]int32{}, gids: make([]int32, BatchSize)}
-	for _, a := range bq.Aggs {
-		h.aggs = append(h.aggs, aggCol{BoundAgg: a})
+func newAggTable(n *plan.Node) *aggTable {
+	t := &aggTable{n: n, index: map[string]int32{}}
+	for _, g := range n.Groups {
+		t.groupT = append(t.groupT, g.T)
 	}
-	if h.noGroup {
-		h.addGroup("", nil)
+	for _, a := range n.Aggs {
+		t.states = append(t.states, aggState{call: a})
 	}
-	return h
+	if len(n.Groups) == 0 {
+		t.group("", nil)
+	}
+	return t
 }
 
-func (h *hashAgg) addGroup(key string, vals []types.Value) int32 {
-	g := int32(len(h.keys))
-	h.groups[key] = g
-	h.keys = append(h.keys, key)
-	h.vals = append(h.vals, vals)
-	for i := range h.aggs {
-		h.aggs[i].grow()
+func (t *aggTable) group(key string, vals []types.Value) int32 {
+	g, ok := t.index[key]
+	if ok {
+		return g
 	}
+	g = int32(len(t.keys))
+	t.index[key] = g
+	t.keys = append(t.keys, key)
+	t.groupVals = append(t.groupVals, vals)
+	for i := range t.states {
+		t.states[i].grow()
+	}
+	t.size += int64(len(key)*2+64) + int64(40*len(t.states))
 	return g
 }
 
-func appendKey(b []byte, c *colfile.ColumnData, i int) []byte {
-	if c.IsNull(i) {
-		return append(b, 0)
+// groupIDs maps each live row's group key vectors to group ids.
+func (t *aggTable) groupIDs(keys []*vector.Vector, n int) []int32 {
+	if cap(t.gids) < n {
+		t.gids = make([]int32, n)
 	}
-	b = append(b, 1)
-	switch c.Type {
-	case types.Int64:
-		return binary.LittleEndian.AppendUint64(b, uint64(c.I64[i]))
-	case types.Float64:
-		return binary.LittleEndian.AppendUint64(b, math.Float64bits(c.F64[i]))
-	default:
-		s := c.StrBytes(i)
-		b = binary.LittleEndian.AppendUint32(b, uint32(len(s)))
-		return append(b, s...)
+	gids := t.gids[:n]
+	if len(keys) == 0 {
+		for i := range gids {
+			gids[i] = 0
+		}
+		return gids
 	}
+	for k := 0; k < n; k++ {
+		t.kb = t.kb[:0]
+		for _, v := range keys {
+			t.kb = v.AppendKey(t.kb, k)
+		}
+		g, ok := t.index[string(t.kb)]
+		if !ok {
+			vals := make([]types.Value, len(keys))
+			for j, v := range keys {
+				vals[j] = v.Value(k)
+			}
+			g = t.group(string(t.kb), vals)
+		}
+		gids[k] = g
+	}
+	return gids
 }
 
-func (h *hashAgg) Push(b *Batch) {
-	sel := b.selection()
-	gids := h.gids[:len(sel)]
-	if !h.noGroup {
-		for k, r := range sel {
-			row := b.Start + int(r)
-			h.kb = h.kb[:0]
-			for _, gc := range h.bq.GroupBy {
-				h.kb = appendKey(h.kb, b.Cols[gc], row)
-			}
-			g, ok := h.groups[string(h.kb)] // lookup does not allocate
-			if !ok {
-				vals := make([]types.Value, len(h.bq.GroupBy))
-				for j, gc := range h.bq.GroupBy {
-					vals[j] = b.Cols[gc].Value(row)
-				}
-				g = h.addGroup(string(h.kb), vals)
-			}
-			gids[k] = g
-		}
+// addRaw aggregates raw input rows (complete / partial modes).
+func (t *aggTable) addRaw(b *vector.Batch) {
+	n := b.Count()
+	if n == 0 {
+		return
 	}
-	for ai := range h.aggs {
-		a := &h.aggs[ai]
-		if a.Col < 0 { // COUNT(*)
-			if h.noGroup {
-				a.cnt[0] += int64(len(sel))
+	keys := make([]*vector.Vector, len(t.n.Groups))
+	for i, g := range t.n.Groups {
+		keys[i] = expr.EvalVec(g, b)
+	}
+	gids := t.groupIDs(keys, n)
+	noGroup := len(keys) == 0
+	for ai := range t.states {
+		a := &t.states[ai]
+		if a.call.Arg == nil { // COUNT(*)
+			if noGroup {
+				a.cnt[0] += int64(n)
 			} else {
 				for _, g := range gids {
 					a.cnt[g]++
@@ -114,79 +119,82 @@ func (h *hashAgg) Push(b *Batch) {
 			}
 			continue
 		}
-		h.update(a, b.Cols[a.Col], b.Start, sel, gids)
+		v := expr.EvalVec(a.call.Arg, b)
+		updateRaw(a, v, gids, noGroup)
 	}
 }
 
-func (h *hashAgg) update(a *aggCol, c *colfile.ColumnData, start int, sel []uint16, gids []int32) {
-	// Fast path: no GROUP BY, no NULLs: a tight branch-free reduction over
-	// the selection vector.
-	if h.noGroup && c.Nulls == nil {
+func updateRaw(a *aggState, v *vector.Vector, gids []int32, noGroup bool) {
+	n := v.Len
+	fn := a.call.Func
+	// Fast path: no GROUP BY, no NULLs: a tight branch-free reduction.
+	if noGroup && v.Nulls == nil {
 		switch {
-		case a.Func == types.Count:
-			a.cnt[0] += int64(len(sel))
+		case fn == "count":
+			a.cnt[0] += int64(n)
 			return
-		case (a.Func == types.Sum || a.Func == types.Avg) && c.Type == types.Int64:
-			v := c.I64[start:]
+		case (fn == "sum" || fn == "avg") && v.Type == types.Int64:
 			var s int64
-			for _, r := range sel {
-				s += v[r]
+			for _, x := range v.I64[:n] {
+				s += x
 			}
-			a.i[0] += s
-			a.f[0] += float64(s)
-			a.cnt[0] += int64(len(sel))
+			if fn == "sum" {
+				a.i[0] += s
+			} else {
+				a.f[0] += float64(s)
+			}
+			a.cnt[0] += int64(n)
 			return
-		case (a.Func == types.Sum || a.Func == types.Avg) && c.Type == types.Float64:
-			v := c.F64[start:]
+		case (fn == "sum" || fn == "avg") && v.Type == types.Float64:
 			var s float64
-			for _, r := range sel {
-				s += v[r]
+			for _, x := range v.F64[:n] {
+				s += x
 			}
 			a.f[0] += s
-			a.cnt[0] += int64(len(sel))
+			a.cnt[0] += int64(n)
 			return
 		}
 	}
-	for k, r := range sel {
-		row := start + int(r)
-		if c.IsNull(row) {
+	for k := 0; k < n; k++ {
+		if v.IsNull(k) {
 			continue
 		}
-		g := int32(0)
-		if !h.noGroup {
-			g = gids[k]
-		}
+		g := gids[k]
 		first := a.cnt[g] == 0
 		a.cnt[g]++
-		switch a.Func {
-		case types.Sum, types.Avg:
-			if c.Type == types.Int64 {
-				a.i[g] += c.I64[row]
-				a.f[g] += float64(c.I64[row])
+		switch fn {
+		case "sum":
+			if v.Type == types.Float64 {
+				a.f[g] += v.F64[k]
 			} else {
-				a.f[g] += c.F64[row]
+				a.i[g] += v.I64[k]
 			}
-		case types.Min, types.Max:
-			less := a.Func == types.Min
-			switch c.Type {
-			case types.Int64:
-				if v := c.I64[row]; first || better(v, a.i[g], less) {
-					a.i[g] = v
-				}
+		case "avg":
+			if v.Type == types.Float64 {
+				a.f[g] += v.F64[k]
+			} else {
+				a.f[g] += float64(v.I64[k])
+			}
+		case "min", "max":
+			less := fn == "min"
+			switch v.Type {
 			case types.Float64:
-				if v := c.F64[row]; first || better(v, a.f[g], less) {
-					a.f[g] = v
+				if x := v.F64[k]; first || better(x, a.f[g], less) {
+					a.f[g] = x
+				}
+			case types.String:
+				if x := v.Str(k); first || better(x, a.s[g], less) {
+					a.s[g] = string(v.StrBytes(k))
 				}
 			default:
-				if v := c.Str(row); first || better(v, a.s[g], less) {
-					a.s[g] = string(c.StrBytes(row)) // copy: the chunk is transient
+				if x := v.I64[k]; first || better(x, a.i[g], less) {
+					a.i[g] = x
 				}
 			}
 		}
 	}
 }
 
-// better reports whether v should replace cur for MIN (less) or MAX.
 func better[T int64 | float64 | string](v, cur T, less bool) bool {
 	if less {
 		return v < cur
@@ -194,83 +202,310 @@ func better[T int64 | float64 | string](v, cur T, less bool) bool {
 	return v > cur
 }
 
-func (h *hashAgg) Merge(other sink) {
-	o := other.(*hashAgg)
-	for og, key := range o.keys {
-		g, ok := h.groups[key]
-		if !ok {
-			g = h.addGroup(key, o.vals[og])
-		}
-		for ai := range h.aggs {
-			a, b := &h.aggs[ai], &o.aggs[ai]
-			if b.cnt[og] == 0 {
-				continue
-			}
-			if a.cnt[g] == 0 {
-				a.i[g], a.f[g], a.s[g], a.cnt[g] = b.i[og], b.f[og], b.s[og], b.cnt[og]
-				continue
-			}
-			a.cnt[g] += b.cnt[og]
-			switch a.Func {
-			case types.Sum, types.Avg:
-				a.i[g] += b.i[og]
-				a.f[g] += b.f[og]
-			case types.Min:
-				a.i[g], a.f[g], a.s[g] = min(a.i[g], b.i[og]), min(a.f[g], b.f[og]), min(a.s[g], b.s[og])
-			case types.Max:
-				a.i[g], a.f[g], a.s[g] = max(a.i[g], b.i[og]), max(a.f[g], b.f[og]), max(a.s[g], b.s[og])
-			}
-		}
+// addStates merges partial-state rows (final / merge modes): columns are
+// the group keys followed by each aggregate's state columns.
+func (t *aggTable) addStates(b *vector.Batch) {
+	b = b.Compact()
+	n := b.N
+	if n == 0 {
+		return
 	}
-}
-
-func (h *hashAgg) Rows() [][]types.Value {
-	rows := make([][]types.Value, 0, len(h.keys))
-	for g := range h.keys {
-		out := make([]types.Value, len(h.bq.Out))
-		for k, o := range h.bq.Out {
-			if o.GroupIdx >= 0 {
-				out[k] = h.vals[g][o.GroupIdx]
-				continue
-			}
-			a := &h.aggs[o.AggIdx]
-			switch {
-			case a.Func == types.Count:
-				out[k] = types.IntValue(a.cnt[g])
-			case a.cnt[g] == 0:
-				out[k] = types.NullValue(a.OutType)
-			case a.Func == types.Avg:
-				out[k] = types.FloatValue(a.f[g] / float64(a.cnt[g]))
-			case a.OutType == types.Int64:
-				out[k] = types.IntValue(a.i[g])
-			case a.OutType == types.Float64:
-				out[k] = types.FloatValue(a.f[g])
+	g := len(t.n.Groups)
+	keys := make([]*vector.Vector, g)
+	for i, e := range t.n.Groups {
+		keys[i] = expr.EvalVec(e, b)
+	}
+	gids := t.groupIDs(keys, n)
+	col := g
+	for ai := range t.states {
+		a := &t.states[ai]
+		st := a.call.StateTypes()
+		s0 := b.Vecs[col]
+		var s1 *vector.Vector
+		if len(st) > 1 {
+			s1 = b.Vecs[col+1]
+		}
+		col += len(st)
+		for k := 0; k < n; k++ {
+			gi := gids[k]
+			switch a.call.Func {
+			case "count":
+				a.cnt[gi] += s0.I64[k]
+			case "sum", "avg":
+				if s1.I64[k] == 0 {
+					continue
+				}
+				if s0.Type == types.Float64 {
+					a.f[gi] += s0.F64[k]
+				} else {
+					a.i[gi] += s0.I64[k]
+				}
+				a.cnt[gi] += s1.I64[k]
 			default:
-				out[k] = types.StringValue(a.s[g])
+				if s0.IsNull(k) {
+					continue
+				}
+				first := a.cnt[gi] == 0
+				a.cnt[gi]++
+				less := a.call.Func == "min"
+				switch s0.Type {
+				case types.Float64:
+					if x := s0.F64[k]; first || better(x, a.f[gi], less) {
+						a.f[gi] = x
+					}
+				case types.String:
+					if x := s0.Str(k); first || better(x, a.s[gi], less) {
+						a.s[gi] = string(s0.StrBytes(k))
+					}
+				default:
+					if x := s0.I64[k]; first || better(x, a.i[gi], less) {
+						a.i[gi] = x
+					}
+				}
 			}
 		}
-		rows = append(rows, out)
 	}
-	return rows
 }
 
-// projection materializes the selected rows of the output columns. It is
-// the only place row values are built, and only for rows that survived
-// every filter.
-type projection struct {
-	bq   *types.BoundQuery
-	rows [][]types.Value
+// mergeTable folds another table (same plan node) into t.
+func (t *aggTable) mergeTable(o *aggTable) {
+	if len(o.keys) == 0 {
+		return
+	}
+	t.addStates(o.stateBatch())
 }
 
-func (p *projection) Push(b *Batch) {
-	for _, r := range b.selection() {
-		row := make([]types.Value, len(p.bq.Out))
-		for k, o := range p.bq.Out {
-			row[k] = b.Cols[o.ProjCol].Value(b.Start + int(r))
+// stateBatch renders the table as partial-state rows.
+func (t *aggTable) stateBatch() *vector.Batch {
+	ng := len(t.keys)
+	out := &vector.Batch{N: ng}
+	for c, gt := range t.groupT {
+		bl := vector.NewBuilder(gt, ng)
+		for g := 0; g < ng; g++ {
+			bl.Append(t.groupVals[g][c])
 		}
-		p.rows = append(p.rows, row)
+		out.Vecs = append(out.Vecs, bl.Build())
+	}
+	for ai := range t.states {
+		a := &t.states[ai]
+		st := a.call.StateTypes()
+		b0 := vector.NewBuilder(st[0], ng)
+		var b1 *vector.Builder
+		if len(st) > 1 {
+			b1 = vector.NewBuilder(st[1], ng)
+		}
+		for g := 0; g < ng; g++ {
+			switch a.call.Func {
+			case "count":
+				b0.AppendInt(a.cnt[g])
+			case "sum", "avg":
+				if st[0] == types.Float64 {
+					b0.AppendFloat(a.f[g])
+				} else {
+					b0.AppendInt(a.i[g])
+				}
+				b1.AppendInt(a.cnt[g])
+			default:
+				if a.cnt[g] == 0 {
+					b0.AppendNull()
+				} else {
+					b0.Append(a.value(int32(g), st[0]))
+				}
+			}
+		}
+		out.Vecs = append(out.Vecs, b0.Build())
+		if b1 != nil {
+			out.Vecs = append(out.Vecs, b1.Build())
+		}
+	}
+	return out
+}
+
+func (a *aggState) value(g int32, t types.Type) types.Value {
+	switch t {
+	case types.Float64:
+		return types.FloatValue(a.f[g])
+	case types.String:
+		return types.StringValue(a.s[g])
+	default:
+		return types.Value{Type: t, I: a.i[g]}
 	}
 }
 
-func (p *projection) Merge(other sink)      { p.rows = append(p.rows, other.(*projection).rows...) }
-func (p *projection) Rows() [][]types.Value { return p.rows }
+// finalBatch renders final aggregate values.
+func (t *aggTable) finalBatch() *vector.Batch {
+	ng := len(t.keys)
+	out := &vector.Batch{N: ng}
+	for c, gt := range t.groupT {
+		bl := vector.NewBuilder(gt, ng)
+		for g := 0; g < ng; g++ {
+			bl.Append(t.groupVals[g][c])
+		}
+		out.Vecs = append(out.Vecs, bl.Build())
+	}
+	for ai := range t.states {
+		a := &t.states[ai]
+		bl := vector.NewBuilder(a.call.T, ng)
+		for g := int32(0); g < int32(ng); g++ {
+			switch {
+			case a.call.Func == "count":
+				bl.AppendInt(a.cnt[g])
+			case a.cnt[g] == 0:
+				bl.AppendNull()
+			case a.call.Func == "avg":
+				bl.AppendFloat(a.f[g] / float64(a.cnt[g]))
+			default:
+				bl.Append(a.value(g, a.call.T))
+			}
+		}
+		out.Vecs = append(out.Vecs, bl.Build())
+	}
+	return out
+}
+
+func (t *aggTable) output() *vector.Batch {
+	switch t.n.AggMode {
+	case plan.AggPartial, plan.AggMerge:
+		return t.stateBatch()
+	}
+	return t.finalBatch()
+}
+
+// ---- breaker ----
+
+type aggBreaker struct {
+	env *Env
+	n   *plan.Node
+	materialized
+
+	mu     sync.Mutex
+	tables []*aggTable
+	spill  *spillSet // partitions of spilled partial states
+}
+
+func newAggBreaker(env *Env, n *plan.Node) *aggBreaker { return &aggBreaker{env: env, n: n} }
+
+type aggLocal struct {
+	ab    *aggBreaker
+	t     *aggTable
+	limit int64
+}
+
+func (ab *aggBreaker) local() Op {
+	l := &aggLocal{ab: ab, t: newAggTable(ab.n)}
+	if ab.env.MemBudget > 0 {
+		l.limit = max(ab.env.MemBudget/int64(ab.env.threads()), 1<<16)
+	}
+	return l
+}
+
+func (ab *aggBreaker) statesInput() bool {
+	return ab.n.AggMode == plan.AggFinal || ab.n.AggMode == plan.AggMerge
+}
+
+func (l *aggLocal) Push(b *vector.Batch) error {
+	if l.ab.statesInput() {
+		l.t.addStates(b)
+	} else {
+		l.t.addRaw(b)
+	}
+	if l.limit > 0 && l.t.size > l.limit && len(l.ab.n.Groups) > 0 {
+		// Over budget: write the partial states to disk partitions and
+		// start a fresh table.
+		if err := l.ab.spillTable(l.t); err != nil {
+			return err
+		}
+		l.t = newAggTable(l.ab.n)
+	}
+	return nil
+}
+
+func (l *aggLocal) Close() error {
+	l.ab.mu.Lock()
+	l.ab.tables = append(l.ab.tables, l.t)
+	l.ab.mu.Unlock()
+	return nil
+}
+
+func (ab *aggBreaker) spillTable(t *aggTable) error {
+	ab.mu.Lock()
+	if ab.spill == nil {
+		s, err := newSpillSet(ab.env, "agg", spillPartitions)
+		if err != nil {
+			ab.mu.Unlock()
+			return err
+		}
+		ab.spill = s
+	}
+	s := ab.spill
+	ab.mu.Unlock()
+	notePeak(ab.env, t.size)
+	ab.env.Stats.SpillEvents.Add(1)
+	return s.writePartitioned(t.stateBatch(), len(t.groupT))
+}
+
+func (ab *aggBreaker) finish(env *Env) error {
+	if ab.spill == nil {
+		var total int64
+		final := ab.tables[0]
+		for _, t := range ab.tables {
+			total += t.size
+		}
+		notePeak(env, total)
+		merged := ab.mergeNode()
+		if len(ab.tables) > 1 {
+			final = newAggTable(merged)
+			for _, t := range ab.tables {
+				final.mergeTable(t)
+			}
+			final.n = ab.n
+		}
+		ab.emit(final.output())
+		return nil
+	}
+	// Spilled: push the in-memory remainder to the partitions too, then
+	// aggregate each partition independently (a group lives in exactly one).
+	for _, t := range ab.tables {
+		if len(t.keys) > 0 {
+			if err := ab.spill.writePartitioned(t.stateBatch(), len(t.groupT)); err != nil {
+				return err
+			}
+		}
+	}
+	ab.tables = nil
+	defer ab.spill.remove()
+	merged := ab.mergeNode()
+	for p := 0; p < ab.spill.parts; p++ {
+		t := newAggTable(merged)
+		err := ab.spill.read(p, func(b *vector.Batch) error {
+			t.addStates(b)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		notePeak(env, t.size)
+		t.n = ab.n
+		if len(t.keys) > 0 {
+			ab.emit(t.output())
+		}
+	}
+	return nil
+}
+
+// mergeNode is the plan node for re-aggregating state rows of ab.n.
+func (ab *aggBreaker) mergeNode() *plan.Node {
+	m := *ab.n
+	m.AggMode = plan.AggMerge
+	m.Groups = make([]*expr.Expr, len(ab.n.Groups))
+	for i, g := range ab.n.Groups {
+		m.Groups[i] = expr.Col(i, g.T, "")
+	}
+	return &m
+}
+
+func (ab *aggBreaker) emit(b *vector.Batch) {
+	for _, part := range vector.Split(b, vector.BatchSize) {
+		ab.add(part)
+	}
+}

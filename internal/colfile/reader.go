@@ -1,137 +1,127 @@
 package colfile
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
 )
 
-// ColumnData is one decoded column chunk: a contiguous typed array for a
-// whole RowGroup. Vector batches are windows into it, so batching never
-// copies column data.
-type ColumnData struct {
-	Type    types.Type
-	N       int
-	Nulls   []byte // NULL bitmap (bit set = NULL); nil when the chunk has no NULLs
-	I64     []int64
-	F64     []float64
-	Offsets []uint32 // strings: N+1 offsets into Bytes
-	Bytes   []byte
+// Source is anything the reader can fetch byte ranges from: a local file,
+// an object-store object, or a cached object.
+type Source interface {
+	io.ReaderAt
+	Size() int64
+	Close() error
 }
 
-// IsNull reports whether row i is NULL.
-func (c *ColumnData) IsNull(i int) bool {
-	return c.Nulls != nil && c.Nulls[i>>3]&(1<<(i&7)) != 0
+type fileSource struct {
+	*os.File
+	size int64
 }
 
-// StrBytes returns row i's string bytes without copying.
-func (c *ColumnData) StrBytes(i int) []byte { return c.Bytes[c.Offsets[i]:c.Offsets[i+1]] }
-
-// Str returns row i's string, sharing memory with the chunk.
-func (c *ColumnData) Str(i int) string {
-	b := c.StrBytes(i)
-	if len(b) == 0 {
-		return ""
-	}
-	return unsafe.String(&b[0], len(b))
-}
-
-// Value materializes row i as a Value (copying strings so the result can
-// outlive the chunk).
-func (c *ColumnData) Value(i int) types.Value {
-	if c.IsNull(i) {
-		return types.NullValue(c.Type)
-	}
-	switch c.Type {
-	case types.Int64:
-		return types.IntValue(c.I64[i])
-	case types.Float64:
-		return types.FloatValue(c.F64[i])
-	default:
-		return types.StringValue(string(c.StrBytes(i)))
-	}
-}
+func (f fileSource) Size() int64 { return f.size }
 
 // Reader reads a `.col` file. It is safe for concurrent use.
 type Reader struct {
-	f         *os.File
+	src       Source
 	Footer    *Footer
-	size      int64
 	bytesRead atomic.Int64
 }
 
-// Open reads the trailer and footer of path.
+// Open opens a local `.col` file.
 func Open(path string) (*Reader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	r := &Reader{f: f}
-	if err := r.init(); err != nil {
+	st, err := f.Stat()
+	if err != nil {
 		f.Close()
+		return nil, err
+	}
+	r, err := NewReader(fileSource{f, st.Size()})
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return r, nil
 }
 
-func (r *Reader) init() error {
-	st, err := r.f.Stat()
-	if err != nil {
-		return err
+// NewReader reads the trailer and footer from src. On error src is closed.
+func NewReader(src Source) (*Reader, error) {
+	r := &Reader{src: src}
+	if err := r.init(); err != nil {
+		src.Close()
+		return nil, err
 	}
-	r.size = st.Size()
-	if r.size < int64(len(headerMagic)+trailerSize) {
+	return r, nil
+}
+
+func (r *Reader) init() error {
+	size := r.src.Size()
+	if size < int64(len(headerMagic)+trailerSize) {
 		return fmt.Errorf("colfile: file too small")
 	}
 	var t [trailerSize]byte
-	if err := r.readAt(t[:], r.size-trailerSize); err != nil {
+	if err := r.readAt(t[:], size-trailerSize); err != nil {
 		return err
 	}
 	if binary.LittleEndian.Uint32(t[4:]) != trailerMagic {
 		return fmt.Errorf("colfile: bad trailer magic")
 	}
 	flen := int64(binary.LittleEndian.Uint32(t[0:]))
-	if flen > r.size-trailerSize-int64(len(headerMagic)) {
+	if flen > size-trailerSize-int64(len(headerMagic)) {
 		return fmt.Errorf("colfile: bad footer length %d", flen)
 	}
 	fb := make([]byte, flen)
-	if err := r.readAt(fb, r.size-trailerSize-flen); err != nil {
+	if err := r.readAt(fb, size-trailerSize-flen); err != nil {
 		return err
 	}
+	var err error
 	r.Footer, err = decodeFooter(fb)
 	return err
 }
 
 func (r *Reader) readAt(b []byte, off int64) error {
-	n, err := r.f.ReadAt(b, off)
+	n, err := r.src.ReadAt(b, off)
 	r.bytesRead.Add(int64(n))
-	if err != nil {
+	if err != nil && !(err == io.EOF && n == len(b)) {
 		return err
 	}
 	return nil
 }
 
-// Close closes the file.
-func (r *Reader) Close() error { return r.f.Close() }
+// Close closes the underlying source.
+func (r *Reader) Close() error { return r.src.Close() }
 
-// Schema returns the table schema.
+// Schema returns the file schema.
 func (r *Reader) Schema() *types.Schema { return &r.Footer.Schema }
 
-// Size returns the file size in bytes.
-func (r *Reader) Size() int64 { return r.size }
+// Size returns the file size.
+func (r *Reader) Size() int64 { return r.src.Size() }
 
-// BytesRead returns the total bytes fetched from disk so far, including
-// the trailer and footer.
+// BytesRead returns bytes fetched so far (trailer and footer included).
 func (r *Reader) BytesRead() int64 { return r.bytesRead.Load() }
 
+// NumRowGroups returns the number of RowGroups.
+func (r *Reader) NumRowGroups() int { return len(r.Footer.RowGroups) }
+
+// RowGroupRows returns the row count of a RowGroup.
+func (r *Reader) RowGroupRows(rg int) int { return r.Footer.RowGroups[rg].NumRows }
+
+// ColumnStats returns a chunk's zone map.
+func (r *Reader) ColumnStats(rg, col int) (lo, hi types.Value, nulls int64, ok bool) {
+	ch := r.Footer.RowGroups[rg].Chunks[col]
+	return ch.Min, ch.Max, int64(ch.NullCount), ch.HasStats
+}
+
 // ReadColumn fetches and decodes exactly one column chunk's byte range.
-func (r *Reader) ReadColumn(rg, col int) (*ColumnData, error) {
+func (r *Reader) ReadColumn(rg, col int) (*vector.Vector, error) {
 	meta := r.Footer.RowGroups[rg]
 	ch := meta.Chunks[col]
 	buf := make([]byte, ch.Length)
@@ -141,8 +131,8 @@ func (r *Reader) ReadColumn(rg, col int) (*ColumnData, error) {
 	return decodeChunk(buf, r.Footer.Schema.Cols[col].Type, meta.NumRows, ch.NullCount)
 }
 
-func decodeChunk(buf []byte, t types.Type, n int, nullCount uint32) (*ColumnData, error) {
-	c := &ColumnData{Type: t, N: n}
+func decodeChunk(buf []byte, t types.Type, n int, nullCount uint32) (*vector.Vector, error) {
+	c := &vector.Vector{Type: t, Len: n}
 	if nullCount > 0 {
 		bm := (n + 7) / 8
 		if len(buf) < bm {
@@ -151,19 +141,19 @@ func decodeChunk(buf []byte, t types.Type, n int, nullCount uint32) (*ColumnData
 		c.Nulls, buf = buf[:bm], buf[bm:]
 	}
 	switch t {
-	case types.Int64, types.Float64:
+	case types.Int64, types.Bool, types.Float64:
 		if len(buf) != 8*n {
 			return nil, fmt.Errorf("colfile: chunk size %d, want %d", len(buf), 8*n)
 		}
-		if t == types.Int64 {
-			c.I64 = make([]int64, n)
-			for i := range c.I64 {
-				c.I64[i] = int64(binary.LittleEndian.Uint64(buf[8*i:]))
-			}
-		} else {
+		if t == types.Float64 {
 			c.F64 = make([]float64, n)
 			for i := range c.F64 {
 				c.F64[i] = math.Float64frombits(binary.LittleEndian.Uint64(buf[8*i:]))
+			}
+		} else {
+			c.I64 = make([]int64, n)
+			for i := range c.I64 {
+				c.I64[i] = int64(binary.LittleEndian.Uint64(buf[8*i:]))
 			}
 		}
 	case types.String:
@@ -181,6 +171,3 @@ func decodeChunk(buf []byte, t types.Type, n int, nullCount uint32) (*ColumnData
 	}
 	return c, nil
 }
-
-// CompareStr compares a string column value against s without allocating.
-func CompareStr(c *ColumnData, i int, s []byte) int { return bytes.Compare(c.StrBytes(i), s) }

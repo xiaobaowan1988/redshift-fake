@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
 )
 
 // WriterOptions configures a Writer.
@@ -37,10 +38,10 @@ type colBuf struct {
 func (c *colBuf) append(v types.Value) {
 	c.nulls = append(c.nulls, v.Null)
 	switch c.typ {
-	case types.Int64:
+	case types.Int64, types.Bool:
 		c.i64 = append(c.i64, v.I)
 	case types.Float64:
-		c.f64 = append(c.f64, v.F)
+		c.f64 = append(c.f64, v.AsFloat())
 	case types.String:
 		c.str = append(c.str, v.S)
 	}
@@ -62,7 +63,7 @@ func (c *colBuf) compare(i, j int) int {
 		return 1
 	}
 	switch c.typ {
-	case types.Int64:
+	case types.Int64, types.Bool:
 		return cmpOrdered(c.i64[i], c.i64[j])
 	case types.Float64:
 		return cmpOrdered(c.f64[i], c.f64[j])
@@ -136,7 +137,7 @@ func (w *Writer) Append(row []types.Value) error {
 		return fmt.Errorf("row has %d values, schema has %d", len(row), len(w.bufs))
 	}
 	for i, v := range row {
-		if !v.Null && v.Type != w.bufs[i].typ {
+		if !v.Null && v.Type != w.bufs[i].typ && !(v.Type == types.Int64 && w.bufs[i].typ == types.Float64) {
 			return fmt.Errorf("column %s: got %v, want %v", w.footer.Schema.Cols[i].Name, v.Type, w.bufs[i].typ)
 		}
 	}
@@ -148,6 +149,51 @@ func (w *Writer) Append(row []types.Value) error {
 		return w.flush()
 	}
 	return nil
+}
+
+// AppendBatch adds the live rows of b, whose columns must match the schema.
+func (w *Writer) AppendBatch(b *vector.Batch) error {
+	if len(b.Vecs) != len(w.bufs) {
+		return fmt.Errorf("batch has %d columns, schema has %d", len(b.Vecs), len(w.bufs))
+	}
+	n := b.Count()
+	for c, v := range b.Vecs {
+		buf := &w.bufs[c]
+		if v.Type != buf.typ {
+			return fmt.Errorf("column %s: got %v, want %v", w.footer.Schema.Cols[c].Name, v.Type, buf.typ)
+		}
+		for k := 0; k < n; k++ {
+			r := b.Row(k)
+			null := v.IsNull(r)
+			buf.nulls = append(buf.nulls, null)
+			switch buf.typ {
+			case types.Int64, types.Bool:
+				buf.i64 = append(buf.i64, v.I64[r])
+			case types.Float64:
+				buf.f64 = append(buf.f64, v.F64[r])
+			case types.String:
+				if null {
+					buf.str = append(buf.str, "")
+				} else {
+					buf.str = append(buf.str, string(v.StrBytes(r)))
+				}
+			}
+		}
+	}
+	w.buffered += n
+	if w.buffered >= w.opts.SortBufferRows {
+		return w.flush()
+	}
+	return nil
+}
+
+// Rows returns the number of rows appended so far.
+func (w *Writer) Rows() int {
+	n := w.buffered
+	for _, rg := range w.footer.RowGroups {
+		n += rg.NumRows
+	}
+	return n
 }
 
 // flush sorts the buffered rows by SORTKEY and writes them as RowGroups.
@@ -218,7 +264,7 @@ func encodeChunk(b []byte, c *colBuf, rows []int) ([]byte, ChunkMeta) {
 		b = append(b, bm...)
 	}
 	switch c.typ {
-	case types.Int64:
+	case types.Int64, types.Bool:
 		var lo, hi int64 = math.MaxInt64, math.MinInt64
 		for _, r := range rows {
 			v := c.i64[r]
@@ -230,7 +276,7 @@ func encodeChunk(b []byte, c *colBuf, rows []int) ([]byte, ChunkMeta) {
 			b = binary.LittleEndian.AppendUint64(b, uint64(v))
 		}
 		if int(meta.NullCount) < n {
-			meta.HasStats, meta.Min, meta.Max = true, types.IntValue(lo), types.IntValue(hi)
+			meta.HasStats, meta.Min, meta.Max = true, types.Value{Type: c.typ, I: lo}, types.Value{Type: c.typ, I: hi}
 		}
 	case types.Float64:
 		lo, hi := math.Inf(1), math.Inf(-1)

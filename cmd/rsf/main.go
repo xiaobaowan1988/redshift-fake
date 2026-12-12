@@ -1,45 +1,52 @@
-// Command rsf is the command-line front end for the engine.
+// Command rsf is the command-line front end of the engine.
 //
-//	rsf gen     -dir data -rows 1000000          generate orders.tbl and orders.col
-//	rsf query   -dir data [-engine col|row] SQL  run one query
-//	rsf bench   -dir data SQL                    run on both engines, compare
-//	rsf inspect -dir data [-table orders]        dump the .col footer / zone maps
+// Single process (embedded metastore, local object store, in-process workers):
+//
+//	rsf gen     -dir data -rows 1000000          create and load the orders table (+ orders.tbl)
+//	rsf sql     -dir data [-workers N] [-e SQL]  run SQL (interactive without -e)
+//	rsf bench   -dir data SQL                    step-0 row store vs. the columnar MPP engine
+//	rsf inspect -dir data [-table orders]        files, buckets and zone maps of a table
+//
+// Cluster (step 3): see `rsf meta`, `rsf worker`, `rsf coordinator`.
 package main
 
 import (
+	"bufio"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/colfile"
 	"github.com/xiaobaowan1988/redshift-fake/internal/datagen"
-	"github.com/xiaobaowan1988/redshift-fake/internal/exec"
+	"github.com/xiaobaowan1988/redshift-fake/internal/engine"
 	"github.com/xiaobaowan1988/redshift-fake/internal/rowstore"
-	"github.com/xiaobaowan1988/redshift-fake/internal/sqlparse"
+	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
+
+var commands = map[string]func([]string) error{
+	"gen":     cmdGen,
+	"sql":     cmdSQL,
+	"bench":   cmdBench,
+	"inspect": cmdInspect,
+}
 
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 	}
-	var err error
-	switch os.Args[1] {
-	case "gen":
-		err = cmdGen(os.Args[2:])
-	case "query":
-		err = cmdQuery(os.Args[2:])
-	case "bench":
-		err = cmdBench(os.Args[2:])
-	case "inspect":
-		err = cmdInspect(os.Args[2:])
-	default:
+	cmd, ok := commands[os.Args[1]]
+	if !ok {
 		usage()
 	}
-	if err != nil {
+	if err := cmd(os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "rsf:", err)
 		os.Exit(1)
 	}
@@ -47,210 +54,300 @@ func main() {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
-  rsf gen     -dir DIR [-rows N] [-seed S] [-rowgroup N] [-sortkey col,...]
-  rsf query   -dir DIR [-engine col|row] [-workers N] [-no-zonemap] [-no-late] "SQL"
-  rsf bench   -dir DIR [-workers N] "SQL"
-  rsf inspect -dir DIR [-table orders] [-cols year,amount]
+  rsf gen         -dir DIR [-rows N] [-seed S] [-sortkey year,month] [-distkey customer_id] [-rowgroup N]
+  rsf sql         -dir DIR [-workers N] [-threads N] [-e "SQL; SQL"]
+  rsf bench       -dir DIR [-workers N] "SQL"
+  rsf inspect     -dir DIR [-table orders] [-cols year,amount]
+  rsf meta        -addr :7000 [-data meta.json]
+  rsf worker      -meta HOST:PORT -objects DIR [-addr :0] [-cache DIR -cache-size BYTES]
+  rsf coordinator -meta HOST:PORT -objects DIR [-ns dev] [-e "SQL"]
 `)
 	os.Exit(2)
 }
 
+type localFlags struct {
+	dir     *string
+	workers *int
+	threads *int
+	rg      *int
+}
+
+func addLocalFlags(fs *flag.FlagSet) *localFlags {
+	return &localFlags{
+		dir:     fs.String("dir", "data", "data directory"),
+		workers: fs.Int("workers", 4, "simulated MPP workers"),
+		threads: fs.Int("threads", 0, "threads per worker (0 = all CPUs)"),
+		rg:      fs.Int("rowgroup", 0, "rows per RowGroup for new files (0 = default)"),
+	}
+}
+
+func (lf *localFlags) open() (*engine.Local, error) {
+	return engine.NewLocal(engine.LocalOptions{Dir: *lf.dir, Workers: *lf.workers, Threads: *lf.threads,
+		Config: engine.Config{RowGroupSize: *lf.rg}})
+}
+
 func cmdGen(args []string) error {
 	fs := flag.NewFlagSet("gen", flag.ExitOnError)
-	dir := fs.String("dir", "data", "output directory")
+	lf := addLocalFlags(fs)
 	rows := fs.Int("rows", 1_000_000, "number of rows")
 	seed := fs.Uint64("seed", 1, "random seed")
-	rg := fs.Int("rowgroup", colfile.DefaultRowGroupSize, "rows per RowGroup")
-	sk := fs.String("sortkey", "year,month", "SORTKEY columns (comma separated, empty for none)")
+	sk := fs.String("sortkey", "year,month", "SORTKEY columns (empty for none)")
+	dk := fs.String("distkey", "customer_id", "DISTKEY column (empty for EVEN)")
+	noTbl := fs.Bool("no-tbl", false, "do not write the step-0 orders.tbl")
 	fs.Parse(args)
-	if err := os.MkdirAll(*dir, 0o755); err != nil {
+	if err := os.MkdirAll(*lf.dir, 0o755); err != nil {
+		return err
+	}
+	l, err := lf.open()
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	ctx := context.Background()
+	s := l.NewSession()
+	if _, err := s.Execute(ctx, "DROP TABLE IF EXISTS orders"); err != nil {
 		return err
 	}
 	var sortKey []string
 	if *sk != "" {
 		sortKey = strings.Split(*sk, ",")
 	}
-	t0 := time.Now()
-	if err := datagen.Generate(*dir, datagen.Options{Rows: *rows, Seed: *seed, RowGroupSize: *rg, SortKey: sortKey}); err != nil {
+	if _, err := s.Execute(ctx, datagen.CreateTableSQL(sortKey, *dk)); err != nil {
 		return err
 	}
-	for _, f := range []string{"orders.tbl", "orders.col"} {
-		st, err := os.Stat(filepath.Join(*dir, f))
-		if err != nil {
+	opts := datagen.Options{Rows: *rows, Seed: *seed, Chunk: 1 << 20}
+	t0 := time.Now()
+	if err := datagen.Generate(opts, func(r [][]types.Value) error { return l.Load(ctx, "orders", r) }); err != nil {
+		return err
+	}
+	fmt.Printf("loaded %d rows into orders in %v\n", *rows, time.Since(t0).Round(time.Millisecond))
+	if !*noTbl {
+		t0 = time.Now()
+		if err := datagen.WriteRowStore(*lf.dir, opts); err != nil {
 			return err
 		}
-		fmt.Printf("%-12s %s\n", f, human(st.Size()))
+		st, _ := os.Stat(filepath.Join(*lf.dir, "orders.tbl"))
+		fmt.Printf("wrote orders.tbl (%s) in %v\n", human(st.Size()), time.Since(t0).Round(time.Millisecond))
 	}
-	fmt.Printf("generated %d rows in %v\n", *rows, time.Since(t0).Round(time.Millisecond))
-	return nil
-}
-
-type queryFlags struct {
-	dir     *string
-	workers *int
-	noZone  *bool
-	noLate  *bool
-}
-
-func addQueryFlags(fs *flag.FlagSet) queryFlags {
-	return queryFlags{
-		dir:     fs.String("dir", "data", "data directory"),
-		workers: fs.Int("workers", 0, "worker threads (0 = NumCPU)"),
-		noZone:  fs.Bool("no-zonemap", false, "disable zone-map pruning"),
-		noLate:  fs.Bool("no-late", false, "disable late materialization"),
+	if _, err := s.Execute(ctx, "ANALYZE orders"); err != nil {
+		return err
 	}
-}
-
-func (q queryFlags) opts() exec.Options {
-	return exec.Options{Workers: *q.workers, DisableZoneMaps: *q.noZone, DisableLateMaterialization: *q.noLate}
-}
-
-func parseSQL(fs *flag.FlagSet) (*types.Query, error) {
-	if fs.NArg() == 0 {
-		return nil, fmt.Errorf("missing SQL")
-	}
-	return sqlparse.Parse(strings.Join(fs.Args(), " "))
-}
-
-func cmdQuery(args []string) error {
-	fs := flag.NewFlagSet("query", flag.ExitOnError)
-	qf := addQueryFlags(fs)
-	engine := fs.String("engine", "col", "col (vectorized columnar) or row (step-0 row store)")
-	fs.Parse(args)
-	q, err := parseSQL(fs)
+	r, err := s.Query(ctx, "SHOW tables")
 	if err != nil {
 		return err
 	}
-	t0 := time.Now()
-	switch *engine {
-	case "col":
-		res, st, err := exec.ExecuteFile(filepath.Join(*qf.dir, q.Table+".col"), q, qf.opts())
-		if err != nil {
-			return err
-		}
-		fmt.Print(res.Format())
-		printColStats(st, time.Since(t0))
-	case "row":
-		res, st, err := rowstore.Execute(filepath.Join(*qf.dir, q.Table+".tbl"), q)
-		if err != nil {
-			return err
-		}
-		fmt.Print(res.Format())
-		fmt.Printf("\nrow engine: %v, read %s, scanned %d rows, selected %d\n",
-			time.Since(t0).Round(time.Microsecond), human(st.BytesRead), st.RowsScanned, st.RowsSelected)
-	default:
-		return fmt.Errorf("unknown engine %q", *engine)
-	}
+	fmt.Print(r.Format())
 	return nil
 }
 
-func printColStats(st exec.Stats, d time.Duration) {
-	fmt.Printf("\ncol engine: %v, read %s of %s (%.1f%%)\n", d.Round(time.Microsecond),
-		human(st.BytesRead), human(st.FileSize), 100*float64(st.BytesRead)/float64(st.FileSize))
-	fmt.Printf("  rowgroups: %d total, %d pruned by zone map, %d pruned after filter (late materialization)\n",
-		st.RowGroups, st.ZoneMapPruned, st.LatePruned)
-	fmt.Printf("  rows: %d filtered, %d selected\n", st.RowsScanned, st.RowsSelected)
+func cmdSQL(args []string) error {
+	fs := flag.NewFlagSet("sql", flag.ExitOnError)
+	lf := addLocalFlags(fs)
+	script := fs.String("e", "", "SQL to execute (interactive if empty)")
+	timing := fs.Bool("timing", true, "print elapsed time")
+	fs.Parse(args)
+	l, err := lf.open()
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	return runSQL(l.NewSession(), *script, *timing)
+}
+
+// runSQL executes a script, or reads statements from stdin.
+func runSQL(s *engine.Session, script string, timing bool) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	run := func(text string) error {
+		t0 := time.Now()
+		rs, err := s.Execute(ctx, text)
+		for _, r := range rs {
+			fmt.Print(r.Format())
+		}
+		if timing && err == nil {
+			fmt.Printf("Time: %v\n", time.Since(t0).Round(time.Microsecond))
+		}
+		return err
+	}
+	if script != "" {
+		return run(script)
+	}
+	in := bufio.NewReader(os.Stdin)
+	var buf strings.Builder
+	for {
+		if buf.Len() == 0 {
+			fmt.Print("rsf> ")
+		} else {
+			fmt.Print("...> ")
+		}
+		line, err := in.ReadString('\n')
+		buf.WriteString(line)
+		text := strings.TrimSpace(buf.String())
+		if strings.HasSuffix(text, ";") || (errors.Is(err, io.EOF) && text != "") {
+			if text == `\q;` || text == "quit;" || text == "exit;" {
+				return nil
+			}
+			if rerr := run(text); rerr != nil {
+				fmt.Println("ERROR:", rerr)
+			}
+			buf.Reset()
+		}
+		if err != nil {
+			fmt.Println()
+			return nil
+		}
+	}
 }
 
 func cmdBench(args []string) error {
 	fs := flag.NewFlagSet("bench", flag.ExitOnError)
-	qf := addQueryFlags(fs)
+	lf := addLocalFlags(fs)
 	fs.Parse(args)
-	q, err := parseSQL(fs)
+	if fs.NArg() != 1 {
+		return errors.New("bench needs one SQL query")
+	}
+	q := fs.Arg(0)
+	sel, err := sql.ParseSelect(q)
 	if err != nil {
 		return err
 	}
+	ctx := context.Background()
 
+	// Step 0: read and parse every field of every row, then evaluate.
 	t0 := time.Now()
-	rres, rst, err := rowstore.Execute(filepath.Join(*qf.dir, q.Table+".tbl"), q)
+	tables := map[string]*rowstore.Table{}
+	var rowBytes int64
+	for _, f := range sel.From {
+		path := filepath.Join(*lf.dir, f.Table+".tbl")
+		t, err := rowstore.ReadAll(path)
+		if err != nil {
+			return fmt.Errorf("step 0 needs %s (run rsf gen): %w", path, err)
+		}
+		st, _ := os.Stat(path)
+		rowBytes += st.Size()
+		tables[f.Table] = t
+	}
+	want, err := rowstore.Eval(ctx, tables, sel)
 	if err != nil {
 		return err
 	}
 	rowTime := time.Since(t0)
 
-	type variant struct {
-		name string
-		opts exec.Options
+	l, err := lf.open()
+	if err != nil {
+		return err
 	}
-	base := qf.opts()
-	variants := []variant{
-		{"col: full scan (no zone map, no late mat.)", exec.Options{Workers: base.Workers, DisableZoneMaps: true, DisableLateMaterialization: true}},
-		{"col: + zone maps", exec.Options{Workers: base.Workers, DisableLateMaterialization: true}},
-		{"col: + late materialization", exec.Options{Workers: base.Workers}},
-		{"col: same, 1 worker", exec.Options{Workers: 1}},
+	defer l.Close()
+	s := l.NewSession()
+	s.Settings.ResultCache = false
+	t0 = time.Now()
+	got, err := s.Query(ctx, q)
+	if err != nil {
+		return err
 	}
-
-	fmt.Print(rres.Format())
-	fmt.Printf("\n%-46s %12s %12s %10s\n", "engine", "time", "bytes read", "speedup")
-	fmt.Printf("%-46s %12v %12s %10s\n", "row store (step 0)", rowTime.Round(time.Microsecond), human(rst.BytesRead), "1.0x")
-	for _, v := range variants {
-		t := time.Now()
-		cres, cst, err := exec.ExecuteFile(filepath.Join(*qf.dir, q.Table+".col"), q, v.opts)
-		if err != nil {
-			return err
+	colTime := time.Since(t0)
+	qi := s.Last
+	cmp := func(r *types.Result) *types.Result {
+		c := *r
+		c.Rows = append([][]types.Value(nil), r.Rows...)
+		if len(sel.OrderBy) == 0 {
+			types.SortRows(c.Rows)
 		}
-		d := time.Since(t)
-		if err := cres.Equal(rres, 1e-9); err != nil {
-			return fmt.Errorf("%s: result differs from row store: %w", v.name, err)
-		}
-		fmt.Printf("%-46s %12v %12s %9.1fx\n", v.name, d.Round(time.Microsecond), human(cst.BytesRead),
-			float64(rowTime)/float64(d))
+		return &c
 	}
-	fmt.Println("\nall columnar results match the row store")
+	if err := cmp(got).Equal(cmp(want), 1e-9); err != nil {
+		return fmt.Errorf("result differs from the step-0 reference: %w", err)
+	}
+	fmt.Print(got.Format())
+	fmt.Printf("\n%-34s %12s %12s %10s\n", "engine", "time", "bytes read", "speedup")
+	fmt.Printf("%-34s %12v %12s %10s\n", "step 0 row store", rowTime.Round(time.Microsecond), human(rowBytes), "1.0x")
+	fmt.Printf("%-34s %12v %12s %9.1fx\n", fmt.Sprintf("columnar MPP (%d workers)", qi.Workers), colTime.Round(time.Microsecond),
+		human(qi.Stats.BytesScanned), float64(rowTime)/float64(colTime))
+	x := qi.Stats
+	fmt.Printf("\nrowgroups=%d zone-map pruned=%d late pruned=%d rows scanned=%d exchange=%s spilled=%s\n",
+		x.RowGroups, x.ZoneMapPruned, x.LatePruned, x.RowsScanned, human(x.ExchangeBytes), human(x.SpilledBytes))
+	fmt.Println("results match the step-0 reference")
 	return nil
 }
 
 func cmdInspect(args []string) error {
 	fs := flag.NewFlagSet("inspect", flag.ExitOnError)
-	dir := fs.String("dir", "data", "data directory")
+	lf := addLocalFlags(fs)
 	table := fs.String("table", "orders", "table name")
-	cols := fs.String("cols", "", "columns to show zone maps for (default: sort key)")
+	cols := fs.String("cols", "", "columns to show zone maps for (default: SORTKEY)")
+	files := fs.Int("files", 2, "files to show zone maps for")
 	fs.Parse(args)
-	r, err := colfile.Open(filepath.Join(*dir, *table+".col"))
+	l, err := lf.open()
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	f := r.Footer
-	fmt.Printf("%s.col: %s, %d rows, %d rowgroups, %d columns, footer+trailer read: %s\n",
-		*table, human(r.Size()), f.NumRows(), len(f.RowGroups), len(f.Schema.Cols), human(r.BytesRead()))
-	var sk []string
-	for _, k := range f.SortKey {
-		sk = append(sk, f.Schema.Cols[k].Name)
+	defer l.Close()
+	ctx := context.Background()
+	sn, err := l.Cat.Snapshot(ctx)
+	if err != nil {
+		return err
 	}
-	fmt.Printf("SORTKEY (%s)\n\n", strings.Join(sk, ", "))
-
-	var show []int
-	if *cols == "" {
-		show = f.SortKey
-	} else {
+	m, key, err := sn.Table(ctx, *table)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("table %s  manifest %s  (catalog revision %d)\n", m.Name, key, sn.Rev)
+	fmt.Printf("DISTSTYLE %s %s  SORTKEY (%s)  live rows %d  files %d\n\n", m.DistStyle, m.DistKey, strings.Join(m.SortKey, ", "), m.LiveRows(), len(m.Files))
+	show := m.SortKeyIndexes()
+	if *cols != "" {
+		show = nil
 		for _, c := range strings.Split(*cols, ",") {
-			i := f.Schema.Index(c)
+			i := m.Schema.Index(c)
 			if i < 0 {
 				return fmt.Errorf("unknown column %q", c)
 			}
 			show = append(show, i)
 		}
 	}
-	res := &types.Result{Columns: []string{"rowgroup", "rows"}}
-	for _, c := range show {
-		n := f.Schema.Cols[c].Name
-		res.Columns = append(res.Columns, n+" min", n+" max", n+" nulls")
+	fr := &types.Result{Columns: []types.Column{{Name: "bucket", Type: types.Int64}, {Name: "rows", Type: types.Int64},
+		{Name: "deleted", Type: types.Int64}, {Name: "size", Type: types.String}, {Name: "key", Type: types.String}}}
+	for _, f := range m.Files {
+		fr.Rows = append(fr.Rows, []types.Value{types.IntValue(int64(f.Bucket)), types.IntValue(f.Rows), types.IntValue(f.Deleted),
+			types.StringValue(human(f.Bytes)), types.StringValue(f.Key)})
 	}
-	for i, rg := range f.RowGroups {
-		row := []types.Value{types.IntValue(int64(i)), types.IntValue(int64(rg.NumRows))}
-		for _, c := range show {
-			ch := rg.Chunks[c]
-			if ch.HasStats {
-				row = append(row, ch.Min, ch.Max)
-			} else {
-				row = append(row, types.NullValue(types.String), types.NullValue(types.String))
-			}
-			row = append(row, types.IntValue(int64(ch.NullCount)))
+	fmt.Print(fr.Format())
+	for i, f := range m.Files {
+		if i >= *files {
+			break
 		}
-		res.Rows = append(res.Rows, row)
+		obj, err := l.Objects.Open(f.Key)
+		if err != nil {
+			return err
+		}
+		r, err := colfile.NewReader(obj)
+		if err != nil {
+			obj.Close()
+			return err
+		}
+		ft := r.Footer
+		fmt.Printf("\n%s: %d rowgroups, footer read %s\n", f.Key, len(ft.RowGroups), human(r.BytesRead()))
+		res := &types.Result{Columns: []types.Column{{Name: "rowgroup", Type: types.Int64}, {Name: "rows", Type: types.Int64}}}
+		for _, c := range show {
+			n := ft.Schema.Cols[c].Name
+			res.Columns = append(res.Columns, types.Column{Name: n + " min", Type: types.String}, types.Column{Name: n + " max", Type: types.String},
+				types.Column{Name: n + " nulls", Type: types.Int64})
+		}
+		for g, rg := range ft.RowGroups {
+			row := []types.Value{types.IntValue(int64(g)), types.IntValue(int64(rg.NumRows))}
+			for _, c := range show {
+				ch := rg.Chunks[c]
+				if ch.HasStats {
+					row = append(row, types.StringValue(ch.Min.String()), types.StringValue(ch.Max.String()))
+				} else {
+					row = append(row, types.NullValue(types.String), types.NullValue(types.String))
+				}
+				row = append(row, types.IntValue(int64(ch.NullCount)))
+			}
+			res.Rows = append(res.Rows, row)
+		}
+		fmt.Print(res.Format())
+		r.Close()
 	}
-	fmt.Print(res.Format())
 	return nil
 }
 

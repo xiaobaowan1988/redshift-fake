@@ -1,0 +1,264 @@
+// Package plan binds SQL to a logical plan, optimizes it with a cost-based
+// optimizer (step 6), makes it distributed by inserting Exchanges (step 3)
+// and cuts it into fragments that run on workers and the coordinator.
+package plan
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
+	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
+	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+)
+
+// Kind is a plan node kind.
+type Kind string
+
+const (
+	KScan     Kind = "Scan"
+	KValues   Kind = "Values"
+	KFilter   Kind = "Filter"
+	KProject  Kind = "Project"
+	KJoin     Kind = "HashJoin"
+	KAgg      Kind = "HashAgg"
+	KSort     Kind = "Sort"
+	KLimit    Kind = "Limit"
+	KExchange Kind = "Exchange" // only before fragmenting
+	KRecv     Kind = "ExchangeSource"
+)
+
+// AggMode says what an aggregation consumes and produces.
+type AggMode string
+
+const (
+	AggComplete AggMode = "complete" // raw rows -> final values
+	AggPartial  AggMode = "partial"  // raw rows -> state columns
+	AggFinal    AggMode = "final"    // state columns -> final values
+	AggMerge    AggMode = "merge"    // state columns -> state columns
+)
+
+// ExchangeKind is a data redistribution strategy.
+type ExchangeKind string
+
+const (
+	ExHash      ExchangeKind = "HashPartition"
+	ExBroadcast ExchangeKind = "Broadcast"
+	ExGather    ExchangeKind = "Gather"
+)
+
+// AggCall is one aggregate.
+type AggCall struct {
+	Func string     `json:"func"` // sum count min max avg
+	Arg  *expr.Expr `json:"arg,omitempty"`
+	T    types.Type `json:"t"`    // final type
+	InT  types.Type `json:"in_t"` // argument type
+}
+
+// StateTypes returns the partial-state column types of an aggregate.
+func (a AggCall) StateTypes() []types.Type {
+	switch a.Func {
+	case "count":
+		return []types.Type{types.Int64}
+	case "sum":
+		if a.InT == types.Float64 {
+			return []types.Type{types.Float64, types.Int64}
+		}
+		return []types.Type{types.Int64, types.Int64}
+	case "avg":
+		return []types.Type{types.Float64, types.Int64}
+	default: // min, max
+		return []types.Type{a.InT}
+	}
+}
+
+func (a AggCall) String() string {
+	if a.Arg == nil {
+		return a.Func + "(*)"
+	}
+	return fmt.Sprintf("%s(%s)", a.Func, a.Arg)
+}
+
+// SortKey is one ORDER BY key.
+type SortKey struct {
+	Expr *expr.Expr `json:"expr"`
+	Desc bool       `json:"desc,omitempty"`
+}
+
+// DistKind describes how a node's output is spread over workers.
+type DistKind string
+
+const (
+	DistAny        DistKind = "any"        // arbitrary partitioning
+	DistHash       DistKind = "hash"       // co-partitioned on Keys
+	DistReplicated DistKind = "replicated" // every worker has every row
+	DistSingle     DistKind = "single"     // one stream (coordinator)
+)
+
+// Dist is a distribution property.
+type Dist struct {
+	Kind DistKind `json:"kind"`
+	Keys []int    `json:"keys,omitempty"` // column ids (or positions after Finalize)
+}
+
+// Node is a plan node. It is a plain struct so fragments can be shipped to
+// workers as JSON.
+type Node struct {
+	Kind   Kind           `json:"kind"`
+	Inputs []*Node        `json:"inputs,omitempty"`
+	Out    []types.Column `json:"out"`
+	// OutIDs are the column ids of Out during planning (cleared by Finalize).
+	OutIDs []int `json:"-"`
+
+	// Scan
+	Table       string            `json:"table,omitempty"`
+	ManifestKey string            `json:"manifest,omitempty"`
+	ScanCols    []int             `json:"scan_cols,omitempty"`
+	Filter      *expr.Expr        `json:"filter,omitempty"`
+	External    *catalog.External `json:"external,omitempty"`
+	Replicated  bool              `json:"replicated,omitempty"`
+	Shared      bool              `json:"shared,omitempty"` // datashare: resolve via ManifestKey only
+
+	// Values
+	Rows [][]types.Value `json:"rows,omitempty"`
+
+	// Filter
+	Pred *expr.Expr `json:"pred,omitempty"`
+
+	// Project
+	Exprs []*expr.Expr `json:"exprs,omitempty"`
+
+	// Join: Inputs[0] probe side, Inputs[1] build side
+	ProbeKeys []*expr.Expr `json:"probe_keys,omitempty"`
+	BuildKeys []*expr.Expr `json:"build_keys,omitempty"`
+	Residual  *expr.Expr   `json:"residual,omitempty"`
+	JoinDist  string       `json:"join_dist,omitempty"`
+
+	// Agg
+	Groups  []*expr.Expr `json:"groups,omitempty"`
+	Aggs    []AggCall    `json:"aggs,omitempty"`
+	AggMode AggMode      `json:"agg_mode,omitempty"`
+
+	// Sort (Limit >= 0 makes it a top-N) / Limit
+	Keys  []SortKey `json:"keys,omitempty"`
+	Limit int       `json:"limit"`
+
+	// Exchange / Recv
+	ExKind  ExchangeKind `json:"ex_kind,omitempty"`
+	ExKeys  []*expr.Expr `json:"ex_keys,omitempty"`
+	ExID    int          `json:"ex_id,omitempty"`
+	Senders int          `json:"senders,omitempty"` // Recv: streams to wait for
+
+	// Estimates and properties
+	EstRows float64 `json:"est_rows,omitempty"`
+	Dist    Dist    `json:"dist"`
+	Codegen bool    `json:"codegen,omitempty"`
+}
+
+// Types returns the output column types.
+func (n *Node) Types() []types.Type {
+	t := make([]types.Type, len(n.Out))
+	for i, c := range n.Out {
+		t[i] = c.Type
+	}
+	return t
+}
+
+// Walk visits n and its inputs (pre-order).
+func (n *Node) Walk(f func(*Node)) {
+	f(n)
+	for _, in := range n.Inputs {
+		in.Walk(f)
+	}
+}
+
+// Explain renders the plan tree.
+func (n *Node) Explain() string {
+	var sb strings.Builder
+	n.explain(&sb, 0)
+	return sb.String()
+}
+
+func exprList(es []*expr.Expr) string {
+	s := make([]string, len(es))
+	for i, e := range es {
+		s[i] = e.String()
+	}
+	return strings.Join(s, ", ")
+}
+
+func (n *Node) explain(sb *strings.Builder, depth int) {
+	sb.WriteString(strings.Repeat("  ", depth))
+	sb.WriteString("-> ")
+	switch n.Kind {
+	case KScan:
+		src := n.Table
+		if n.External != nil {
+			src += fmt.Sprintf(" [external %s %s]", n.External.Format, n.External.Location)
+		}
+		fmt.Fprintf(sb, "Scan %s", src)
+		cols := make([]string, len(n.Out))
+		for i, c := range n.Out {
+			cols[i] = c.Name
+		}
+		fmt.Fprintf(sb, " cols=[%s]", strings.Join(cols, ", "))
+		if n.Filter != nil {
+			fmt.Fprintf(sb, " filter=%s", n.Filter)
+		}
+		if n.Replicated {
+			sb.WriteString(" (replicated)")
+		}
+	case KValues:
+		fmt.Fprintf(sb, "Values rows=%d", len(n.Rows))
+	case KFilter:
+		fmt.Fprintf(sb, "Filter %s", n.Pred)
+	case KProject:
+		fmt.Fprintf(sb, "Project %s", exprList(n.Exprs))
+	case KJoin:
+		keys := make([]string, len(n.ProbeKeys))
+		for i := range n.ProbeKeys {
+			keys[i] = fmt.Sprintf("%s = %s", n.ProbeKeys[i], n.BuildKeys[i])
+		}
+		fmt.Fprintf(sb, "HashJoin [%s] on %s", n.JoinDist, strings.Join(keys, " AND "))
+		if n.Residual != nil {
+			fmt.Fprintf(sb, " residual=%s", n.Residual)
+		}
+	case KAgg:
+		aggs := make([]string, len(n.Aggs))
+		for i, a := range n.Aggs {
+			aggs[i] = a.String()
+		}
+		fmt.Fprintf(sb, "HashAgg (%s) group=[%s] aggs=[%s]", n.AggMode, exprList(n.Groups), strings.Join(aggs, ", "))
+		if n.Codegen {
+			sb.WriteString(" [codegen]")
+		}
+	case KSort:
+		keys := make([]string, len(n.Keys))
+		for i, k := range n.Keys {
+			keys[i] = k.Expr.String()
+			if k.Desc {
+				keys[i] += " DESC"
+			}
+		}
+		fmt.Fprintf(sb, "Sort [%s]", strings.Join(keys, ", "))
+		if n.Limit >= 0 {
+			fmt.Fprintf(sb, " top=%d", n.Limit)
+		}
+	case KLimit:
+		fmt.Fprintf(sb, "Limit %d", n.Limit)
+	case KExchange:
+		fmt.Fprintf(sb, "Exchange %s", n.ExKind)
+		if len(n.ExKeys) > 0 {
+			fmt.Fprintf(sb, " keys=[%s]", exprList(n.ExKeys))
+		}
+	case KRecv:
+		fmt.Fprintf(sb, "ExchangeSource #%d (%s, %d senders)", n.ExID, n.ExKind, n.Senders)
+	}
+	if n.EstRows > 0 {
+		fmt.Fprintf(sb, "  (est rows=%.0f)", n.EstRows)
+	}
+	sb.WriteByte('\n')
+	for _, in := range n.Inputs {
+		in.explain(sb, depth+1)
+	}
+}

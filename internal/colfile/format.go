@@ -69,31 +69,6 @@ func (f *Footer) NumRows() int {
 	return n
 }
 
-// MayMatch reports whether any row in the chunk could satisfy `col op v`.
-// It is the zone-map check: false means the whole RowGroup can be skipped
-// without reading it. NULLs never satisfy a comparison.
-func (c *ChunkMeta) MayMatch(op types.CmpOp, v types.Value) bool {
-	if !c.HasStats {
-		return false // all NULL
-	}
-	lo, hi := types.Compare(c.Min, v), types.Compare(c.Max, v)
-	switch op {
-	case types.EQ:
-		return lo <= 0 && hi >= 0
-	case types.NE:
-		return !(lo == 0 && hi == 0)
-	case types.LT:
-		return lo < 0
-	case types.LE:
-		return lo <= 0
-	case types.GT:
-		return hi > 0
-	case types.GE:
-		return hi >= 0
-	}
-	return true
-}
-
 // ---- footer encoding ----
 
 type enc struct{ b []byte }
@@ -105,7 +80,7 @@ func (e *enc) u64(v uint64) { e.b = binary.LittleEndian.AppendUint64(e.b, v) }
 func (e *enc) str(s string) { e.u32(uint32(len(s))); e.b = append(e.b, s...) }
 func (e *enc) value(t types.Type, v types.Value) {
 	switch t {
-	case types.Int64:
+	case types.Int64, types.Bool:
 		e.u64(uint64(v.I))
 	case types.Float64:
 		e.u64(math.Float64bits(v.F))
@@ -169,8 +144,8 @@ func (d *dec) u64() uint64 { return binary.LittleEndian.Uint64(d.take(8)) }
 func (d *dec) str() string { return string(d.take(int(d.u32()))) }
 func (d *dec) value(t types.Type) types.Value {
 	switch t {
-	case types.Int64:
-		return types.IntValue(int64(d.u64()))
+	case types.Int64, types.Bool:
+		return types.Value{Type: t, I: int64(d.u64())}
 	case types.Float64:
 		return types.FloatValue(math.Float64frombits(d.u64()))
 	default:
@@ -188,7 +163,7 @@ func decodeFooter(b []byte) (*Footer, error) {
 	for i := 0; i < ncols && d.err == nil; i++ {
 		name := d.str()
 		t := types.Type(d.u8())
-		if t < types.Int64 || t > types.String {
+		if t < types.Int64 || t > types.Bool {
 			return nil, fmt.Errorf("colfile: bad column type %d", t)
 		}
 		f.Schema.Cols = append(f.Schema.Cols, types.Column{Name: name, Type: t})

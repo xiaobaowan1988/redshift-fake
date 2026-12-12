@@ -1,6 +1,6 @@
 // Package datagen produces a deterministic synthetic `orders` table with 50
-// columns, written both as a step-0 row file (.tbl) and a step-1 columnar
-// file (.col), so the two engines can be compared on identical data.
+// columns. The same rows are written as a step-0 row file (.tbl) and loaded
+// into the columnar engine, so the two can be compared on identical data.
 package datagen
 
 import (
@@ -8,8 +8,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"path/filepath"
+	"strings"
 
-	"github.com/xiaobaowan1988/redshift-fake/internal/colfile"
 	"github.com/xiaobaowan1988/redshift-fake/internal/rowstore"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
@@ -77,40 +77,66 @@ func Row(rng *rand.Rand, schema *types.Schema, i int) []types.Value {
 
 // Options controls generation.
 type Options struct {
-	Rows         int
-	Seed         uint64
-	RowGroupSize int      // 0 = colfile default
-	SortKey      []string // SORTKEY for the .col file
+	Rows  int
+	Seed  uint64
+	Chunk int // rows per callback (default 100000)
 }
 
-// Generate writes <dir>/orders.tbl and <dir>/orders.col.
-func Generate(dir string, opts Options) error {
+// Generate produces the rows in chunks and calls fn for each chunk.
+func Generate(opts Options, fn func(rows [][]types.Value) error) error {
 	schema := OrdersSchema()
-	rw, err := rowstore.Create(filepath.Join(dir, "orders.tbl"), schema)
-	if err != nil {
-		return err
-	}
-	cw, err := colfile.Create(filepath.Join(dir, "orders.col"), schema, colfile.WriterOptions{
-		RowGroupSize:   opts.RowGroupSize,
-		SortKey:        opts.SortKey,
-		SortBufferRows: max(opts.Rows, 1), // sort the whole load as one batch
-	})
-	if err != nil {
-		rw.Close()
-		return err
+	if opts.Chunk <= 0 {
+		opts.Chunk = 100_000
 	}
 	rng := rand.New(rand.NewPCG(opts.Seed, opts.Seed^0x9e3779b97f4a7c15))
+	buf := make([][]types.Value, 0, opts.Chunk)
 	for i := 0; i < opts.Rows; i++ {
-		row := Row(rng, schema, i)
-		if err := rw.Append(row); err != nil {
-			return err
-		}
-		if err := cw.Append(row); err != nil {
-			return err
+		buf = append(buf, Row(rng, schema, i))
+		if len(buf) == opts.Chunk {
+			if err := fn(buf); err != nil {
+				return err
+			}
+			buf = make([][]types.Value, 0, opts.Chunk)
 		}
 	}
-	if err := rw.Close(); err != nil {
+	if len(buf) > 0 {
+		return fn(buf)
+	}
+	return nil
+}
+
+// WriteRowStore writes the step-0 row file <dir>/orders.tbl.
+func WriteRowStore(dir string, opts Options) error {
+	w, err := rowstore.Create(filepath.Join(dir, "orders.tbl"), OrdersSchema())
+	if err != nil {
 		return err
 	}
-	return cw.Close()
+	err = Generate(opts, func(rows [][]types.Value) error {
+		for _, r := range rows {
+			if err := w.Append(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// CreateTableSQL is the DDL of the orders table.
+func CreateTableSQL(sortKey []string, distKey string) string {
+	var cols []string
+	for _, c := range OrdersSchema().Cols {
+		cols = append(cols, c.Name+" "+c.Type.String())
+	}
+	ddl := "CREATE TABLE orders (" + strings.Join(cols, ", ") + ")"
+	if distKey != "" {
+		ddl += " DISTKEY(" + distKey + ")"
+	}
+	if len(sortKey) > 0 {
+		ddl += " SORTKEY(" + strings.Join(sortKey, ", ") + ")"
+	}
+	return ddl
 }

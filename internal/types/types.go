@@ -1,22 +1,26 @@
-// Package types holds the schema, value and query-plan types shared by the
-// row-store baseline (step 0) and the columnar vectorized engine (steps 1–2).
+// Package types defines column types, scalar values, comparison and hashing
+// shared by every layer of the engine.
 package types
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// Type is a column's physical type.
+// Type is a column's logical type.
 type Type uint8
 
 const (
-	Int64 Type = iota + 1
+	Unknown Type = iota
+	Int64
 	Float64
 	String
+	Bool // stored as int64 0/1
 )
 
 func (t Type) String() string {
@@ -27,32 +31,39 @@ func (t Type) String() string {
 		return "float64"
 	case String:
 		return "string"
+	case Bool:
+		return "bool"
 	}
-	return fmt.Sprintf("type(%d)", uint8(t))
+	return "unknown"
 }
 
-// ParseType parses the names produced by Type.String.
+// IsNumeric reports whether t is Int64 or Float64.
+func (t Type) IsNumeric() bool { return t == Int64 || t == Float64 }
+
+// ParseType parses SQL type names.
 func ParseType(s string) (Type, error) {
 	switch strings.ToLower(s) {
-	case "int64", "int", "bigint":
+	case "int64", "int", "integer", "bigint", "smallint", "int8", "int4", "int2":
 		return Int64, nil
-	case "float64", "float", "double":
+	case "float64", "float", "double", "real", "decimal", "numeric", "float8", "float4":
 		return Float64, nil
-	case "string", "varchar", "text":
+	case "string", "varchar", "text", "char", "character", "bpchar":
 		return String, nil
+	case "bool", "boolean":
+		return Bool, nil
 	}
-	return 0, fmt.Errorf("unknown type %q", s)
+	return Unknown, fmt.Errorf("unknown type %q", s)
 }
 
-// Column describes one column of a table.
+// Column describes one column of a table or intermediate result.
 type Column struct {
-	Name string
-	Type Type
+	Name string `json:"name"`
+	Type Type   `json:"type"`
 }
 
 // Schema is an ordered list of columns.
 type Schema struct {
-	Cols []Column
+	Cols []Column `json:"cols"`
 }
 
 // Index returns the position of the named column (case-insensitive) or -1.
@@ -67,24 +78,34 @@ func (s *Schema) Index(name string) int {
 
 // Value is a single, possibly NULL, scalar.
 type Value struct {
-	Type Type
-	Null bool
-	I    int64
-	F    float64
-	S    string
+	Type Type    `json:"t"`
+	Null bool    `json:"n,omitempty"`
+	I    int64   `json:"i,omitempty"`
+	F    float64 `json:"f,omitempty"`
+	S    string  `json:"s,omitempty"`
 }
 
 func NullValue(t Type) Value     { return Value{Type: t, Null: true} }
 func IntValue(i int64) Value     { return Value{Type: Int64, I: i} }
 func FloatValue(f float64) Value { return Value{Type: Float64, F: f} }
 func StringValue(s string) Value { return Value{Type: String, S: s} }
-func (v Value) IsNumeric() bool  { return v.Type == Int64 || v.Type == Float64 }
-func (v Value) AsFloat() float64 {
-	if v.Type == Int64 {
-		return float64(v.I)
+func BoolValue(b bool) Value {
+	if b {
+		return Value{Type: Bool, I: 1}
 	}
-	return v.F
+	return Value{Type: Bool}
 }
+
+// AsFloat converts a numeric value to float64.
+func (v Value) AsFloat() float64 {
+	if v.Type == Float64 {
+		return v.F
+	}
+	return float64(v.I)
+}
+
+// True reports whether v is a non-NULL true boolean.
+func (v Value) True() bool { return !v.Null && v.I != 0 }
 
 func (v Value) String() string {
 	if v.Null {
@@ -97,33 +118,93 @@ func (v Value) String() string {
 		return strconv.FormatFloat(v.F, 'f', -1, 64)
 	case String:
 		return v.S
+	case Bool:
+		if v.I != 0 {
+			return "true"
+		}
+		return "false"
 	}
 	return "?"
+}
+
+// SQL renders v as a SQL literal.
+func (v Value) SQL() string {
+	if v.Null {
+		return "NULL"
+	}
+	if v.Type == String {
+		return "'" + strings.ReplaceAll(v.S, "'", "''") + "'"
+	}
+	if v.Type == Float64 && v.F == math.Trunc(v.F) && math.Abs(v.F) < 1e15 {
+		return strconv.FormatFloat(v.F, 'f', 1, 64)
+	}
+	return v.String()
 }
 
 // ParseValue parses s as a value of type t.
 func ParseValue(t Type, s string) (Value, error) {
 	switch t {
 	case Int64:
-		i, err := strconv.ParseInt(s, 10, 64)
+		i, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 		if err != nil {
 			return Value{}, err
 		}
 		return IntValue(i), nil
 	case Float64:
-		f, err := strconv.ParseFloat(s, 64)
+		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 		if err != nil {
 			return Value{}, err
 		}
 		return FloatValue(f), nil
 	case String:
 		return StringValue(s), nil
+	case Bool:
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true", "t", "1", "yes":
+			return BoolValue(true), nil
+		case "false", "f", "0", "no":
+			return BoolValue(false), nil
+		}
+		return Value{}, fmt.Errorf("bad boolean %q", s)
 	}
 	return Value{}, fmt.Errorf("cannot parse type %v", t)
 }
 
-// Compare orders two non-NULL values. Int64 and Float64 compare numerically.
-// NULL sorts before everything.
+// Cast converts v to type t (numeric widening/narrowing, to string).
+func Cast(v Value, t Type) (Value, error) {
+	if v.Type == t {
+		return v, nil
+	}
+	if v.Null {
+		return NullValue(t), nil
+	}
+	switch t {
+	case Float64:
+		if v.Type == Int64 || v.Type == Bool {
+			return FloatValue(float64(v.I)), nil
+		}
+	case Int64:
+		switch v.Type {
+		case Float64:
+			return IntValue(int64(v.F)), nil
+		case Bool:
+			return IntValue(v.I), nil
+		}
+	case String:
+		return StringValue(v.String()), nil
+	case Bool:
+		if v.Type == Int64 {
+			return BoolValue(v.I != 0), nil
+		}
+	}
+	if v.Type == String {
+		return ParseValue(t, v.S)
+	}
+	return Value{}, fmt.Errorf("cannot cast %v to %v", v.Type, t)
+}
+
+// Compare orders two values. Numeric types compare numerically; NULL sorts
+// first.
 func Compare(a, b Value) int {
 	if a.Null || b.Null {
 		switch {
@@ -135,16 +216,16 @@ func Compare(a, b Value) int {
 			return 1
 		}
 	}
-	if a.Type == Int64 && b.Type == Int64 {
-		return cmp3(a.I, b.I)
+	if a.Type == String || b.Type == String {
+		return strings.Compare(a.S, b.S)
 	}
-	if a.IsNumeric() && b.IsNumeric() {
-		return cmp3(a.AsFloat(), b.AsFloat())
+	if a.Type == Float64 || b.Type == Float64 {
+		return CmpFloat(a.AsFloat(), b.AsFloat())
 	}
-	return strings.Compare(a.S, b.S)
+	return CmpInt(a.I, b.I)
 }
 
-func cmp3[T int64 | float64](a, b T) int {
+func CmpInt(a, b int64) int {
 	switch {
 	case a < b:
 		return -1
@@ -154,313 +235,119 @@ func cmp3[T int64 | float64](a, b T) int {
 	return 0
 }
 
-// CmpOp is a comparison operator used in WHERE predicates.
-type CmpOp uint8
-
-const (
-	EQ CmpOp = iota + 1
-	NE
-	LT
-	LE
-	GT
-	GE
-)
-
-func (op CmpOp) String() string {
-	return [...]string{"", "=", "!=", "<", "<=", ">", ">="}[op]
-}
-
-// Holds reports whether a comparison result c (from Compare(col, literal))
-// satisfies op.
-func (op CmpOp) Holds(c int) bool {
-	switch op {
-	case EQ:
-		return c == 0
-	case NE:
-		return c != 0
-	case LT:
-		return c < 0
-	case LE:
-		return c <= 0
-	case GT:
-		return c > 0
-	case GE:
-		return c >= 0
+func CmpFloat(a, b float64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
 	}
-	return false
+	return 0
 }
 
-// AggFunc is an aggregate function.
-type AggFunc uint8
+// ---- hashing (used for DISTKEY buckets, shuffles, joins, group-by) ----
 
-const (
-	Sum AggFunc = iota + 1
-	Count
-	Min
-	Max
-	Avg
-)
+var seed = maphash.MakeSeed()
 
-func (f AggFunc) String() string {
-	return [...]string{"", "sum", "count", "min", "max", "avg"}[f]
+// Mix is a 64-bit finalizer (splitmix64).
+func Mix(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
 }
 
-// ---- Unbound (parsed) query ----
+// HashInt hashes an int64 (Bool uses this too).
+func HashInt(i int64) uint64 { return Mix(uint64(i) + 0x9e3779b97f4a7c15) }
 
-// Predicate is `Col Op Val`. Predicates in a Query are ANDed.
-type Predicate struct {
-	Col string
-	Op  CmpOp
-	Val Value
-}
-
-// AggExpr is an aggregate call. Col == "*" means COUNT(*).
-type AggExpr struct {
-	Func AggFunc
-	Col  string
-}
-
-// SelectItem is either a plain column or an aggregate.
-type SelectItem struct {
-	Col string
-	Agg *AggExpr
-}
-
-func (s SelectItem) Name() string {
-	if s.Agg != nil {
-		return fmt.Sprintf("%s(%s)", s.Agg.Func, s.Agg.Col)
+// HashFloat hashes a float64; -0 and +0 hash alike.
+func HashFloat(f float64) uint64 {
+	if f == 0 {
+		f = 0
 	}
-	return s.Col
+	return Mix(math.Float64bits(f) ^ 0x5bd1e995)
 }
 
-// Query is the parsed form of
-// SELECT items FROM table [WHERE p AND ...] [GROUP BY cols] [LIMIT n].
-type Query struct {
-	Table   string
-	Star    bool
-	Select  []SelectItem
-	Where   []Predicate
-	GroupBy []string
-	Limit   int // -1 = no limit
+// HashBytes hashes a string's bytes with a process-independent function
+// (FNV-1a + mix) so every node in a cluster agrees.
+func HashBytes(b []byte) uint64 {
+	h := uint64(14695981039346656037)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return Mix(h)
 }
 
-// ---- Bound query ----
+// HashNull is the hash of NULL.
+const HashNull uint64 = 0x2545f4914f6cdd1d
 
-type BoundPred struct {
-	Col int
-	Op  CmpOp
-	Val Value // already coerced to the column's type
+// HashValue hashes v consistently with the vectorized hash kernels.
+func HashValue(v Value) uint64 {
+	if v.Null {
+		return HashNull
+	}
+	switch v.Type {
+	case Float64:
+		return HashFloat(v.F)
+	case String:
+		return HashBytes([]byte(v.S))
+	default:
+		return HashInt(v.I)
+	}
 }
 
-type BoundAgg struct {
-	Func    AggFunc
-	Col     int  // -1 for COUNT(*)
-	InType  Type // input column type (0 for COUNT(*))
-	OutType Type
+// CombineHash folds a column hash into a running multi-column hash.
+func CombineHash(h, k uint64) uint64 { return Mix(h*31 + k) }
+
+// LocalHash hashes bytes with a per-process seed (only for in-memory maps).
+func LocalHash(b []byte) uint64 { return maphash.Bytes(seed, b) }
+
+// AppendKey appends a self-delimiting binary encoding of v (for hash keys).
+func AppendKey(b []byte, v Value) []byte {
+	if v.Null {
+		return append(b, 0)
+	}
+	b = append(b, 1)
+	switch v.Type {
+	case Float64:
+		f := v.F
+		if f == 0 {
+			f = 0
+		}
+		return binary.LittleEndian.AppendUint64(b, math.Float64bits(f))
+	case String:
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(v.S)))
+		return append(b, v.S...)
+	default:
+		return binary.LittleEndian.AppendUint64(b, uint64(v.I))
+	}
 }
 
-// OutCol maps one result column to a group-by key, an aggregate, or a
-// projected column.
-type OutCol struct {
-	Name     string
-	GroupIdx int // index into GroupBy, or -1
-	AggIdx   int // index into Aggs, or -1
-	ProjCol  int // schema column for projection queries, or -1
+// ---- results ----
+
+// Result is a materialized query result.
+type Result struct {
+	Columns []Column  `json:"columns"`
+	Rows    [][]Value `json:"rows"`
+	// Message is set for statements that return no rows (DDL/DML).
+	Message string `json:"message,omitempty"`
 }
 
-// BoundQuery is a Query resolved against a schema.
-type BoundQuery struct {
-	Schema    *Schema
-	Preds     []BoundPred
-	GroupBy   []int
-	Aggs      []BoundAgg
-	Out       []OutCol
-	Aggregate bool // false = plain projection
-	Limit     int
-}
-
-// Names returns the result column names.
-func (b *BoundQuery) Names() []string {
-	n := make([]string, len(b.Out))
-	for i, o := range b.Out {
-		n[i] = o.Name
+// Names returns the column names.
+func (r *Result) Names() []string {
+	n := make([]string, len(r.Columns))
+	for i, c := range r.Columns {
+		n[i] = c.Name
 	}
 	return n
 }
 
-// FilterCols returns the distinct columns referenced by predicates.
-func (b *BoundQuery) FilterCols() []int {
-	var cols []int
-	for _, p := range b.Preds {
-		cols = appendUnique(cols, p.Col)
-	}
-	return cols
-}
-
-// OutputCols returns the distinct columns needed after filtering.
-func (b *BoundQuery) OutputCols() []int {
-	var cols []int
-	for _, g := range b.GroupBy {
-		cols = appendUnique(cols, g)
-	}
-	for _, a := range b.Aggs {
-		if a.Col >= 0 {
-			cols = appendUnique(cols, a.Col)
-		}
-	}
-	for _, o := range b.Out {
-		if o.ProjCol >= 0 {
-			cols = appendUnique(cols, o.ProjCol)
-		}
-	}
-	return cols
-}
-
-func appendUnique(s []int, v int) []int {
-	for _, x := range s {
-		if x == v {
-			return s
-		}
-	}
-	return append(s, v)
-}
-
-// Bind resolves names and coerces literals.
-func Bind(q *Query, s *Schema) (*BoundQuery, error) {
-	b := &BoundQuery{Schema: s, Limit: q.Limit}
-	col := func(name string) (int, error) {
-		i := s.Index(name)
-		if i < 0 {
-			return 0, fmt.Errorf("unknown column %q", name)
-		}
-		return i, nil
-	}
-	for _, p := range q.Where {
-		ci, err := col(p.Col)
-		if err != nil {
-			return nil, err
-		}
-		v, err := coerce(p.Val, s.Cols[ci].Type)
-		if err != nil {
-			return nil, fmt.Errorf("predicate on %s: %w", p.Col, err)
-		}
-		b.Preds = append(b.Preds, BoundPred{Col: ci, Op: p.Op, Val: v})
-	}
-	for _, g := range q.GroupBy {
-		ci, err := col(g)
-		if err != nil {
-			return nil, err
-		}
-		b.GroupBy = append(b.GroupBy, ci)
-	}
-	for _, it := range q.Select {
-		if it.Agg != nil {
-			b.Aggregate = true
-		}
-	}
-	if len(b.GroupBy) > 0 {
-		b.Aggregate = true
-	}
-
-	if q.Star {
-		if b.Aggregate {
-			return nil, fmt.Errorf("SELECT * cannot be combined with aggregates or GROUP BY")
-		}
-		for i, c := range s.Cols {
-			b.Out = append(b.Out, OutCol{Name: c.Name, GroupIdx: -1, AggIdx: -1, ProjCol: i})
-		}
-		return b, nil
-	}
-
-	for _, it := range q.Select {
-		oc := OutCol{Name: it.Name(), GroupIdx: -1, AggIdx: -1, ProjCol: -1}
-		switch {
-		case it.Agg != nil:
-			ba := BoundAgg{Func: it.Agg.Func, Col: -1}
-			if it.Agg.Col == "*" {
-				if it.Agg.Func != Count {
-					return nil, fmt.Errorf("%s(*) is not supported", it.Agg.Func)
-				}
-				ba.OutType = Int64
-			} else {
-				ci, err := col(it.Agg.Col)
-				if err != nil {
-					return nil, err
-				}
-				ba.Col, ba.InType = ci, s.Cols[ci].Type
-				switch it.Agg.Func {
-				case Count:
-					ba.OutType = Int64
-				case Sum:
-					if ba.InType == String {
-						return nil, fmt.Errorf("sum(%s): column is a string", it.Agg.Col)
-					}
-					ba.OutType = ba.InType
-				case Avg:
-					if ba.InType == String {
-						return nil, fmt.Errorf("avg(%s): column is a string", it.Agg.Col)
-					}
-					ba.OutType = Float64
-				default:
-					ba.OutType = ba.InType
-				}
-			}
-			oc.AggIdx = len(b.Aggs)
-			b.Aggs = append(b.Aggs, ba)
-		case b.Aggregate:
-			ci, err := col(it.Col)
-			if err != nil {
-				return nil, err
-			}
-			gi := -1
-			for k, g := range b.GroupBy {
-				if g == ci {
-					gi = k
-				}
-			}
-			if gi < 0 {
-				return nil, fmt.Errorf("column %q must appear in GROUP BY", it.Col)
-			}
-			oc.GroupIdx = gi
-		default:
-			ci, err := col(it.Col)
-			if err != nil {
-				return nil, err
-			}
-			oc.ProjCol = ci
-		}
-		b.Out = append(b.Out, oc)
-	}
-	return b, nil
-}
-
-func coerce(v Value, t Type) (Value, error) {
-	switch {
-	case v.Type == t:
-		return v, nil
-	case t == Float64 && v.Type == Int64:
-		return FloatValue(float64(v.I)), nil
-	case t == Int64 && v.Type == Float64:
-		if v.F != math.Trunc(v.F) {
-			return Value{}, fmt.Errorf("literal %v is not an integer", v.F)
-		}
-		return IntValue(int64(v.F)), nil
-	}
-	return Value{}, fmt.Errorf("cannot compare %v column with %v literal", t, v.Type)
-}
-
-// ---- Results ----
-
-// Result is a materialized query result.
-type Result struct {
-	Columns []string
-	Rows    [][]Value
-}
-
-// SortRows orders rows lexicographically so both engines produce identical
-// output regardless of scan order or parallelism.
+// SortRows orders rows lexicographically.
 func SortRows(rows [][]Value) {
-	sort.Slice(rows, func(i, j int) bool {
+	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
 		for k := range a {
 			if c := Compare(a[k], b[k]); c != 0 {
@@ -471,16 +358,8 @@ func SortRows(rows [][]Value) {
 	})
 }
 
-// Finish sorts rows and applies LIMIT.
-func (r *Result) Finish(limit int) {
-	SortRows(r.Rows)
-	if limit >= 0 && len(r.Rows) > limit {
-		r.Rows = r.Rows[:limit]
-	}
-}
-
-// Equal compares two results, allowing a relative tolerance on floats
-// (parallel summation order differs between engines).
+// Equal compares two results row by row, allowing a relative tolerance on
+// floats. Callers sort first when order is not significant.
 func (r *Result) Equal(o *Result, relEps float64) error {
 	if len(r.Columns) != len(o.Columns) {
 		return fmt.Errorf("column count %d vs %d", len(r.Columns), len(o.Columns))
@@ -490,34 +369,47 @@ func (r *Result) Equal(o *Result, relEps float64) error {
 	}
 	for i := range r.Rows {
 		for j := range r.Rows[i] {
-			a, b := r.Rows[i][j], o.Rows[i][j]
-			if a.Null != b.Null {
-				return fmt.Errorf("row %d col %s: %v vs %v", i, r.Columns[j], a, b)
-			}
-			if a.Null {
-				continue
-			}
-			if a.Type == Float64 || b.Type == Float64 {
-				x, y := a.AsFloat(), b.AsFloat()
-				if math.Abs(x-y) > relEps*math.Max(1, math.Max(math.Abs(x), math.Abs(y))) {
-					return fmt.Errorf("row %d col %s: %v vs %v", i, r.Columns[j], a, b)
-				}
-				continue
-			}
-			if Compare(a, b) != 0 {
-				return fmt.Errorf("row %d col %s: %v vs %v", i, r.Columns[j], a, b)
+			if err := ValuesClose(r.Rows[i][j], o.Rows[i][j], relEps); err != nil {
+				return fmt.Errorf("row %d col %s: %w", i, r.Columns[j].Name, err)
 			}
 		}
 	}
 	return nil
 }
 
+// ValuesClose compares two values with float tolerance.
+func ValuesClose(a, b Value, relEps float64) error {
+	if a.Null != b.Null {
+		return fmt.Errorf("%v vs %v", a, b)
+	}
+	if a.Null {
+		return nil
+	}
+	if a.Type == Float64 || b.Type == Float64 {
+		x, y := a.AsFloat(), b.AsFloat()
+		if math.Abs(x-y) > relEps*math.Max(1, math.Max(math.Abs(x), math.Abs(y))) {
+			return fmt.Errorf("%v vs %v", a, b)
+		}
+		return nil
+	}
+	if Compare(a, b) != 0 {
+		return fmt.Errorf("%v vs %v", a, b)
+	}
+	return nil
+}
+
 // Format renders the result as an aligned text table.
 func (r *Result) Format() string {
+	if len(r.Columns) == 0 {
+		if r.Message != "" {
+			return r.Message + "\n"
+		}
+		return ""
+	}
 	w := make([]int, len(r.Columns))
 	cells := make([][]string, len(r.Rows))
 	for j, c := range r.Columns {
-		w[j] = len(c)
+		w[j] = len(c.Name)
 	}
 	for i, row := range r.Rows {
 		cells[i] = make([]string, len(row))
@@ -536,11 +428,15 @@ func (r *Result) Format() string {
 			if j > 0 {
 				sb.WriteString(" | ")
 			}
-			fmt.Fprintf(&sb, "%-*s", w[j], v)
+			if j == len(vals)-1 {
+				sb.WriteString(v)
+			} else {
+				fmt.Fprintf(&sb, "%-*s", w[j], v)
+			}
 		}
 		sb.WriteByte('\n')
 	}
-	line(r.Columns)
+	line(r.Names())
 	for j := range w {
 		if j > 0 {
 			sb.WriteString("-+-")
