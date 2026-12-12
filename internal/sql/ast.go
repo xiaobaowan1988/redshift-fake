@@ -420,6 +420,8 @@ type Unload struct {
 	Single      bool   // PARALLEL OFF
 	AddQuotes   bool
 	Escape      bool
+	// FixedWidth is FIXEDWIDTH 'label:width,...' (Format "fixedwidth").
+	FixedWidth string
 }
 
 // Noop is a statement accepted for compatibility that does nothing
@@ -482,7 +484,7 @@ type Copy struct {
 	Table     string
 	Cols      []string // column list; nil: all columns
 	Path      string
-	Format    string // csv (delimited text), json, parquet
+	Format    string // text (delimited), csv, json, avro, parquet, orc, fixedwidth
 	CSV       bool   // CSV quoting rules (otherwise plain delimited text)
 	Header    bool
 	Delimiter string
@@ -503,6 +505,8 @@ type Copy struct {
 	ExplicitIDs      bool
 	FillRecord       bool
 	IgnoreBlankLines bool
+	// FixedWidth is FIXEDWIDTH 'label:width,...' (Format "fixedwidth").
+	FixedWidth string
 }
 
 type Delete struct {

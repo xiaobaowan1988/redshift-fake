@@ -746,7 +746,7 @@ func (p *parser) create() (Stmt, error) {
 			return nil, p.errf("LOCATION is required")
 		}
 		switch et.Format {
-		case "parquet", "csv", "iceberg", "col":
+		case "parquet", "csv", "iceberg", "col", "orc", "avro":
 		default:
 			return nil, fmt.Errorf("unsupported external format %q", et.Format)
 		}
@@ -932,6 +932,13 @@ func (p *parser) unloadStmt() (Stmt, error) {
 			u.Format = "parquet"
 		case p.acceptKw("json"):
 			u.Format = "json"
+		case p.acceptKw("fixedwidth"):
+			p.acceptKw("as")
+			t := p.next()
+			if t.kind != tString {
+				return nil, p.errf("FIXEDWIDTH expects 'label:width,...'")
+			}
+			u.Format, u.FixedWidth = "fixedwidth", t.text
 		case p.acceptKw("header"):
 			u.Header = true
 		case p.acceptKw("delimiter"):
@@ -980,7 +987,7 @@ func (p *parser) unloadStmt() (Stmt, error) {
 			u.Escape = true
 		case p.acceptKw("allowoverwrite"), p.acceptKw("cleanpath"), p.acceptKw("manifest"), p.acceptKw("encrypted"),
 			p.acceptKw("iam_role"), p.acceptKw("credentials"), p.acceptKw("region"), p.acceptKw("kms_key_id"),
-			p.acceptKw("extension"), p.acceptKw("rowgroupsize"), p.acceptKw("fixedwidth"), p.acceptKw("verbose"):
+			p.acceptKw("extension"), p.acceptKw("rowgroupsize"), p.acceptKw("verbose"):
 			p.acceptKw("as")
 			if t := p.peek(); t.kind == tString || t.kind == tNumber || p.isKw("default", "auto") {
 				p.next()
@@ -995,7 +1002,16 @@ func (p *parser) unloadStmt() (Stmt, error) {
 	if !delimSet && u.Format == "csv" {
 		u.Delimiter = ","
 	}
-	if u.Format != "csv" && u.Format != "parquet" && u.Format != "json" && u.Format != "text" {
+	switch u.Format {
+	case "csv", "parquet", "json", "text":
+	case "fixedwidth":
+		if u.Header || delimSet {
+			return nil, fmt.Errorf("UNLOAD: FIXEDWIDTH cannot be used with HEADER or DELIMITER")
+		}
+		if u.FixedWidth == "" {
+			return nil, fmt.Errorf("UNLOAD: FORMAT FIXEDWIDTH needs a FIXEDWIDTH 'label:width,...' specification")
+		}
+	default:
 		return nil, fmt.Errorf("UNLOAD: unsupported format %s", u.Format)
 	}
 	return u, nil
@@ -1040,9 +1056,14 @@ func (p *parser) copyStmt() (Stmt, error) {
 		case p.acceptKw("format"):
 			p.acceptKw("as")
 			c.Format = strings.ToLower(p.next().text)
-			if c.Format == "json" || c.Format == "avro" {
+			switch c.Format {
+			case "json", "avro":
 				if p.peek().kind == tString {
 					c.JSONPaths = p.next().text
+				}
+			case "fixedwidth":
+				if p.peek().kind == tString {
+					c.FixedWidth = p.next().text
 				}
 			}
 		case p.acceptKw("csv"):
@@ -1051,13 +1072,20 @@ func (p *parser) copyStmt() (Stmt, error) {
 				c.Quote = str()
 			}
 		case p.acceptKw("json"), p.acceptKw("avro"):
-			c.Format = "json"
+			c.Format = strings.ToLower(p.toks[p.p-1].text)
 			if p.peek().kind == tString {
 				c.JSONPaths = p.next().text
 			}
 		case p.acceptKw("parquet"), p.acceptKw("orc"):
-			c.Format = "parquet"
-		case p.acceptKw("fixedwidth"), p.acceptKw("shapefile"):
+			c.Format = strings.ToLower(p.toks[p.p-1].text)
+		case p.acceptKw("fixedwidth"):
+			p.acceptKw("as")
+			t := p.next()
+			if t.kind != tString {
+				return nil, p.errf("FIXEDWIDTH expects 'label:width,...'")
+			}
+			c.Format, c.FixedWidth = "fixedwidth", t.text
+		case p.acceptKw("shapefile"):
 			return nil, p.errf("COPY format %s is not supported", p.toks[p.p-1].text)
 		case p.acceptKw("ignoreheader"):
 			c.Header = str() != "0"
@@ -1118,6 +1146,18 @@ func (p *parser) copyStmt() (Stmt, error) {
 	c.CSV = c.Format == "csv"
 	if !delimSet && c.CSV {
 		c.Delimiter = ","
+	}
+	switch c.Format {
+	case "text", "csv", "json", "avro", "parquet", "orc", "col":
+	case "fixedwidth":
+		if c.FixedWidth == "" {
+			return nil, fmt.Errorf("COPY: FORMAT FIXEDWIDTH needs a FIXEDWIDTH 'label:width,...' specification")
+		}
+		if delimSet || c.CSV {
+			return nil, fmt.Errorf("COPY: FIXEDWIDTH cannot be used with DELIMITER or CSV")
+		}
+	default:
+		return nil, fmt.Errorf("COPY: unsupported format %s", strings.ToUpper(c.Format))
 	}
 	return c, nil
 }

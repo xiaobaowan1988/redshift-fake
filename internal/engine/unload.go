@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/dsnet/compress/bzip2"
 	"github.com/klauspost/compress/zstd"
 	"github.com/xiaobaowan1988/redshift-fake/internal/format"
 	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
@@ -225,6 +227,29 @@ func encodeUnload(st *sql.Unload, cols []types.Column, rows [][]types.Value) ([]
 		if err := w.Error(); err != nil {
 			return nil, err
 		}
+	case "fixedwidth":
+		widths, err := ParseFixedWidth(st.FixedWidth)
+		if err != nil {
+			return nil, err
+		}
+		if len(widths) != len(cols) {
+			return nil, fmt.Errorf("UNLOAD: FIXEDWIDTH specification has %d columns, the query has %d", len(widths), len(cols))
+		}
+		for _, row := range rows {
+			for i, v := range row {
+				f := st.NullAs
+				if !v.Null {
+					f = v.String()
+				}
+				n := utf8.RuneCountInString(f)
+				if n > widths[i] {
+					return nil, fmt.Errorf("UNLOAD: value %q of column %s is wider than its FIXEDWIDTH width %d", f, cols[i].Name, widths[i])
+				}
+				buf.WriteString(f)
+				buf.WriteString(strings.Repeat(" ", widths[i]-n))
+			}
+			buf.WriteByte('\n')
+		}
 	default: // delimited text
 		d := st.Delimiter
 		if st.Header {
@@ -297,6 +322,19 @@ func compress(kind string, b []byte) ([]byte, error) {
 			return nil, err
 		}
 		return out.Bytes(), nil
+	case "bzip2":
+		var out bytes.Buffer
+		w, err := bzip2.NewWriter(&out, &bzip2.WriterConfig{Level: bzip2.DefaultCompression})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.Write(b); err != nil {
+			return nil, err
+		}
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
+		return out.Bytes(), nil
 	case "zstd":
 		w, err := zstd.NewWriter(nil)
 		if err != nil {
@@ -305,5 +343,5 @@ func compress(kind string, b []byte) ([]byte, error) {
 		defer w.Close()
 		return w.EncodeAll(b, nil), nil
 	}
-	return nil, fmt.Errorf("UNLOAD: %s compression is not supported (use GZIP or ZSTD)", strings.ToUpper(kind))
+	return nil, fmt.Errorf("UNLOAD: %s compression is not supported (use GZIP, BZIP2 or ZSTD)", strings.ToUpper(kind))
 }

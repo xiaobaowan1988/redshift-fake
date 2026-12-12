@@ -1,6 +1,7 @@
 package format
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -69,6 +70,12 @@ func openAvro(obj storage.Object, schema *types.Schema, opts Options) (FileReade
 			paths[i] = strings.Split(c.Name, ".")
 		}
 	}
+	return newRecordReader(obj, int64(len(b)), recs, paths, schema), nil
+}
+
+// newRecordReader serves decoded records (maps of field name to value) as
+// RowGroups: paths[i] is the field path of table column i (nil: NULL).
+func newRecordReader(obj storage.Object, size int64, recs []any, paths [][]string, schema *types.Schema) *avroReader {
 	get := func(rec any, path []string) any {
 		for _, p := range path {
 			m, ok := rec.(map[string]any)
@@ -84,7 +91,7 @@ func openAvro(obj storage.Object, schema *types.Schema, opts Options) (FileReade
 		}
 		return rec
 	}
-	r := &avroReader{obj: obj, bytes: int64(len(b))}
+	r := &avroReader{obj: obj, bytes: size}
 	for start := 0; start < len(recs) || start == 0; start += avroGroupRows {
 		end := min(start+avroGroupRows, len(recs))
 		var vecs []*vector.Vector
@@ -123,7 +130,7 @@ func openAvro(obj storage.Object, schema *types.Schema, opts Options) (FileReade
 			break
 		}
 	}
-	return r, nil
+	return r
 }
 
 // avroValue converts a decoded Avro value to a column type.
@@ -142,7 +149,18 @@ func avroValue(x any, t types.Type) types.Value {
 		v = types.StringValue(string(y))
 	case bool:
 		v = types.BoolValue(y)
+	case types.Value:
+		v = y
+	case map[string]any, []any:
+		b, err := json.Marshal(orcJSON(y))
+		if err != nil {
+			return types.NullValue(t)
+		}
+		v = types.StringValue(string(b))
 	default:
+		return types.NullValue(t)
+	}
+	if v.Null {
 		return types.NullValue(t)
 	}
 	if v.Type == t {
@@ -213,4 +231,11 @@ func WriteAvroData(fields []AvroField, rows [][]types.Value, deflate bool) ([]by
 		recs[i] = m
 	}
 	return WriteAvroFile(schema, recs, nil, deflate)
+}
+
+// ReadAvroRecords decodes an Avro object container file into its records
+// (maps of field name to value).
+func ReadAvroRecords(b []byte) ([]any, error) {
+	recs, _, _, err := readAvro(b)
+	return recs, err
 }

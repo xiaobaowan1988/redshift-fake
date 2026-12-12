@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bufio"
+	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
+	"github.com/xiaobaowan1988/redshift-fake/internal/format"
 	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
@@ -84,7 +86,7 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 			return add(b)
 		}
 		var jp []string
-		if st.Format == "json" {
+		if st.Format == "json" || st.Format == "avro" {
 			if jp, err = s.e.jsonPaths(st.JSONPaths); err != nil {
 				return nil, err
 			}
@@ -102,6 +104,8 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 					comp = "bzip2"
 				case strings.HasSuffix(names[i], ".zst"):
 					comp = "zstd"
+				case strings.HasSuffix(names[i], ".lzo"):
+					comp = "lzop"
 				}
 			}
 			src := open
@@ -109,7 +113,7 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 				src = decompressing(open, comp)
 			}
 			switch st.Format {
-			case "parquet", "col":
+			case "parquet", "col", "orc":
 				if comp != "" {
 					return nil, fmt.Errorf("COPY: %s cannot be combined with %s", strings.ToUpper(st.Format), strings.ToUpper(comp))
 				}
@@ -124,6 +128,11 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 				}
 			case "json":
 				err = copyJSON(src, names[i], t.m, pos, st, jp, errs, addRows)
+			case "avro":
+				if comp != "" {
+					return nil, fmt.Errorf("COPY: AVRO cannot be combined with %s", strings.ToUpper(comp))
+				}
+				err = copyJSON(avroAsJSON(open), names[i], t.m, pos, st, jp, errs, addRows)
 			default:
 				err = copyDelimited(src, names[i], t.m, pos, st, errs, addRows)
 			}
@@ -136,6 +145,34 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 		}
 		return msg("COPY %d", total), nil
 	})
+}
+
+// avroAsJSON reads an Avro data file as JSON lines, one record per line,
+// for COPY's JSON loader ('auto', 'auto ignorecase' or JSONPaths).
+func avroAsJSON(open func() (io.ReadCloser, error)) func() (io.ReadCloser, error) {
+	return func() (io.ReadCloser, error) {
+		rc, err := open()
+		if err != nil {
+			return nil, err
+		}
+		b, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			return nil, err
+		}
+		recs, err := format.ReadAvroRecords(b)
+		if err != nil {
+			return nil, fmt.Errorf("avro: %w", err)
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		for _, r := range recs {
+			if err := enc.Encode(r); err != nil {
+				return nil, err
+			}
+		}
+		return io.NopCloser(&buf), nil
+	}
 }
 
 func decompressing(open func() (io.ReadCloser, error), kind string) func() (io.ReadCloser, error) {
@@ -155,6 +192,8 @@ func decompressing(open func() (io.ReadCloser, error), kind string) func() (io.R
 			zr = g
 		case "bzip2":
 			zr = bzip2.NewReader(rc)
+		case "lzop":
+			zr = newLzopReader(rc)
 		case "zstd":
 			d, err := zstd.NewReader(rc)
 			if err != nil {
@@ -164,7 +203,7 @@ func decompressing(open func() (io.ReadCloser, error), kind string) func() (io.R
 			zr = d.IOReadCloser()
 		default:
 			rc.Close()
-			return nil, fmt.Errorf("%s compression is not supported (use GZIP, BZIP2 or ZSTD)", strings.ToUpper(kind))
+			return nil, fmt.Errorf("%s compression is not supported (use GZIP, BZIP2, LZOP or ZSTD)", strings.ToUpper(kind))
 		}
 		return struct {
 			io.Reader
@@ -175,6 +214,9 @@ func decompressing(open func() (io.ReadCloser, error), kind string) func() (io.R
 
 // fieldValue converts one input field per COPY's NULL rules.
 func fieldValue(st *sql.Copy, t types.Type, f string) (types.Value, error) {
+	if st.Format == "fixedwidth" && t != types.String {
+		f = strings.TrimSpace(f) // padding around numbers, dates, ...
+	}
 	if st.TrimBlanks {
 		f = strings.TrimRight(f, " ")
 	}
@@ -189,6 +231,42 @@ func fieldValue(st *sql.Copy, t types.Type, f string) (types.Value, error) {
 		return types.NullValue(t), nil
 	}
 	return types.ParseValue(t, f)
+}
+
+// ParseFixedWidth parses a FIXEDWIDTH specification 'label:width,...'
+// (labels are free text or numbers; columns are taken in order).
+func ParseFixedWidth(spec string) ([]int, error) {
+	var out []int
+	for _, part := range strings.Split(spec, ",") {
+		_, w, ok := strings.Cut(strings.TrimSpace(part), ":")
+		n := 0
+		if ok {
+			_, err := fmt.Sscanf(strings.TrimSpace(w), "%d", &n)
+			ok = err == nil && n > 0
+		}
+		if !ok {
+			return nil, fmt.Errorf("invalid FIXEDWIDTH specification %q: expected 'label:width,...'", spec)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// splitFixed cuts a line into fields of the given widths in characters;
+// a short line yields only the fields it reaches.
+func splitFixed(line string, widths []int) []string {
+	r := []rune(line)
+	var out []string
+	p := 0
+	for _, w := range widths {
+		if p >= len(r) {
+			break
+		}
+		end := min(p+w, len(r))
+		out = append(out, string(r[p:end]))
+		p = end
+	}
+	return out
 }
 
 // splitText splits a line of delimited text, with ESCAPE (backslash
@@ -223,7 +301,30 @@ func copyDelimited(open func() (io.ReadCloser, error), name string, m *catalog.M
 	}
 	defer rc.Close()
 	var next func() ([]string, string, error)
-	if st.CSV {
+	if st.Format == "fixedwidth" {
+		widths, err := ParseFixedWidth(st.FixedWidth)
+		if err != nil {
+			return err
+		}
+		if len(widths) != len(pos) {
+			return fmt.Errorf("FIXEDWIDTH specification has %d columns, the target has %d", len(widths), len(pos))
+		}
+		sc := bufio.NewScanner(rc)
+		sc.Buffer(make([]byte, 1<<20), 64<<20)
+		next = func() ([]string, string, error) {
+			for sc.Scan() {
+				line := strings.TrimSuffix(sc.Text(), "\r")
+				if line == "" && st.IgnoreBlankLines {
+					continue
+				}
+				return splitFixed(line, widths), line, nil
+			}
+			if err := sc.Err(); err != nil {
+				return nil, "", err
+			}
+			return nil, "", io.EOF
+		}
+	} else if st.CSV {
 		r := csv.NewReader(rc)
 		r.FieldsPerRecord = -1
 		r.LazyQuotes = true

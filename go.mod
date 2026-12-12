@@ -3,10 +3,18 @@ module github.com/xiaobaowan1988/redshift-fake
 go 1.24.7
 
 require (
+	github.com/dsnet/compress v0.0.1
 	github.com/jackc/pgx/v5 v5.7.6
 	github.com/parquet-go/parquet-go v0.25.1
 	github.com/peterstace/simplefeatures v0.59.0
 	github.com/pganalyze/pg_query_go/v6 v6.2.5
+	github.com/rasky/go-lzo v0.0.0-20261012164727-ad21c35a1111
+	github.com/scritchley/orc v0.0.0-20210513144143-06dddf1ad665
+)
+
+require (
+	github.com/golang/protobuf v1.5.0 // indirect
+	github.com/golang/snappy v1.0.0 // indirect
 )
 
 require (

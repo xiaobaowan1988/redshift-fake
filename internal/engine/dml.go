@@ -194,6 +194,25 @@ func (e *Engine) copySources(path string) ([]func() (io.ReadCloser, error), []st
 		}
 		return opens, names, nil
 	}
+	if !strings.HasPrefix(path, "s3://") {
+		// a local key prefix, as COPY treats S3 paths: every file in the
+		// directory whose name starts with the last path element
+		d, base := filepath.Split(local)
+		if base != "" && d != "" {
+			if ents, err := os.ReadDir(d); err == nil {
+				for _, en := range ents {
+					if !en.IsDir() && strings.HasPrefix(en.Name(), base) {
+						p := filepath.Join(d, en.Name())
+						opens = append(opens, func() (io.ReadCloser, error) { return os.Open(p) })
+						names = append(names, p)
+					}
+				}
+				if len(opens) > 0 {
+					return opens, names, nil
+				}
+			}
+		}
+	}
 	prefix := strings.TrimPrefix(strings.TrimPrefix(path, "s3://"), "/")
 	objs, err := e.Cat.Objects.List(prefix)
 	if err != nil {
