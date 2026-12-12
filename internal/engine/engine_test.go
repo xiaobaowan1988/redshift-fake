@@ -21,11 +21,25 @@ var schemaDDL = []string{
 	`CREATE TABLE items (i_order BIGINT, i_sku INT, i_price DOUBLE PRECISION) DISTSTYLE EVEN`,
 }
 
+// refCache holds reference results for fixtures whose data is never
+// modified (the naive reference evaluator is slow on correlated queries).
+var (
+	refMu    sync.Mutex
+	refCache = map[string]*types.Result{}
+)
+
+func cloneResult(r *types.Result) *types.Result {
+	c := *r
+	c.Rows = append([][]types.Value(nil), r.Rows...)
+	return &c
+}
+
 type fixture struct {
-	t      *testing.T
-	l      *Local
-	s      *Session
-	tables map[string]*rowstore.Table
+	cacheRef bool
+	t        *testing.T
+	l        *Local
+	s        *Session
+	tables   map[string]*rowstore.Table
 }
 
 func genData(seed int64) map[string]*rowstore.Table {
@@ -106,10 +120,23 @@ func (f *fixture) check(q string) {
 	if err != nil {
 		f.t.Fatalf("%s: %v", q, err)
 	}
-	want, err := rowstore.Eval(context.Background(), f.tables, sel)
-	if err != nil {
-		f.t.Fatalf("reference %s: %v", q, err)
+	var want *types.Result
+	if f.cacheRef {
+		refMu.Lock()
+		want = refCache[q]
+		refMu.Unlock()
 	}
+	if want == nil {
+		if want, err = rowstore.Eval(context.Background(), f.tables, sel); err != nil {
+			f.t.Fatalf("reference %s: %v", q, err)
+		}
+		if f.cacheRef {
+			refMu.Lock()
+			refCache[q] = want
+			refMu.Unlock()
+		}
+	}
+	want = cloneResult(want)
 	got := f.exec(q)
 	ordered := len(sel.OrderBy) > 0
 	if !ordered || sel.Limit >= 0 {

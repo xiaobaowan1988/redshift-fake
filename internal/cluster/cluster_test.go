@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -115,6 +116,16 @@ var clusterQueries = []string{
 	`SELECT o_day, count(*) FROM orders GROUP BY o_day ORDER BY 2 DESC, 1 LIMIT 5`,
 	`SELECT o_id, o_amount FROM orders WHERE o_day = 7 ORDER BY o_amount DESC, o_id`,
 	`SELECT l_order FROM lines LIMIT 3`,
+	`SELECT c_region, count(o_id) FROM customers LEFT JOIN orders ON o_cust = c_id AND o_day < 50 GROUP BY c_region`,
+	`SELECT count(*), count(c_id), count(o_id) FROM customers FULL JOIN orders ON o_cust = c_id`,
+	`SELECT count(*) FROM orders WHERE o_cust NOT IN (SELECT c_id FROM customers WHERE c_tier = 1)`,
+	`SELECT count(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.o_cust = c.c_id AND o.o_day = 3)`,
+	`SELECT count(*) FROM orders WHERE o_amount > (SELECT avg(o_amount) FROM orders)`,
+	`SELECT count(*) FROM orders o JOIN (SELECT max(c_id) m FROM customers) x ON o.o_cust < x.m`,
+	`SELECT c_id, (SELECT count(*) FROM orders WHERE o_cust = c_id) n FROM customers ORDER BY n DESC, c_id LIMIT 5`,
+	`SELECT o_cust, o_id, row_number() OVER (PARTITION BY o_cust ORDER BY o_amount DESC, o_id) FROM orders WHERE o_cust < 30 ORDER BY 1, 3`,
+	`SELECT c_region, count(DISTINCT c_tier), count(DISTINCT c_id) FROM customers GROUP BY c_region`,
+	`WITH t AS (SELECT o_cust, sum(o_amount) s FROM orders GROUP BY o_cust) SELECT c_tier, max(s) FROM t JOIN customers ON c_id = o_cust GROUP BY c_tier`,
 }
 
 func (tc *testCluster) compare(q string) *engine.QueryInfo {
@@ -155,6 +166,10 @@ func TestClusterQueries(t *testing.T) {
 		if qi.Workers != 3 || qi.Cluster != "cluster:main" {
 			t.Fatalf("ran on %s with %d workers", qi.Cluster, qi.Workers)
 		}
+	}
+	// a coordinator-computed build side is broadcast to the workers
+	if qi := tc.compare(`SELECT count(*) FROM orders o JOIN (SELECT max(c_id) m FROM customers) x ON o.o_cust < x.m`); !strings.Contains(qi.PlanText, "broadcast build from coordinator") {
+		t.Fatalf("plan:\n%s", qi.PlanText)
 	}
 	qi := tc.compare(clusterQueries[2])
 	if qi.Stats.ExchangeBytes == 0 || qi.Stats.RowsScanned == 0 {

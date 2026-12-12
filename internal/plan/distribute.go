@@ -128,6 +128,8 @@ func (b *builder) distribute(n *Node) *Node {
 		b.distributeJoin(n, N, single)
 	case KAgg:
 		return b.distributeAgg(n, single)
+	case KWindow:
+		b.distributeWindow(n, single)
 	case KSort:
 		in := n.Inputs[0]
 		if in.Dist.Kind == DistSingle {
@@ -152,34 +154,71 @@ func (b *builder) distribute(n *Node) *Node {
 
 func (b *builder) distributeJoin(n *Node, N float64, single bool) {
 	p, bd := n.Inputs[0], n.Inputs[1]
-	if p.Dist.Kind == DistSingle && bd.Dist.Kind == DistSingle {
+	full := n.JoinType == JoinFull
+	ps, bs := p.Dist.Kind == DistSingle, bd.Dist.Kind == DistSingle
+	switch {
+	case ps && bs:
 		n.JoinDist, n.Dist = "local", p.Dist
+		return
+	case bs && !full:
+		// build side computed on the coordinator: send it to every worker
+		n.Inputs[1] = b.exchange(bd, ExBroadcast, nil)
+		n.JoinDist, n.Dist = "broadcast build from coordinator", p.Dist
+		return
+	case ps || bs:
+		if !ps {
+			n.Inputs[0] = b.exchange(p, ExGather, nil)
+		}
+		if !bs {
+			n.Inputs[1] = b.exchange(bd, ExGather, nil)
+		}
+		n.JoinDist, n.Dist = "gather to coordinator", Dist{Kind: DistSingle}
 		return
 	}
 	if single {
 		n.JoinDist, n.Dist = "local (1 worker)", p.Dist
+		if full || n.JoinType == JoinLeft {
+			n.Dist = Dist{Kind: DistAny}
+		}
 		return
 	}
 	// DISTSTYLE ALL build side: every worker scans a full copy.
-	if bd.Kind == KScan && bd.External == nil && b.manifestOf(bd).DistStyle == catalog.DistAll {
+	if !full && bd.Kind == KScan && bd.External == nil && b.manifestOf(bd).DistStyle == catalog.DistAll {
 		bd.Replicated = true
 		bd.Dist = Dist{Kind: DistReplicated}
 		n.JoinDist, n.Dist = "replicated build (DISTSTYLE ALL)", p.Dist
 		return
 	}
-	if bd.Dist.Kind == DistReplicated {
+	if !full && bd.Dist.Kind == DistReplicated {
 		n.JoinDist, n.Dist = "broadcast", p.Dist
 		return
 	}
-	if len(n.ProbeKeys) == 0 {
+	if len(n.ProbeKeys) == 0 || n.NullAware {
+		if full {
+			n.Inputs[0] = b.exchange(p, ExGather, nil)
+			n.Inputs[1] = b.exchange(bd, ExGather, nil)
+			n.JoinDist, n.Dist = "gather to coordinator (full join without keys)", Dist{Kind: DistSingle}
+			return
+		}
 		n.Inputs[1] = b.exchange(bd, ExBroadcast, nil)
-		n.JoinDist, n.Dist = "broadcast (cross join)", p.Dist
+		n.JoinDist, n.Dist = "broadcast build", p.Dist
+		if len(n.ProbeKeys) == 0 {
+			n.JoinDist = "broadcast (cross join)"
+		}
 		return
+	}
+	// A FULL join's output is no longer partitioned on the probe keys
+	// (unmatched build rows have NULL probe columns).
+	outDist := func(d Dist) Dist {
+		if full {
+			return Dist{Kind: DistAny}
+		}
+		return d
 	}
 	pPos := alignedOn(p.Dist, n.ProbeKeys)
 	bPos := alignedOn(bd.Dist, n.BuildKeys)
 	if pPos != nil && bPos != nil && samePos(pPos, bPos) {
-		n.JoinDist, n.Dist = "co-located (DISTKEY)", p.Dist
+		n.JoinDist, n.Dist = "co-located (DISTKEY)", outDist(p.Dist)
 		return
 	}
 	P, B := p.EstRows, bd.EstRows
@@ -187,27 +226,28 @@ func (b *builder) distributeJoin(n *Node, N float64, single bool) {
 		cost  float64
 		apply func()
 	}
-	opts := []option{
-		{B * (N - 1), func() {
+	var opts []option
+	if !full {
+		opts = append(opts, option{B * (N - 1), func() {
 			n.Inputs[1] = b.exchange(bd, ExBroadcast, nil)
 			n.JoinDist, n.Dist = "broadcast build", p.Dist
-		}},
-		{(P + B) * (N - 1) / N, func() {
-			n.Inputs[0] = b.exchange(p, ExHash, n.ProbeKeys)
-			n.Inputs[1] = b.exchange(bd, ExHash, n.BuildKeys)
-			n.JoinDist, n.Dist = "shuffle both", n.Inputs[0].Dist
-		}},
+		}})
 	}
+	opts = append(opts, option{(P + B) * (N - 1) / N, func() {
+		n.Inputs[0] = b.exchange(p, ExHash, n.ProbeKeys)
+		n.Inputs[1] = b.exchange(bd, ExHash, n.BuildKeys)
+		n.JoinDist, n.Dist = "shuffle both", outDist(n.Inputs[0].Dist)
+	}})
 	if pPos != nil {
 		opts = append(opts, option{B * (N - 1) / N, func() {
 			n.Inputs[1] = b.exchange(bd, ExHash, pick(n.BuildKeys, pPos))
-			n.JoinDist, n.Dist = "shuffle build to probe's DISTKEY", p.Dist
+			n.JoinDist, n.Dist = "shuffle build to probe's DISTKEY", outDist(p.Dist)
 		}})
 	}
 	if bPos != nil {
 		opts = append(opts, option{P * (N - 1) / N, func() {
 			n.Inputs[0] = b.exchange(p, ExHash, pick(n.ProbeKeys, bPos))
-			n.JoinDist, n.Dist = "shuffle probe to build's DISTKEY", n.Inputs[0].Dist
+			n.JoinDist, n.Dist = "shuffle probe to build's DISTKEY", outDist(n.Inputs[0].Dist)
 		}})
 	}
 	best := opts[0]
@@ -219,13 +259,54 @@ func (b *builder) distributeJoin(n *Node, N float64, single bool) {
 	best.apply()
 }
 
+// distributeWindow puts every row of a window partition on one worker.
+func (b *builder) distributeWindow(n *Node, single bool) {
+	in := n.Inputs[0]
+	if in.Dist.Kind == DistSingle || single {
+		n.Dist = in.Dist
+		return
+	}
+	if len(n.WinPartition) == 0 {
+		n.Inputs[0] = b.exchange(in, ExGather, nil)
+		n.Dist = Dist{Kind: DistSingle}
+		return
+	}
+	if in.Dist.Kind == DistHash {
+		ids := map[int]bool{}
+		for _, e := range n.WinPartition {
+			if e.Kind == expr.KCol {
+				ids[e.Col] = true
+			}
+		}
+		ok := true
+		for _, k := range in.Dist.Keys {
+			ok = ok && ids[k]
+		}
+		if ok {
+			n.Dist = in.Dist
+			return
+		}
+	}
+	n.Inputs[0] = b.exchange(in, ExHash, n.WinPartition)
+	n.Dist = n.Inputs[0].Dist
+}
+
 func (b *builder) manifestOf(scan *Node) *catalog.Manifest {
-	for _, r := range b.rels {
-		if r.key == scan.ManifestKey && r.table == scan.Table {
+	for _, r := range b.sp.rels {
+		if r.m != nil && r.key == scan.ManifestKey && r.table == scan.Table {
 			return r.m
 		}
 	}
 	return &catalog.Manifest{}
+}
+
+func hasDistinct(aggs []AggCall) bool {
+	for _, a := range aggs {
+		if a.Distinct {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *builder) distributeAgg(n *Node, single bool) *Node {
@@ -262,6 +343,18 @@ func (b *builder) distributeAgg(n *Node, single bool) *Node {
 			n.Dist = Dist{Kind: DistHash, Keys: outKeys}
 			return n
 		}
+	}
+	if hasDistinct(n.Aggs) {
+		// DISTINCT aggregates need every value of a group in one place:
+		// no two-phase aggregation, redistribute the raw rows instead.
+		if g > 0 {
+			n.Inputs[0] = b.exchange(in, ExHash, n.Groups)
+			n.Dist = Dist{Kind: DistHash, Keys: append([]int(nil), n.OutIDs[:g]...)}
+		} else {
+			n.Inputs[0] = b.exchange(in, ExGather, nil)
+			n.Dist = Dist{Kind: DistSingle}
+		}
+		return n
 	}
 	// Two-phase aggregation: partial on each worker, redistribute the
 	// (much smaller) partial states, merge.
@@ -347,7 +440,23 @@ func finalizeNode(n *Node) error {
 	case KJoin:
 		n.ProbeKeys = remapAll(n.ProbeKeys, posMap(n.Inputs[0].OutIDs), &err)
 		n.BuildKeys = remapAll(n.BuildKeys, posMap(n.Inputs[1].OutIDs), &err)
-		n.Residual = remap(n.Residual, posMap(append(append([]int{}, n.Inputs[0].OutIDs...), n.Inputs[1].OutIDs...)), &err)
+		both := posMap(append(append([]int{}, n.Inputs[0].OutIDs...), n.Inputs[1].OutIDs...))
+		n.Residual = remap(n.Residual, both, &err)
+		n.MarkCond = remap(n.MarkCond, both, &err)
+	case KWindow:
+		m := posMap(n.Inputs[0].OutIDs)
+		n.WinPartition = remapAll(n.WinPartition, m, &err)
+		keys := make([]SortKey, len(n.Keys))
+		for i, k := range n.Keys {
+			keys[i] = SortKey{Expr: remap(k.Expr, m, &err), Desc: k.Desc}
+		}
+		n.Keys = keys
+		fs := make([]WinCall, len(n.WinFuncs))
+		for i, f := range n.WinFuncs {
+			fs[i] = f
+			fs[i].Args = remapAll(f.Args, m, &err)
+		}
+		n.WinFuncs = fs
 	case KAgg:
 		m := posMap(n.Inputs[0].OutIDs)
 		n.Groups = remapAll(n.Groups, m, &err)
@@ -392,7 +501,9 @@ func finalizeNode(n *Node) error {
 // ---- fragments ----
 
 // Fragment is a piece of a distributed plan between exchanges. Worker
-// fragments run on every worker; the root fragment runs on the coordinator.
+// fragments run on every worker; coordinator fragments run once on the
+// coordinator: the root (no sink) produces the query result, others send
+// coordinator-computed data to the workers.
 type Fragment struct {
 	ID          int          `json:"id"`
 	Root        *Node        `json:"root"`
@@ -401,6 +512,9 @@ type Fragment struct {
 	SinkExID    int          `json:"sink_ex_id,omitempty"`
 	SinkKeys    []*expr.Expr `json:"sink_keys,omitempty"`
 }
+
+// IsRoot reports whether f is the coordinator fragment producing the result.
+func (f *Fragment) IsRoot() bool { return f.Coordinator && f.SinkKind == "" }
 
 // WithGather adds the final Gather if the plan's result is distributed.
 func WithGather(root *Node) *Node {
@@ -425,8 +539,16 @@ func Fragments(root *Node, workers int) []*Fragment {
 		}
 		id := nextEx
 		nextEx++
-		frags = append(frags, &Fragment{ID: len(frags) + 1, Root: n.Inputs[0], SinkKind: n.ExKind, SinkExID: id, SinkKeys: n.ExKeys})
-		return &Node{Kind: KRecv, ExID: id, ExKind: n.ExKind, Senders: workers, Out: n.Out, EstRows: n.EstRows, Dist: n.Dist, Limit: -1}
+		// An exchange whose input lives on the coordinator (e.g. a
+		// broadcast of a small aggregated subquery) is sent by a
+		// coordinator fragment: one sender.
+		onCoord := n.Inputs[0].Dist.Kind == DistSingle
+		senders := workers
+		if onCoord {
+			senders = 1
+		}
+		frags = append(frags, &Fragment{ID: len(frags) + 1, Root: n.Inputs[0], SinkKind: n.ExKind, SinkExID: id, SinkKeys: n.ExKeys, Coordinator: onCoord})
+		return &Node{Kind: KRecv, ExID: id, ExKind: n.ExKind, Senders: senders, Out: n.Out, EstRows: n.EstRows, Dist: n.Dist, Limit: -1}
 	}
 	r := cut(root)
 	frags = append(frags, &Fragment{ID: len(frags) + 1, Root: r, Coordinator: true})

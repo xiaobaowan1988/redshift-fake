@@ -525,9 +525,22 @@ func FuncType(name string, args []*Expr) (types.Type, error) {
 			t = ct
 		}
 		return t, nil
+	case "__single":
+		// __single(count, value): value, or a runtime error when the
+		// correlated scalar subquery produced more than one row.
+		if err := need(2); err != nil {
+			return 0, err
+		}
+		return args[1].T, nil
 	}
 	return 0, fmt.Errorf("unknown function %s", name)
 }
+
+// RuntimeError is a query error raised while evaluating an expression.
+// Evaluation panics with it; the executor turns the panic into an error.
+type RuntimeError string
+
+func (e RuntimeError) Error() string { return string(e) }
 
 var reCache sync.Map // pattern -> *regexp.Regexp
 
@@ -561,6 +574,12 @@ func LikeToRegexp(p string) string {
 func (e *Expr) likeRegexp() *regexp.Regexp { return cachedRegexp(LikeToRegexp(e.Val.S)) }
 
 func (e *Expr) callFunc(a []types.Value) types.Value {
+	if e.Name == "__single" {
+		if !a[0].Null && a[0].I > 1 {
+			panic(RuntimeError("more than one row returned by a subquery used as an expression"))
+		}
+		return castOrNull(a[1], e.T)
+	}
 	if e.Name == "coalesce" || e.Name == "nvl" {
 		for _, v := range a {
 			if !v.Null {

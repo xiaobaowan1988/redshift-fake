@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
 	"github.com/xiaobaowan1988/redshift-fake/internal/plan"
 	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
 )
@@ -109,7 +110,11 @@ func runPipeline(env *Env, p *pipeline) error {
 				if r := recover(); r != nil {
 					mu.Lock()
 					if first == nil {
-						first = fmt.Errorf("internal error: %v", r)
+						if re, ok := r.(expr.RuntimeError); ok {
+							first = re
+						} else {
+							first = fmt.Errorf("internal error: %v", r)
+						}
 					}
 					mu.Unlock()
 				}
@@ -209,6 +214,14 @@ func compile(env *Env, n *plan.Node) (*pipeBuilder, error) {
 		agg := newAggBreaker(env, n)
 		ap := &pipeline{src: in.src, ops: in.ops, sink: agg, ordered: in.ordered, deps: in.deps}
 		return &pipeBuilder{src: agg, deps: []*pipeline{ap}}, nil
+	case plan.KWindow:
+		in, err := compile(env, n.Inputs[0])
+		if err != nil {
+			return nil, err
+		}
+		w := newWindowBreaker(env, n)
+		wp := &pipeline{src: in.src, ops: in.ops, sink: w, ordered: in.ordered, deps: in.deps}
+		return &pipeBuilder{src: w, deps: []*pipeline{wp}}, nil
 	case plan.KSort:
 		in, err := compile(env, n.Inputs[0])
 		if err != nil {

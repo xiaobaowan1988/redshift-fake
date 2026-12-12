@@ -465,3 +465,37 @@ func Split(b *Batch, size int) []*Batch {
 	}
 	return out
 }
+
+// GatherOrNull is Gather where a negative index produces NULL (used to pad
+// the unmatched side of outer joins).
+func (v *Vector) GatherOrNull(idx []int32) *Vector {
+	safe := make([]int32, len(idx))
+	any := false
+	for k, i := range idx {
+		if i < 0 {
+			any = true
+			continue
+		}
+		safe[k] = i
+	}
+	if v.Len == 0 {
+		return NullVector(v.Type, len(idx))
+	}
+	out := v.Gather(safe)
+	if any {
+		if out.Nulls == nil {
+			out.Nulls = make([]byte, (len(idx)+7)/8)
+		}
+		for k, i := range idx {
+			if i < 0 {
+				out.Nulls[k>>3] |= 1 << (k & 7)
+			}
+		}
+	}
+	return out
+}
+
+// NullVector returns n NULLs of type t.
+func NullVector(t types.Type, n int) *Vector {
+	return Const(types.NullValue(t), n)
+}

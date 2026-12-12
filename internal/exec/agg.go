@@ -12,14 +12,18 @@ import (
 // aggState holds one aggregate's state for every group, column-wise.
 type aggState struct {
 	call plan.AggCall
-	i    []int64   // int sum, int/bool min/max
-	f    []float64 // float sum / avg sum / float min/max
-	s    []string  // string min/max
-	cnt  []int64   // inputs seen (non-NULL); also "has value" for min/max
+	i    []int64                  // int sum, int/bool min/max
+	f    []float64                // float sum / avg sum / float min/max
+	s    []string                 // string min/max
+	cnt  []int64                  // inputs seen (non-NULL); also "has value" for min/max
+	dset []map[string]types.Value // DISTINCT aggregates: distinct values per group
 }
 
 func (a *aggState) grow() {
 	a.i, a.f, a.s, a.cnt = append(a.i, 0), append(a.f, 0), append(a.s, ""), append(a.cnt, 0)
+	if a.call.Distinct {
+		a.dset = append(a.dset, nil)
+	}
 }
 
 // aggTable is a hash table from group key to aggregate states.
@@ -120,7 +124,109 @@ func (t *aggTable) addRaw(b *vector.Batch) {
 			continue
 		}
 		v := expr.EvalVec(a.call.Arg, b)
+		if a.call.Distinct {
+			t.addDistinct(a, v, gids)
+			continue
+		}
 		updateRaw(a, v, gids, noGroup)
+	}
+}
+
+func (t *aggTable) addDistinct(a *aggState, v *vector.Vector, gids []int32) {
+	for k := 0; k < v.Len; k++ {
+		if v.IsNull(k) {
+			continue
+		}
+		g := gids[k]
+		if a.dset[g] == nil {
+			a.dset[g] = map[string]types.Value{}
+		}
+		t.kb = v.AppendKey(t.kb[:0], k)
+		if _, ok := a.dset[g][string(t.kb)]; !ok {
+			a.dset[g][string(t.kb)] = v.Value(k)
+			t.size += int64(len(t.kb)) + 48
+		}
+	}
+}
+
+// distinctValue computes a DISTINCT aggregate from its value set.
+func (a *aggState) distinctValue(g int32) types.Value {
+	set := a.dset[g]
+	if a.call.Func == "count" {
+		return types.IntValue(int64(len(set)))
+	}
+	if len(set) == 0 {
+		return types.NullValue(a.call.T)
+	}
+	var si int64
+	var sf float64
+	for _, v := range set {
+		if v.Type == types.Float64 {
+			sf += v.F
+		} else {
+			si += v.I
+			sf += float64(v.I)
+		}
+	}
+	switch {
+	case a.call.Func == "avg":
+		return types.FloatValue(sf / float64(len(set)))
+	case a.call.T == types.Float64:
+		return types.FloatValue(sf)
+	}
+	return types.IntValue(si)
+}
+
+func (t *aggTable) hasDistinct() bool {
+	for i := range t.states {
+		if t.states[i].call.Distinct {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeGroups folds o into t group by group (used when states cannot be
+// represented as rows, i.e. with DISTINCT aggregates).
+func (t *aggTable) mergeGroups(o *aggTable) {
+	for og := range o.keys {
+		g := t.group(o.keys[og], o.groupVals[og])
+		for ai := range t.states {
+			a, oa := &t.states[ai], &o.states[ai]
+			if a.call.Distinct {
+				for k, v := range oa.dset[og] {
+					if a.dset[g] == nil {
+						a.dset[g] = map[string]types.Value{}
+					}
+					a.dset[g][k] = v
+				}
+				continue
+			}
+			switch a.call.Func {
+			case "count":
+				a.cnt[g] += oa.cnt[og]
+			case "sum", "avg":
+				a.i[g] += oa.i[og]
+				a.f[g] += oa.f[og]
+				a.cnt[g] += oa.cnt[og]
+			default:
+				if oa.cnt[og] == 0 {
+					continue
+				}
+				first := a.cnt[g] == 0
+				a.cnt[g] += oa.cnt[og]
+				less := a.call.Func == "min"
+				if first || better(oa.i[og], a.i[g], less) {
+					a.i[g] = oa.i[og]
+				}
+				if first || better(oa.f[og], a.f[g], less) {
+					a.f[g] = oa.f[og]
+				}
+				if first || better(oa.s[og], a.s[g], less) {
+					a.s[g] = oa.s[og]
+				}
+			}
+		}
 	}
 }
 
@@ -272,6 +378,10 @@ func (t *aggTable) mergeTable(o *aggTable) {
 	if len(o.keys) == 0 {
 		return
 	}
+	if t.hasDistinct() {
+		t.mergeGroups(o)
+		return
+	}
 	t.addStates(o.stateBatch())
 }
 
@@ -348,6 +458,8 @@ func (t *aggTable) finalBatch() *vector.Batch {
 		bl := vector.NewBuilder(a.call.T, ng)
 		for g := int32(0); g < int32(ng); g++ {
 			switch {
+			case a.call.Distinct:
+				bl.Append(a.distinctValue(g))
 			case a.call.Func == "count":
 				bl.AppendInt(a.cnt[g])
 			case a.cnt[g] == 0:
@@ -409,7 +521,7 @@ func (l *aggLocal) Push(b *vector.Batch) error {
 	} else {
 		l.t.addRaw(b)
 	}
-	if l.limit > 0 && l.t.size > l.limit && len(l.ab.n.Groups) > 0 {
+	if l.limit > 0 && l.t.size > l.limit && len(l.ab.n.Groups) > 0 && !l.t.hasDistinct() {
 		// Over budget: write the partial states to disk partitions and
 		// start a fresh table.
 		if err := l.ab.spillTable(l.t); err != nil {

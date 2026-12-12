@@ -186,7 +186,47 @@ func conjuncts(n *sql.Node) []*sql.Node {
 	return []*sql.Node{n}
 }
 
+// simpleSelect reports whether a query uses only features the
+// materialized-view matcher understands (inner joins of base tables,
+// no subqueries, window functions or DISTINCT aggregates).
+func simpleSelect(s *sql.Select) bool {
+	for _, f := range s.From {
+		if f.Sub != nil || (f.Join != "" && f.Join != "inner" && f.Join != "cross") {
+			return false
+		}
+	}
+	ok := true
+	check := func(n *sql.Node) {
+		if n == nil {
+			return
+		}
+		if n.HasSubquery() || n.HasWindow() {
+			ok = false
+		}
+		n.Walk(func(x *sql.Node) {
+			if x.IsAgg() && x.Distinct {
+				ok = false
+			}
+		})
+	}
+	for _, it := range s.Items {
+		check(it.Expr)
+	}
+	check(s.Where)
+	check(s.Having)
+	for _, g := range s.GroupBy {
+		check(g)
+	}
+	for _, o := range s.OrderBy {
+		check(o.Expr)
+	}
+	return ok
+}
+
 func matchMV(q, mv *sql.Select, name string, m *catalog.Manifest) *sql.Select {
+	if !simpleSelect(q) || !simpleSelect(mv) {
+		return nil
+	}
 	if mv.Distinct || mv.Limit >= 0 || mv.Having != nil || len(mv.Items) != len(m.Schema.Cols) {
 		return nil
 	}

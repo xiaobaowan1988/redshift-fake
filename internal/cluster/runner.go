@@ -184,10 +184,30 @@ func (r *RemoteRunner) Run(ctx context.Context, qid string, workers int, frags [
 		r.reg.Cancel(qid, err)
 		cancel()
 	}
+	env := &exec.Env{Ctx: ctx, QueryID: qid, Worker: exec.Coordinator, Workers: workers, Catalog: r.Catalog, Objects: r.Objects,
+		Transport: &TCPTransport{Self: exec.Coordinator, Addrs: addrs, Reg: r.reg, pool: &r.pool},
+		Threads:   r.Threads, MemBudget: opts.MemBudget, SpillDir: r.SpillDir, Stats: stats, Codegen: opts.Codegen}
 	var root *plan.Fragment
 	for _, f := range frags {
-		if f.Coordinator {
+		if f.IsRoot() {
 			root = f
+			continue
+		}
+		if f.Coordinator {
+			wg.Add(1)
+			go func(f *plan.Fragment) {
+				defer wg.Done()
+				if err := exec.RunWorkerFragment(env, f); err != nil && ctx.Err() == nil {
+					var we *WorkerError
+					if errors.As(err, &we) {
+						if id, ok := byData[we.Addr]; ok {
+							fail(err, id)
+							return
+						}
+					}
+					fail(err)
+				}
+			}(f)
 			continue
 		}
 		for i, w := range cur {
@@ -224,9 +244,6 @@ func (r *RemoteRunner) Run(ctx context.Context, qid string, workers int, frags [
 			}(f, i, w)
 		}
 	}
-	env := &exec.Env{Ctx: ctx, QueryID: qid, Worker: exec.Coordinator, Workers: workers, Catalog: r.Catalog, Objects: r.Objects,
-		Transport: &TCPTransport{Self: exec.Coordinator, Addrs: addrs, Reg: r.reg, pool: &r.pool},
-		Threads:   r.Threads, MemBudget: opts.MemBudget, SpillDir: r.SpillDir, Stats: stats, Codegen: opts.Codegen}
 	col := exec.NewCollector()
 	rootErr := exec.RunFragment(env, root, col)
 	if rootErr != nil {

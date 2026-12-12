@@ -382,9 +382,9 @@ func (s *Session) runOnce(ctx context.Context, res *txView, sel *sql.Select, qi 
 	runner := s.e.Runner
 	// WLM admission (may route to a concurrency-scaling cluster).
 	var slot *Slot
-	if !explainOnly {
+	if !explainOnly && ctx.Value(inSubqueryKey{}) == nil {
 		est := 0.0
-		if root, _, err := plan.BuildSelect(ctx, res, sel, plan.Options{Workers: 1, JoinReorder: s.Settings.JoinReorder}); err == nil {
+		if root, _, err := plan.BuildSelect(ctx, res, sel, plan.Options{Workers: 1, JoinReorder: s.Settings.JoinReorder, Estimate: true}); err == nil {
 			root.Walk(func(n *plan.Node) {
 				if n.Kind == plan.KScan {
 					est += n.EstRows
@@ -413,7 +413,10 @@ func (s *Session) runOnce(ctx context.Context, res *txView, sel *sql.Select, qi 
 		return nil, errors.New("no healthy workers available")
 	}
 	qi.Workers, qi.Cluster = workers, runner.Name()
-	root, err := plan.Plan(ctx, res, sel, plan.Options{Workers: workers, JoinReorder: s.Settings.JoinReorder, Codegen: s.Settings.Codegen})
+	root, err := plan.Plan(ctx, res, sel, plan.Options{Workers: workers, JoinReorder: s.Settings.JoinReorder, Codegen: s.Settings.Codegen,
+		Subquery: func(ctx context.Context, sub *sql.Select) (types.Value, error) {
+			return s.scalarSubquery(ctx, res, sub)
+		}})
 	if err != nil {
 		return nil, err
 	}
@@ -448,6 +451,29 @@ func (s *Session) runOnce(ctx context.Context, res *txView, sel *sql.Select, qi 
 	}
 	qi.Rows = len(out.Rows)
 	return out, nil
+}
+
+type inSubqueryKey struct{}
+
+// scalarSubquery evaluates an uncorrelated scalar subquery for the planner
+// (in the calling query's snapshot).
+func (s *Session) scalarSubquery(ctx context.Context, res *txView, sub *sql.Select) (types.Value, error) {
+	qi := &QueryInfo{ID: s.e.newQueryID(), SQL: sub.Text}
+	// The enclosing query already holds a WLM slot.
+	r, err := s.runOnce(context.WithValue(ctx, inSubqueryKey{}, true), res, sub, qi, false)
+	if err != nil {
+		return types.Value{}, err
+	}
+	if len(r.Columns) != 1 {
+		return types.Value{}, fmt.Errorf("subquery must return only one column")
+	}
+	switch len(r.Rows) {
+	case 0:
+		return types.NullValue(r.Columns[0].Type), nil
+	case 1:
+		return r.Rows[0][0], nil
+	}
+	return types.Value{}, fmt.Errorf("more than one row returned by a subquery used as an expression")
 }
 
 // runSelectBatches runs a query and returns its result as batches (for

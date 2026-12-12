@@ -105,7 +105,40 @@ type parser struct {
 	src  string
 	toks []token
 	p    int
+	ctes []cteDef // WITH definitions in scope (innermost last)
 }
+
+type cteDef struct {
+	name  string
+	cols  []string
+	text  string
+	scope []cteDef
+}
+
+// cte instantiates a WITH definition by re-parsing its text, so every
+// reference gets an independent AST.
+func (p *parser) cte(name string) (*Select, []string, bool, error) {
+	for i := len(p.ctes) - 1; i >= 0; i-- {
+		d := p.ctes[i]
+		if d.name != name {
+			continue
+		}
+		toks, err := lex(d.text)
+		if err != nil {
+			return nil, nil, true, err
+		}
+		sub := &parser{src: d.text, toks: toks, ctes: d.scope}
+		sel, err := sub.selectStmt()
+		if err != nil {
+			return nil, nil, true, err
+		}
+		return sel, d.cols, true, nil
+	}
+	return nil, nil, false, nil
+}
+
+// isSelectStart reports whether the next token starts a query.
+func (p *parser) isSelectStart() bool { return p.isKw("select") || p.isKw("with") }
 
 func (p *parser) peek() token { return p.toks[p.p] }
 func (p *parser) peekN(n int) token {
@@ -181,7 +214,8 @@ var reserved = map[string]bool{
 	"as": true, "asc": true, "desc": true, "case": true, "when": true, "then": true, "else": true,
 	"end": true, "is": true, "null": true, "in": true, "like": true, "between": true, "set": true,
 	"values": true, "distinct": true, "true": true, "false": true, "into": true, "left": true,
-	"cross": true, "union": true,
+	"cross": true, "union": true, "right": true, "full": true, "outer": true, "exists": true,
+	"with": true,
 }
 
 // ident parses an identifier (lower-cased unless quoted).
@@ -267,7 +301,7 @@ func ParseSelect(src string) (*Select, error) {
 
 func (p *parser) statement() (Stmt, error) {
 	switch {
-	case p.isKw("select"):
+	case p.isSelectStart():
 		return p.selectStmt()
 	case p.acceptKw("explain"):
 		an := p.acceptKw("analyze")
@@ -622,7 +656,7 @@ func (p *parser) insert() (Stmt, error) {
 		return nil, err
 	}
 	ins := &Insert{Table: t}
-	if p.isSym("(") && !(p.peekN(1).kind == tIdent && strings.EqualFold(p.peekN(1).text, "select")) {
+	if p.isSym("(") && !(p.peekN(1).kind == tIdent && (strings.EqualFold(p.peekN(1).text, "select") || strings.EqualFold(p.peekN(1).text, "with"))) {
 		p.p++
 		for {
 			c, err := p.ident()
@@ -755,6 +789,51 @@ func (p *parser) update() (Stmt, error) {
 
 func (p *parser) selectStmt() (*Select, error) {
 	startTok := p.peek().pos
+	if p.acceptKw("with") {
+		saved := p.ctes
+		defer func() { p.ctes = saved }()
+		for {
+			name, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			var cols []string
+			if p.acceptSym("(") {
+				for {
+					c, err := p.ident()
+					if err != nil {
+						return nil, err
+					}
+					cols = append(cols, c)
+					if !p.acceptSym(",") {
+						break
+					}
+				}
+				if err := p.expectSym(")"); err != nil {
+					return nil, err
+				}
+			}
+			if err := p.expectKw("as"); err != nil {
+				return nil, err
+			}
+			if err := p.expectSym("("); err != nil {
+				return nil, err
+			}
+			bodyStart := p.peek().pos
+			if _, err := p.selectStmt(); err != nil {
+				return nil, err
+			}
+			bodyEnd := p.peek().pos
+			if err := p.expectSym(")"); err != nil {
+				return nil, err
+			}
+			scope := append([]cteDef(nil), p.ctes...)
+			p.ctes = append(p.ctes, cteDef{name: name, cols: cols, text: p.src[bodyStart:bodyEnd], scope: scope})
+			if !p.acceptSym(",") {
+				break
+			}
+		}
+	}
 	if err := p.expectKw("select"); err != nil {
 		return nil, err
 	}
@@ -860,17 +939,61 @@ func (p *parser) selectItem() (SelectItem, error) {
 }
 
 func (p *parser) tableRef() (FromItem, error) {
-	name, err := p.qualifiedName()
-	if err != nil {
-		return FromItem{}, err
+	var fi FromItem
+	if p.acceptSym("(") {
+		if !p.isSelectStart() {
+			return fi, p.errf("expected subquery")
+		}
+		sub, err := p.selectStmt()
+		if err != nil {
+			return fi, err
+		}
+		if err := p.expectSym(")"); err != nil {
+			return fi, err
+		}
+		fi.Sub = sub
+	} else {
+		name, err := p.qualifiedName()
+		if err != nil {
+			return FromItem{}, err
+		}
+		fi.Table = name
+		if !strings.Contains(name, ".") {
+			sub, cols, ok, err := p.cte(name)
+			if err != nil {
+				return fi, err
+			}
+			if ok {
+				fi.Sub, fi.Cols, fi.Alias = sub, cols, name
+			}
+		}
 	}
-	fi := FromItem{Table: name}
+	var err error
 	if p.acceptKw("as") {
 		if fi.Alias, err = p.ident(); err != nil {
 			return fi, err
 		}
 	} else if t := p.peek(); (t.kind == tIdent && !reserved[strings.ToLower(t.text)]) || t.kind == tQuoted {
 		fi.Alias, _ = p.ident()
+	}
+	if fi.Sub != nil && p.acceptSym("(") {
+		fi.Cols = nil
+		for {
+			c, err := p.ident()
+			if err != nil {
+				return fi, err
+			}
+			fi.Cols = append(fi.Cols, c)
+			if !p.acceptSym(",") {
+				break
+			}
+		}
+		if err := p.expectSym(")"); err != nil {
+			return fi, err
+		}
+	}
+	if fi.Sub != nil && fi.Alias == "" {
+		return fi, p.errf("subquery in FROM must have an alias")
 	}
 	return fi, nil
 }
@@ -882,37 +1005,47 @@ func (p *parser) fromClause(s *Select) error {
 	}
 	s.From = append(s.From, fi)
 	for {
+		var kind string
 		switch {
 		case p.acceptSym(","):
-			fi, err := p.tableRef()
-			if err != nil {
-				return err
-			}
-			s.From = append(s.From, fi)
-		case p.isKw("join", "inner", "cross"):
-			cross := p.acceptKw("cross")
-			p.acceptKw("inner")
-			if err := p.expectKw("join"); err != nil {
-				return err
-			}
-			fi, err := p.tableRef()
-			if err != nil {
-				return err
-			}
-			if !cross {
-				if err := p.expectKw("on"); err != nil {
-					return err
-				}
-				if fi.On, err = p.expr(); err != nil {
-					return err
-				}
-			}
-			s.From = append(s.From, fi)
-		case p.isKw("left"):
-			return p.errf("outer joins are not supported")
+			kind = ""
+		case p.acceptKw("cross"):
+			kind = "cross"
+		case p.acceptKw("inner"):
+			kind = "inner"
+		case p.isKw("join"):
+			kind = "inner"
+		case p.acceptKw("left"):
+			kind = "left"
+		case p.acceptKw("right"):
+			kind = "right"
+		case p.acceptKw("full"):
+			kind = "full"
 		default:
 			return nil
 		}
+		if kind != "" {
+			if kind == "left" || kind == "right" || kind == "full" {
+				p.acceptKw("outer")
+			}
+			if err := p.expectKw("join"); err != nil {
+				return err
+			}
+		}
+		fi, err := p.tableRef()
+		if err != nil {
+			return err
+		}
+		fi.Join = kind
+		if kind != "" && kind != "cross" {
+			if err := p.expectKw("on"); err != nil {
+				return err
+			}
+			if fi.On, err = p.expr(); err != nil {
+				return err
+			}
+		}
+		s.From = append(s.From, fi)
 	}
 }
 
@@ -1004,6 +1137,18 @@ func (p *parser) cmpExpr() (*Node, error) {
 				return nil, err
 			}
 			n := &Node{Kind: NIn, Neg: neg, Args: []*Node{l}}
+			if p.isSelectStart() {
+				sub, err := p.selectStmt()
+				if err != nil {
+					return nil, err
+				}
+				n.Sub = sub
+				if err := p.expectSym(")"); err != nil {
+					return nil, err
+				}
+				l = n
+				continue
+			}
 			for {
 				e, err := p.expr()
 				if err != nil {
@@ -1160,6 +1305,13 @@ func (p *parser) primary() (*Node, error) {
 		return &Node{Kind: NLit, Val: types.StringValue(t.text)}, nil
 	case tSymbol:
 		if p.acceptSym("(") {
+			if p.isSelectStart() {
+				sub, err := p.selectStmt()
+				if err != nil {
+					return nil, err
+				}
+				return &Node{Kind: NSubquery, Sub: sub}, p.expectSym(")")
+			}
 			e, err := p.expr()
 			if err != nil {
 				return nil, err
@@ -1180,6 +1332,16 @@ func (p *parser) primary() (*Node, error) {
 			return &Node{Kind: NLit, Val: types.BoolValue(lw == "true")}, nil
 		case "case":
 			return p.caseExpr()
+		case "exists":
+			p.p++
+			if err := p.expectSym("("); err != nil {
+				return nil, err
+			}
+			sub, err := p.selectStmt()
+			if err != nil {
+				return nil, err
+			}
+			return &Node{Kind: NExists, Sub: sub}, p.expectSym(")")
 		case "cast":
 			p.p++
 			if err := p.expectSym("("); err != nil {
@@ -1213,22 +1375,33 @@ func (p *parser) primary() (*Node, error) {
 			n := &Node{Kind: NFunc, Name: lw}
 			if p.acceptSym("*") {
 				n.Star = true
-				return n, p.expectSym(")")
-			}
-			n.Distinct = p.acceptKw("distinct")
-			if !p.isSym(")") {
-				for {
-					e, err := p.expr()
-					if err != nil {
-						return nil, err
-					}
-					n.Args = append(n.Args, e)
-					if !p.acceptSym(",") {
-						break
+			} else {
+				n.Distinct = p.acceptKw("distinct")
+				if !p.isSym(")") {
+					for {
+						e, err := p.expr()
+						if err != nil {
+							return nil, err
+						}
+						n.Args = append(n.Args, e)
+						if !p.acceptSym(",") {
+							break
+						}
 					}
 				}
 			}
-			return n, p.expectSym(")")
+			if err := p.expectSym(")"); err != nil {
+				return nil, err
+			}
+			if p.isKw("over") && p.peekN(1).text == "(" {
+				p.p += 2
+				w, err := p.window()
+				if err != nil {
+					return nil, err
+				}
+				n.Over = w
+			}
+			return n, nil
 		}
 		return p.columnRef()
 	}
@@ -1291,4 +1464,98 @@ func (p *parser) caseExpr() (*Node, error) {
 		return nil, p.errf("CASE needs WHEN")
 	}
 	return n, nil
+}
+
+// window parses the inside of OVER ( ... ) including the closing paren.
+func (p *parser) window() (*Window, error) {
+	w := &Window{}
+	if p.acceptKw("partition") {
+		if err := p.expectKw("by"); err != nil {
+			return nil, err
+		}
+		for {
+			e, err := p.expr()
+			if err != nil {
+				return nil, err
+			}
+			w.PartitionBy = append(w.PartitionBy, e)
+			if !p.acceptSym(",") {
+				break
+			}
+		}
+	}
+	if p.acceptKw("order") {
+		if err := p.expectKw("by"); err != nil {
+			return nil, err
+		}
+		for {
+			e, err := p.expr()
+			if err != nil {
+				return nil, err
+			}
+			oi := OrderItem{Expr: e}
+			if p.acceptKw("desc") {
+				oi.Desc = true
+			} else {
+				p.acceptKw("asc")
+			}
+			w.OrderBy = append(w.OrderBy, oi)
+			if !p.acceptSym(",") {
+				break
+			}
+		}
+	}
+	if p.isKw("rows") || p.isKw("range") {
+		f := &Frame{Rows: strings.EqualFold(p.next().text, "rows")}
+		var err error
+		if p.acceptKw("between") {
+			if f.Start, err = p.bound(); err != nil {
+				return nil, err
+			}
+			if err := p.expectKw("and"); err != nil {
+				return nil, err
+			}
+			if f.End, err = p.bound(); err != nil {
+				return nil, err
+			}
+		} else {
+			if f.Start, err = p.bound(); err != nil {
+				return nil, err
+			}
+			f.End = Bound{Kind: CurrentRow}
+		}
+		if !f.Rows && (f.Start.Kind == Preceding || f.Start.Kind == Following || f.End.Kind == Preceding || f.End.Kind == Following) {
+			return nil, p.errf("RANGE with an offset is not supported; use ROWS")
+		}
+		w.Frame = f
+	}
+	return w, p.expectSym(")")
+}
+
+func (p *parser) bound() (Bound, error) {
+	switch {
+	case p.acceptKw("unbounded"):
+		if p.acceptKw("preceding") {
+			return Bound{Kind: UnboundedPreceding}, nil
+		}
+		if err := p.expectKw("following"); err != nil {
+			return Bound{}, err
+		}
+		return Bound{Kind: UnboundedFollowing}, nil
+	case p.acceptKw("current"):
+		return Bound{Kind: CurrentRow}, p.expectKw("row")
+	}
+	t := p.next()
+	n, err := strconv.ParseInt(t.text, 10, 64)
+	if t.kind != tNumber || err != nil || n < 0 {
+		p.p--
+		return Bound{}, p.errf("expected frame bound")
+	}
+	if p.acceptKw("preceding") {
+		return Bound{Kind: Preceding, N: n}, nil
+	}
+	if err := p.expectKw("following"); err != nil {
+		return Bound{}, err
+	}
+	return Bound{Kind: Following, N: n}, nil
 }

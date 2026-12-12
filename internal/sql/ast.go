@@ -14,15 +14,81 @@ type NodeKind uint8
 const (
 	NCol NodeKind = iota + 1
 	NLit
-	NBin   // Op: + - * / % = <> < <= > >= AND OR
-	NUnary // Op: NOT, -, IS NULL, IS NOT NULL
-	NFunc  // Name, Args; Star for COUNT(*); Distinct
-	NCase  // Args: [operand?] when/then pairs, else; HasOperand
-	NIn    // Args[0] IN Args[1:]
-	NLike  // Args[0] LIKE Args[1]
-	NCast  // Args[0] AS TypeName
-	NParam // unused placeholder
+	NBin      // Op: + - * / % = <> < <= > >= AND OR
+	NUnary    // Op: NOT, -, IS NULL, IS NOT NULL
+	NFunc     // Name, Args; Star for COUNT(*); Distinct
+	NCase     // Args: [operand?] when/then pairs, else; HasOperand
+	NIn       // Args[0] IN Args[1:]
+	NLike     // Args[0] LIKE Args[1]
+	NCast     // Args[0] AS TypeName
+	NParam    // unused placeholder
+	NSubquery // scalar subquery: Sub
+	NExists   // EXISTS (Sub)
 )
+
+// Window is a window specification (OVER clause).
+type Window struct {
+	PartitionBy []*Node
+	OrderBy     []OrderItem
+	Frame       *Frame // nil = default frame
+}
+
+// Frame is a ROWS/RANGE frame.
+type Frame struct {
+	Rows       bool // ROWS (true) or RANGE
+	Start, End Bound
+}
+
+// Bound kinds.
+const (
+	UnboundedPreceding = "unbounded preceding"
+	Preceding          = "preceding"
+	CurrentRow         = "current row"
+	Following          = "following"
+	UnboundedFollowing = "unbounded following"
+)
+
+// Bound is one end of a frame.
+type Bound struct {
+	Kind string
+	N    int64
+}
+
+func (b Bound) String() string {
+	if b.Kind == Preceding || b.Kind == Following {
+		return fmt.Sprintf("%d %s", b.N, strings.ToUpper(b.Kind))
+	}
+	return strings.ToUpper(b.Kind)
+}
+
+func (w *Window) String() string {
+	var parts []string
+	if len(w.PartitionBy) > 0 {
+		ps := make([]string, len(w.PartitionBy))
+		for i, e := range w.PartitionBy {
+			ps[i] = e.String()
+		}
+		parts = append(parts, "PARTITION BY "+strings.Join(ps, ", "))
+	}
+	if len(w.OrderBy) > 0 {
+		os := make([]string, len(w.OrderBy))
+		for i, o := range w.OrderBy {
+			os[i] = o.Expr.String()
+			if o.Desc {
+				os[i] += " DESC"
+			}
+		}
+		parts = append(parts, "ORDER BY "+strings.Join(os, ", "))
+	}
+	if f := w.Frame; f != nil {
+		m := "RANGE"
+		if f.Rows {
+			m = "ROWS"
+		}
+		parts = append(parts, fmt.Sprintf("%s BETWEEN %s AND %s", m, f.Start, f.End))
+	}
+	return strings.Join(parts, " ")
+}
 
 // Node is an expression AST node.
 type Node struct {
@@ -38,6 +104,8 @@ type Node struct {
 	HasOperand bool
 	HasElse    bool
 	TypeName   string
+	Sub        *Select // NSubquery, NExists, NIn over a subquery
+	Over       *Window // window function call
 }
 
 // String renders the node back to SQL (used for naming and matching).
@@ -65,6 +133,9 @@ func (n *Node) String() string {
 		return fmt.Sprintf("(%s %s)", n.Op, n.Args[0])
 	case NFunc:
 		if n.Star {
+			if n.Over != nil {
+				return n.Name + "(*) OVER (" + n.Over.String() + ")"
+			}
 			return n.Name + "(*)"
 		}
 		parts := make([]string, len(n.Args))
@@ -75,7 +146,11 @@ func (n *Node) String() string {
 		if n.Distinct {
 			d = "DISTINCT "
 		}
-		return fmt.Sprintf("%s(%s%s)", n.Name, d, strings.Join(parts, ", "))
+		f := fmt.Sprintf("%s(%s%s)", n.Name, d, strings.Join(parts, ", "))
+		if n.Over != nil {
+			f += " OVER (" + n.Over.String() + ")"
+		}
+		return f
 	case NCase:
 		var sb strings.Builder
 		sb.WriteString("CASE")
@@ -96,7 +171,18 @@ func (n *Node) String() string {
 		}
 		sb.WriteString(" END")
 		return sb.String()
+	case NSubquery:
+		return "(" + n.Sub.Text + ")"
+	case NExists:
+		return "EXISTS (" + n.Sub.Text + ")"
 	case NIn:
+		if n.Sub != nil {
+			not := ""
+			if n.Neg {
+				not = "NOT "
+			}
+			return fmt.Sprintf("(%s %sIN (%s))", n.Args[0], not, n.Sub.Text)
+		}
 		parts := make([]string, len(n.Args)-1)
 		for i, a := range n.Args[1:] {
 			parts[i] = a.String()
@@ -127,13 +213,46 @@ func (n *Node) Walk(f func(*Node)) {
 	for _, a := range n.Args {
 		a.Walk(f)
 	}
+	if n.Over != nil {
+		for _, e := range n.Over.PartitionBy {
+			e.Walk(f)
+		}
+		for _, o := range n.Over.OrderBy {
+			o.Expr.Walk(f)
+		}
+	}
 }
 
 // AggFuncs are the aggregate function names.
 var AggFuncs = map[string]bool{"sum": true, "count": true, "min": true, "max": true, "avg": true}
 
 // IsAgg reports whether n is an aggregate call.
-func (n *Node) IsAgg() bool { return n.Kind == NFunc && AggFuncs[n.Name] }
+func (n *Node) IsAgg() bool { return n.Kind == NFunc && AggFuncs[n.Name] && n.Over == nil }
+
+// IsWindow reports whether n is a window function call.
+func (n *Node) IsWindow() bool { return n.Kind == NFunc && n.Over != nil }
+
+// HasWindow reports whether n contains a window function call.
+func (n *Node) HasWindow() bool {
+	found := false
+	n.Walk(func(x *Node) {
+		if x.IsWindow() {
+			found = true
+		}
+	})
+	return found
+}
+
+// HasSubquery reports whether n contains a subquery.
+func (n *Node) HasSubquery() bool {
+	found := false
+	n.Walk(func(x *Node) {
+		if x.Sub != nil {
+			found = true
+		}
+	})
+	return found
+}
 
 // HasAgg reports whether n contains an aggregate call.
 func (n *Node) HasAgg() bool {
@@ -161,7 +280,10 @@ type SelectItem struct {
 type FromItem struct {
 	Table string // possibly db.table
 	Alias string
-	On    *Node // JOIN ... ON condition (nil for the first table or a comma join)
+	On    *Node   // JOIN ... ON condition (nil for the first table or a comma join)
+	Join  string  // "", inner, left, right, full, cross ("" = first item or comma)
+	Sub   *Select // derived table or CTE reference
+	Cols  []string
 }
 
 type OrderItem struct {

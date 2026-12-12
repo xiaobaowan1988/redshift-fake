@@ -388,6 +388,11 @@ func Generate(agg *plan.Node) (*Generated, error) {
 	if agg.Kind != plan.KAgg || len(agg.Groups) > 0 || (agg.AggMode != plan.AggComplete && agg.AggMode != plan.AggPartial) {
 		return nil, errors.New("not a global raw aggregation")
 	}
+	for _, a := range agg.Aggs {
+		if a.Distinct {
+			return nil, errors.New("DISTINCT aggregates are interpreted")
+		}
+	}
 	// Collect the chain down to the scan.
 	var chain []*plan.Node
 	n := agg.Inputs[0]

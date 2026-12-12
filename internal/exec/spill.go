@@ -160,14 +160,16 @@ func (s *spillSet) remove() {
 // graceJoin partitions both join inputs to disk by key hash and joins
 // partition by partition, so only one build partition is in memory at once.
 type graceJoin struct {
-	env   *Env
-	n     *plan.Node
-	build *spillSet
-	probe *spillSet
+	env       *Env
+	n         *plan.Node
+	build     *spillSet
+	probe     *spillSet
+	buildRows int
+	buildNull bool
 }
 
-func newGraceJoin(env *Env, n *plan.Node, buildRows []*vector.Batch) (*graceJoin, error) {
-	g := &graceJoin{env: env, n: n}
+func newGraceJoin(env *Env, n *plan.Node, buildRows []*vector.Batch, total int, hasNull bool) (*graceJoin, error) {
+	g := &graceJoin{env: env, n: n, buildRows: total, buildNull: hasNull}
 	var err error
 	if g.build, err = newSpillSet(env, "join-build", spillPartitions); err != nil {
 		return nil, err
@@ -206,15 +208,21 @@ func (g *graceJoin) run(emit func(*vector.Batch) error) error {
 		}); err != nil {
 			return err
 		}
-		if len(rows) == 0 {
+		if len(rows) == 0 && (g.n.JoinType == plan.JoinInner || g.n.JoinType == plan.JoinSemi) {
 			continue
 		}
 		notePeak(g.env, size)
 		ht := buildHashTable(bt, rows, g.n.BuildKeys)
+		st := newJoinState(g.n, ht, g.buildRows, g.buildNull)
 		if err := g.probe.read(p, func(b *vector.Batch) error {
-			return joinBatch(ht, g.n, b, emit)
+			return joinBatch(st, g.n, b, emit)
 		}); err != nil {
 			return err
+		}
+		if g.n.JoinType == plan.JoinFull {
+			if err := emitUnmatchedBuild(st, g.n.Inputs[0].Types(), emit); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

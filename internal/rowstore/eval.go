@@ -3,12 +3,10 @@ package rowstore
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
 	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
-	"github.com/xiaobaowan1988/redshift-fake/internal/plan"
 	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
@@ -19,359 +17,12 @@ type Table struct {
 	Rows   [][]types.Value
 }
 
-// Eval is the step-0 reference executor: it evaluates a SELECT one row at
-// a time with the most naive strategy possible (nested-loop cross product
-// of all FROM tables, then filter, then hash-free grouping by sorting). It
-// shares only scalar expression semantics with the real engine, and serves
-// as the correctness oracle for the vectorized / distributed engine.
-func Eval(ctx context.Context, tables map[string]*Table, sel *sql.Select) (*types.Result, error) {
-	// ---- FROM: combined schema with "alias.col" names ----
-	type relInfo struct {
-		alias string
-		t     *Table
-		off   int
-	}
-	var rels []relInfo
-	var cols []types.Column
-	for _, f := range sel.From {
-		t, ok := tables[f.Table]
-		if !ok {
-			return nil, fmt.Errorf("%w: %s", catalog.ErrNoTable, f.Table)
-		}
-		alias := f.Alias
-		if alias == "" {
-			alias = f.Table
-			if _, after, ok := strings.Cut(alias, "."); ok {
-				alias = after
-			}
-		}
-		rels = append(rels, relInfo{alias: alias, t: t, off: len(cols)})
-		for _, c := range t.Schema.Cols {
-			cols = append(cols, types.Column{Name: alias + "." + c.Name, Type: c.Type})
-		}
-	}
-	m := &catalog.Manifest{Schema: types.Schema{Cols: cols}}
-
-	// qualify rewrites column references to "alias.col".
-	var qualify func(n *sql.Node) (*sql.Node, error)
-	qualify = func(n *sql.Node) (*sql.Node, error) {
-		if n == nil {
-			return nil, nil
-		}
-		c := *n
-		if n.Kind == sql.NCol {
-			if n.Table != "" {
-				c.Name, c.Table = n.Table+"."+n.Name, ""
-				if m.Schema.Index(c.Name) < 0 {
-					return nil, fmt.Errorf("column %s does not exist", n)
-				}
-				return &c, nil
-			}
-			found := ""
-			for _, r := range rels {
-				if r.t.Schema.Index(n.Name) >= 0 {
-					if found != "" {
-						return nil, fmt.Errorf("column reference %q is ambiguous", n.Name)
-					}
-					found = r.alias + "." + n.Name
-				}
-			}
-			if found == "" {
-				return nil, fmt.Errorf("column %q does not exist", n.Name)
-			}
-			c.Name = found
-			return &c, nil
-		}
-		c.Args = make([]*sql.Node, len(n.Args))
-		for i, a := range n.Args {
-			var err error
-			if c.Args[i], err = qualify(a); err != nil {
-				return nil, err
-			}
-		}
-		return &c, nil
-	}
-	bindOn := func(mm *catalog.Manifest, n *sql.Node) (*expr.Expr, error) {
-		return plan.BindScalar(ctx, mm, "", n)
-	}
-	bind := func(n *sql.Node) (*expr.Expr, error) {
-		q, err := qualify(n)
-		if err != nil {
-			return nil, err
-		}
-		return bindOn(m, q)
-	}
-
-	// ---- joins + WHERE ----
-	// Every ON / WHERE conjunct is applied at the first join step where all
-	// its columns are available. A col = col conjunct between the new table
-	// and earlier tables is evaluated with a lookup map; everything else
-	// with a nested loop.
-	type conj struct {
-		e    *expr.Expr
-		maxc int
-	}
-	var conjs []conj
-	addConj := func(n *sql.Node) error {
-		if n == nil {
-			return nil
-		}
-		e, err := bind(n)
-		if err != nil {
-			return err
-		}
-		for _, c := range expr.Conjuncts(e) {
-			mx := -1
-			for _, col := range c.Columns() {
-				mx = max(mx, col)
-			}
-			conjs = append(conjs, conj{c, mx})
-		}
-		return nil
-	}
-	for _, f := range sel.From {
-		if err := addConj(f.On); err != nil {
-			return nil, err
-		}
-	}
-	if err := addConj(sel.Where); err != nil {
-		return nil, err
-	}
-	rows := [][]types.Value{{}}
-	for _, r := range rels {
-		width := r.off + len(r.t.Schema.Cols)
-		var here []*expr.Expr
-		lkLeft, lkRight := -1, -1
-		for _, c := range conjs {
-			if c.maxc < width && (c.maxc >= r.off || r.off == 0) {
-				if lkLeft < 0 && c.e.Kind == expr.KBin && c.e.Op == expr.Eq && r.off > 0 {
-					a, b := c.e.Args[0], c.e.Args[1]
-					if a.Kind == expr.KCol && b.Kind == expr.KCol && a.T == b.T {
-						if a.Col >= r.off {
-							a, b = b, a
-						}
-						if a.Col < r.off && b.Col >= r.off {
-							lkLeft, lkRight = a.Col, b.Col-r.off
-							continue
-						}
-					}
-				}
-				here = append(here, c.e)
-			}
-		}
-		var lookup map[string][][]types.Value
-		if lkLeft >= 0 {
-			lookup = map[string][][]types.Value{}
-			for _, right := range r.t.Rows {
-				if v := right[lkRight]; !v.Null {
-					k := string(types.AppendKey(nil, v))
-					lookup[k] = append(lookup[k], right)
-				}
-			}
-		}
-		var next [][]types.Value
-		for _, left := range rows {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			cands := r.t.Rows
-			if lookup != nil {
-				v := left[lkLeft]
-				if v.Null {
-					continue
-				}
-				cands = lookup[string(types.AppendKey(nil, v))]
-			}
-			for _, right := range cands {
-				row := make([]types.Value, len(cols))
-				copy(row, left)
-				copy(row[r.off:width], right)
-				ok := true
-				for _, c := range here {
-					if !c.Eval(row).True() {
-						ok = false
-						break
-					}
-				}
-				if ok {
-					next = append(next, row)
-				}
-			}
-		}
-		rows = next
-	}
-
-	// ---- select list ----
-	type item struct {
-		node *sql.Node
-		name string
-	}
-	var items []item
-	for _, it := range sel.Items {
-		if it.Star {
-			for _, r := range rels {
-				if it.StarTable != "" && it.StarTable != r.alias {
-					continue
-				}
-				for _, c := range r.t.Schema.Cols {
-					items = append(items, item{&sql.Node{Kind: sql.NCol, Table: r.alias, Name: c.Name}, c.Name})
-				}
-			}
-			continue
-		}
-		name := it.Alias
-		if name == "" {
-			if it.Expr.Kind == sql.NCol {
-				name = it.Expr.Name
-			} else {
-				name = it.Expr.String()
-			}
-		}
-		items = append(items, item{it.Expr, name})
-	}
-	aggregate := len(sel.GroupBy) > 0 || sel.Having != nil
-	for _, it := range items {
-		aggregate = aggregate || it.node.HasAgg()
-	}
-	for _, o := range sel.OrderBy {
-		aggregate = aggregate || o.Expr.HasAgg()
-	}
-
-	// ctxRows are the rows output expressions are evaluated on; ctxSchema
-	// is their schema; rewrite maps an AST onto it.
-	ctxRows := rows
-	ctxSchema := m
-	rewrite := qualify
-	if aggregate {
-		var err error
-		ctxRows, ctxSchema, rewrite, err = aggregateRows(ctx, sel, rows, m, qualify, bindOn)
-		if err != nil {
-			return nil, err
-		}
-	}
-	bindCtx := func(n *sql.Node) (*expr.Expr, error) {
-		q, err := rewrite(n)
-		if err != nil {
-			return nil, err
-		}
-		return bindOn(ctxSchema, q)
-	}
-	var outExprs []*expr.Expr
-	res := &types.Result{}
-	for _, it := range items {
-		e, err := bindCtx(it.node)
-		if err != nil {
-			return nil, err
-		}
-		outExprs = append(outExprs, e)
-		res.Columns = append(res.Columns, types.Column{Name: it.name, Type: e.T})
-	}
-	if aggregate && sel.Having != nil {
-		h, err := bindCtx(sel.Having)
-		if err != nil {
-			return nil, err
-		}
-		kept := ctxRows[:0:0]
-		for _, r := range ctxRows {
-			if h.Eval(r).True() {
-				kept = append(kept, r)
-			}
-		}
-		ctxRows = kept
-	}
-	type outRow struct {
-		vals []types.Value
-		ctx  []types.Value
-	}
-	var out []outRow
-	for _, r := range ctxRows {
-		vals := make([]types.Value, len(outExprs))
-		for i, e := range outExprs {
-			vals[i] = e.Eval(r)
-		}
-		out = append(out, outRow{vals, r})
-	}
-	if sel.Distinct {
-		seen := map[string]bool{}
-		kept := out[:0]
-		for _, r := range out {
-			var k []byte
-			for _, v := range r.vals {
-				k = types.AppendKey(k, v)
-			}
-			if !seen[string(k)] {
-				seen[string(k)] = true
-				kept = append(kept, r)
-			}
-		}
-		out = kept
-	}
-
-	// ---- ORDER BY ----
-	if len(sel.OrderBy) > 0 {
-		type key struct {
-			out  int // output column, or -1
-			e    *expr.Expr
-			desc bool
-		}
-		var keys []key
-		for _, o := range sel.OrderBy {
-			k := key{out: -1, desc: o.Desc}
-			if o.Expr.Kind == sql.NLit && o.Expr.Val.Type == types.Int64 {
-				if o.Expr.Val.I < 1 || int(o.Expr.Val.I) > len(items) {
-					return nil, fmt.Errorf("ORDER BY position %d is not in select list", o.Expr.Val.I)
-				}
-				k.out = int(o.Expr.Val.I) - 1
-			} else if o.Expr.Kind == sql.NCol && o.Expr.Table == "" {
-				for i, it := range items {
-					if it.name == o.Expr.Name {
-						k.out = i
-						break
-					}
-				}
-			}
-			if k.out < 0 {
-				e, err := bindCtx(o.Expr)
-				if err != nil {
-					return nil, err
-				}
-				k.e = e
-			}
-			keys = append(keys, k)
-		}
-		sort.SliceStable(out, func(a, b int) bool {
-			for _, k := range keys {
-				var x, y types.Value
-				if k.out >= 0 {
-					x, y = out[a].vals[k.out], out[b].vals[k.out]
-				} else {
-					x, y = k.e.Eval(out[a].ctx), k.e.Eval(out[b].ctx)
-				}
-				c := types.Compare(x, y)
-				if k.desc {
-					c = -c
-				}
-				if c != 0 {
-					return c < 0
-				}
-			}
-			return false
-		})
-	}
-	if sel.Limit >= 0 && len(out) > sel.Limit {
-		out = out[:sel.Limit]
-	}
-	for _, r := range out {
-		res.Rows = append(res.Rows, r.vals)
-	}
-	return res, nil
-}
-
 type aggSpec struct {
-	fn   string
-	star bool
-	arg  *expr.Expr
-	t    types.Type
+	fn       string
+	star     bool
+	distinct bool
+	arg      *expr.Expr
+	t        types.Type
 }
 
 // aggregateRows groups rows and computes every aggregate referenced by the
@@ -412,6 +63,21 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 		if n == nil {
 			return nil, nil
 		}
+		if n.Kind == sql.NCol && strings.HasPrefix(n.Name, "#") {
+			return n, nil
+		}
+		if n.Over != nil {
+			for _, p := range n.Over.PartitionBy {
+				if _, err := rewrite(p); err != nil {
+					return nil, err
+				}
+			}
+			for _, o := range n.Over.OrderBy {
+				if _, err := rewrite(o.Expr); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if !n.HasAgg() {
 			if q, err := qualify(n); err == nil {
 				if e, err := bindOn(m, q); err == nil {
@@ -427,10 +93,7 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 			}
 		}
 		if n.IsAgg() {
-			spec := aggSpec{fn: n.Name, star: n.Star}
-			if n.Distinct {
-				return nil, fmt.Errorf("DISTINCT aggregates are not supported")
-			}
+			spec := aggSpec{fn: n.Name, star: n.Star, distinct: n.Distinct && !n.Star}
 			if !n.Star {
 				q, err := qualify(n.Args[0])
 				if err != nil {
@@ -451,6 +114,9 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 			key := spec.fn + ":*"
 			if spec.arg != nil {
 				key = spec.fn + ":" + spec.arg.String()
+			}
+			if spec.distinct {
+				key += ":distinct"
 			}
 			i, ok := aggIdx[key]
 			if !ok {
@@ -505,6 +171,7 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 		sumI  []int64
 		sumF  []float64
 		ext   []types.Value
+		sets  []map[string]bool
 		order int
 	}
 	byKey := map[string]*state{}
@@ -534,6 +201,19 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 			v := a.arg.Eval(row)
 			if v.Null {
 				continue
+			}
+			if a.distinct {
+				if st.sets == nil {
+					st.sets = make([]map[string]bool, len(aggs))
+				}
+				if st.sets[i] == nil {
+					st.sets[i] = map[string]bool{}
+				}
+				k := string(types.AppendKey(nil, v))
+				if st.sets[i][k] {
+					continue
+				}
+				st.sets[i][k] = true
 			}
 			st.cnt[i]++
 			switch a.fn {

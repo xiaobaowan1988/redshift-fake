@@ -24,9 +24,26 @@ const (
 	KAgg      Kind = "HashAgg"
 	KSort     Kind = "Sort"
 	KLimit    Kind = "Limit"
+	KWindow   Kind = "Window"
 	KExchange Kind = "Exchange" // only before fragmenting
 	KRecv     Kind = "ExchangeSource"
 )
+
+// JoinType is the logical join type. The probe side (Inputs[0]) is the
+// preserved side of LEFT joins and the tested side of semi/anti/mark joins.
+type JoinType string
+
+const (
+	JoinInner JoinType = ""
+	JoinLeft  JoinType = "left"
+	JoinFull  JoinType = "full"
+	JoinSemi  JoinType = "semi"
+	JoinAnti  JoinType = "anti"
+	JoinMark  JoinType = "mark" // probe columns + a boolean "matched" column (3-valued)
+)
+
+// OutputsBuild reports whether the join's output includes build columns.
+func (t JoinType) OutputsBuild() bool { return t == JoinInner || t == JoinLeft || t == JoinFull }
 
 // AggMode says what an aggregation consumes and produces.
 type AggMode string
@@ -49,10 +66,27 @@ const (
 
 // AggCall is one aggregate.
 type AggCall struct {
-	Func string     `json:"func"` // sum count min max avg
-	Arg  *expr.Expr `json:"arg,omitempty"`
-	T    types.Type `json:"t"`    // final type
-	InT  types.Type `json:"in_t"` // argument type
+	Func     string     `json:"func"` // sum count min max avg
+	Arg      *expr.Expr `json:"arg,omitempty"`
+	T        types.Type `json:"t"`    // final type
+	InT      types.Type `json:"in_t"` // argument type
+	Distinct bool       `json:"distinct,omitempty"`
+}
+
+// WinCall is one window function evaluated by a Window node.
+type WinCall struct {
+	Func string       `json:"func"` // row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value last_value sum count avg min max
+	Args []*expr.Expr `json:"args,omitempty"`
+	Star bool         `json:"star,omitempty"` // count(*)
+	T    types.Type   `json:"t"`
+	// Frame (aggregates and first/last_value). Rows=false means RANGE
+	// (peer rows share the frame end).
+	Rows   bool   `json:"rows,omitempty"`
+	Start  string `json:"start"`
+	StartN int64  `json:"start_n,omitempty"`
+	End    string `json:"end"`
+	EndN   int64  `json:"end_n,omitempty"`
+	Name   string `json:"name,omitempty"`
 }
 
 // StateTypes returns the partial-state column types of an aggregate.
@@ -75,6 +109,9 @@ func (a AggCall) StateTypes() []types.Type {
 func (a AggCall) String() string {
 	if a.Arg == nil {
 		return a.Func + "(*)"
+	}
+	if a.Distinct {
+		return fmt.Sprintf("%s(DISTINCT %s)", a.Func, a.Arg)
 	}
 	return fmt.Sprintf("%s(%s)", a.Func, a.Arg)
 }
@@ -133,11 +170,18 @@ type Node struct {
 	BuildKeys []*expr.Expr `json:"build_keys,omitempty"`
 	Residual  *expr.Expr   `json:"residual,omitempty"`
 	JoinDist  string       `json:"join_dist,omitempty"`
+	JoinType  JoinType     `json:"join_type,omitempty"`
+	NullAware bool         `json:"null_aware,omitempty"` // mark join: NOT IN semantics
+	MarkCond  *expr.Expr   `json:"mark_cond,omitempty"`  // mark join: 3-valued match condition
 
 	// Agg
 	Groups  []*expr.Expr `json:"groups,omitempty"`
 	Aggs    []AggCall    `json:"aggs,omitempty"`
 	AggMode AggMode      `json:"agg_mode,omitempty"`
+
+	// Window: rows are sorted by WinPartition then Keys
+	WinPartition []*expr.Expr `json:"win_partition,omitempty"`
+	WinFuncs     []WinCall    `json:"win_funcs,omitempty"`
 
 	// Sort (Limit >= 0 makes it a top-N) / Limit
 	Keys  []SortKey `json:"keys,omitempty"`
@@ -219,9 +263,19 @@ func (n *Node) explain(sb *strings.Builder, depth int) {
 		for i := range n.ProbeKeys {
 			keys[i] = fmt.Sprintf("%s = %s", n.ProbeKeys[i], n.BuildKeys[i])
 		}
-		fmt.Fprintf(sb, "HashJoin [%s] on %s", n.JoinDist, strings.Join(keys, " AND "))
+		jt := "HashJoin"
+		if n.JoinType != JoinInner {
+			jt = "HashJoin " + strings.ToUpper(string(n.JoinType))
+			if n.NullAware {
+				jt += " (null-aware)"
+			}
+		}
+		fmt.Fprintf(sb, "%s [%s] on %s", jt, n.JoinDist, strings.Join(keys, " AND "))
 		if n.Residual != nil {
 			fmt.Fprintf(sb, " residual=%s", n.Residual)
+		}
+		if n.MarkCond != nil {
+			fmt.Fprintf(sb, " mark=%s", n.MarkCond)
 		}
 	case KAgg:
 		aggs := make([]string, len(n.Aggs))
@@ -232,6 +286,19 @@ func (n *Node) explain(sb *strings.Builder, depth int) {
 		if n.Codegen {
 			sb.WriteString(" [codegen]")
 		}
+	case KWindow:
+		fs := make([]string, len(n.WinFuncs))
+		for i, w := range n.WinFuncs {
+			fs[i] = w.Name
+		}
+		keys := make([]string, len(n.Keys))
+		for i, k := range n.Keys {
+			keys[i] = k.Expr.String()
+			if k.Desc {
+				keys[i] += " DESC"
+			}
+		}
+		fmt.Fprintf(sb, "Window partition=[%s] order=[%s] funcs=[%s]", exprList(n.WinPartition), strings.Join(keys, ", "), strings.Join(fs, ", "))
 	case KSort:
 		keys := make([]string, len(n.Keys))
 		for i, k := range n.Keys {

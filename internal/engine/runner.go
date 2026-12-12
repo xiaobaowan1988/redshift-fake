@@ -99,8 +99,23 @@ func (r *LocalRunner) Run(ctx context.Context, qid string, workers int, frags []
 	)
 	var root *plan.Fragment
 	for _, f := range frags {
-		if f.Coordinator {
+		if f.IsRoot() {
 			root = f
+			continue
+		}
+		if f.Coordinator {
+			wg.Add(1)
+			go func(f *plan.Fragment) {
+				defer wg.Done()
+				if err := exec.RunWorkerFragment(mkEnv(exec.Coordinator), f); err != nil {
+					mu.Lock()
+					if first == nil {
+						first = err
+					}
+					mu.Unlock()
+					cancelAll(err)
+				}
+			}(f)
 			continue
 		}
 		for w := 0; w < r.N; w++ {

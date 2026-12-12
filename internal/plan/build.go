@@ -23,48 +23,108 @@ type Options struct {
 	Workers     int  // number of workers the plan is distributed over
 	JoinReorder bool // cost-based join ordering (false = FROM order)
 	Codegen     bool // mark eligible aggregations for native code generation
+	// Subquery evaluates an uncorrelated scalar subquery while planning
+	// (an "init plan"); its value becomes a constant. With Estimate set
+	// and no evaluator, such subqueries plan as a typed NULL.
+	Subquery func(ctx context.Context, sel *sql.Select) (types.Value, error)
+	Estimate bool
+}
+
+// idSpace is shared by a query's builders (the main query, its derived
+// tables and subqueries) so column ids are unique across the whole plan.
+type idSpace struct {
+	cols []colInfo
+	rels []*rel
 }
 
 type rel struct {
 	alias string
 	table string
-	m     *catalog.Manifest
+	m     *catalog.Manifest // nil for a derived table
 	key   string
-	ids   map[int]int // table column -> column id
+	sub   *Node // derived table plan
+	cols  []types.Column
+	ids   map[int]int // column position -> column id
 	preds []*expr.Expr
 	est   float64 // estimated rows after local predicates
+	join  string  // FROM item join kind
 }
 
 type colInfo struct {
-	name string
-	t    types.Type
-	rel  int // -1 for derived columns
-	col  int
+	name  string
+	t     types.Type
+	owner *builder
+	rel   int // index into owner.rels; -1 for derived columns
+	col   int
 }
 
 type builder struct {
-	ctx    context.Context
-	res    Resolver
-	opts   Options
-	rels   []*rel
-	cols   []colInfo // indexed by column id
+	ctx   context.Context
+	res   Resolver
+	opts  Options
+	sp    *idSpace
+	outer *builder // enclosing query of a subquery
+	rels  []*rel
+
 	groups []*expr.Expr
 	gIDs   []int
 	aggs   []AggCall
 	aggIDs []int
 	aggKey map[string]int
+
+	applies  []*apply // subquery joins
+	applyIDs map[int]bool
+	wins     []*winCall
+	winKey   map[string]int
+	winOK    bool
+
+	// correlated subquery state
+	corrPreds []*expr.Expr
+	corrInner []int    // non-aggregate: inner column ids the correlation needs
+	corrEqs   []corrEq // aggregate: grouping columns matched to outer exprs
+	corrOut   map[int]int
+	presentID int
+	emptyItem *expr.Expr
+	itemIDs   []int
+}
+
+type corrEq struct {
+	outer *expr.Expr
+	gid   int
+	outID int
+}
+
+type winCall struct {
+	spec      string
+	partition []*expr.Expr
+	order     []SortKey
+	call      WinCall
+	id        int
+}
+
+func newBuilder(ctx context.Context, res Resolver, opts Options, sp *idSpace, outer *builder) *builder {
+	if sp == nil {
+		sp = &idSpace{}
+	}
+	return &builder{ctx: ctx, res: res, opts: opts, sp: sp, outer: outer, aggKey: map[string]int{},
+		applyIDs: map[int]bool{}, winKey: map[string]int{}, corrOut: map[int]int{}, presentID: -1}
 }
 
 func (b *builder) newID(name string, t types.Type, rel, col int) int {
-	b.cols = append(b.cols, colInfo{name: name, t: t, rel: rel, col: col})
-	return len(b.cols) - 1
+	b.sp.cols = append(b.sp.cols, colInfo{name: name, t: t, owner: b, rel: rel, col: col})
+	return len(b.sp.cols) - 1
+}
+
+func (b *builder) col(id int) *expr.Expr {
+	c := b.sp.cols[id]
+	return expr.Col(id, c.t, c.name)
 }
 
 // BuildSelect binds and optimizes a SELECT into a (non-distributed) plan
 // whose expressions reference column ids. Use Distribute and Finalize next,
 // or Plan to do everything.
 func BuildSelect(ctx context.Context, res Resolver, sel *sql.Select, opts Options) (*Node, *builder, error) {
-	b := &builder{ctx: ctx, res: res, opts: opts, aggKey: map[string]int{}}
+	b := newBuilder(ctx, res, opts, nil, nil)
 	n, err := b.build(sel)
 	return n, b, err
 }
@@ -88,52 +148,145 @@ func Plan(ctx context.Context, res Resolver, sel *sql.Select, opts Options) (*No
 	return n, nil
 }
 
-func (b *builder) build(sel *sql.Select) (*Node, error) {
-	for _, f := range sel.From {
-		m, key, err := b.res.Table(b.ctx, f.Table)
-		if err != nil {
-			return nil, err
-		}
-		alias := f.Alias
-		if alias == "" {
-			alias = f.Table
-			if _, t, ok := strings.Cut(f.Table, "."); ok {
-				alias = t
-			}
-		}
-		for _, r := range b.rels {
-			if r.alias == alias {
-				return nil, fmt.Errorf("table name %q specified more than once", alias)
-			}
-		}
-		b.rels = append(b.rels, &rel{alias: alias, table: f.Table, m: m, key: key, ids: map[int]int{}})
-	}
-
-	// WHERE and ON conditions (pre-aggregation).
-	var conj []*expr.Expr
-	addPred := func(n *sql.Node) error {
-		if n == nil {
-			return nil
-		}
-		if n.HasAgg() {
-			return fmt.Errorf("aggregate functions are not allowed in WHERE or ON")
-		}
-		e, err := b.bind(n, nil)
-		if err != nil {
-			return err
-		}
-		if e.T != types.Bool && e.T != types.Unknown {
-			return fmt.Errorf("argument of WHERE must be boolean, not %v", e.T)
-		}
-		conj = append(conj, expr.Conjuncts(e)...)
+// splitAnd splits an AST into its top-level AND conjuncts.
+func splitAnd(n *sql.Node) []*sql.Node {
+	if n == nil {
 		return nil
 	}
-	if err := addPred(sel.Where); err != nil {
+	if n.Kind == sql.NBin && n.Op == "AND" {
+		return append(splitAnd(n.Args[0]), splitAnd(n.Args[1])...)
+	}
+	return []*sql.Node{n}
+}
+
+func (b *builder) resolveFrom(sel *sql.Select) error {
+	for _, f := range sel.From {
+		r := &rel{alias: f.Alias, table: f.Table, ids: map[int]int{}, join: f.Join}
+		if f.Sub != nil {
+			sb := newBuilder(b.ctx, b.res, b.opts, b.sp, nil)
+			root, err := sb.build(f.Sub)
+			if err != nil {
+				return err
+			}
+			if len(f.Cols) > len(root.Out) {
+				return fmt.Errorf("table %q has %d columns available but %d columns specified", f.Alias, len(root.Out), len(f.Cols))
+			}
+			r.sub = root
+			r.table = "(subquery)"
+			for i, c := range root.Out {
+				if i < len(f.Cols) {
+					c.Name = f.Cols[i]
+				}
+				r.cols = append(r.cols, c)
+			}
+		} else {
+			m, key, err := b.res.Table(b.ctx, f.Table)
+			if err != nil {
+				return err
+			}
+			r.m, r.key, r.cols = m, key, m.Schema.Cols
+			if r.alias == "" {
+				r.alias = f.Table
+				if _, t, ok := strings.Cut(f.Table, "."); ok {
+					r.alias = t
+				}
+			}
+		}
+		for _, o := range b.rels {
+			if o.alias == r.alias {
+				return fmt.Errorf("table name %q specified more than once", r.alias)
+			}
+		}
+		b.rels = append(b.rels, r)
+		b.sp.rels = append(b.sp.rels, r)
+	}
+	return nil
+}
+
+func (b *builder) boolPred(n *sql.Node, where string) (*expr.Expr, error) {
+	if n.HasAgg() {
+		return nil, fmt.Errorf("aggregate functions are not allowed in %s", where)
+	}
+	if n.HasWindow() {
+		return nil, fmt.Errorf("window functions are not allowed in %s", where)
+	}
+	e, err := b.bind(n, nil)
+	if err != nil {
 		return nil, err
 	}
-	for _, f := range sel.From {
-		if err := addPred(f.On); err != nil {
+	if e.T != types.Bool && e.T != types.Unknown {
+		return nil, fmt.Errorf("argument of %s must be boolean, not %v", where, e.T)
+	}
+	return e, nil
+}
+
+func (b *builder) build(sel *sql.Select) (*Node, error) {
+	if err := b.resolveFrom(sel); err != nil {
+		return nil, err
+	}
+
+	// WHERE (pre-aggregation). Top-level [NOT] EXISTS / IN (subquery)
+	// become semi/anti joins; other subqueries become mark joins or
+	// scalar joins whose result columns later conjuncts reference.
+	var conj []*expr.Expr
+	for _, c := range splitAnd(sel.Where) {
+		ok, err := b.topLevelSubquery(c)
+		if err != nil {
 			return nil, err
+		}
+		if ok {
+			continue
+		}
+		e, err := b.boolPred(c, "WHERE")
+		if err != nil {
+			return nil, err
+		}
+		conj = append(conj, expr.Conjuncts(e)...)
+	}
+	on := make([][]*expr.Expr, len(sel.From))
+	for i, f := range sel.From {
+		if f.On == nil {
+			continue
+		}
+		if f.On.HasSubquery() {
+			return nil, fmt.Errorf("subqueries are not supported in JOIN ... ON")
+		}
+		e, err := b.boolPred(f.On, "JOIN/ON")
+		if err != nil {
+			return nil, err
+		}
+		on[i] = expr.Conjuncts(e)
+	}
+	var afterApply []*expr.Expr
+	var plain []*expr.Expr
+	for _, c := range conj {
+		corr, usesApply := false, false
+		for _, id := range c.Columns() {
+			if b.isOuter(id) {
+				corr = true
+			}
+			if b.applyIDs[id] {
+				usesApply = true
+			}
+		}
+		switch {
+		case corr && usesApply:
+			return nil, fmt.Errorf("unsupported correlated subquery: correlated condition uses a nested subquery")
+		case corr:
+			b.corrPreds = append(b.corrPreds, c)
+		case usesApply:
+			afterApply = append(afterApply, c)
+		default:
+			plain = append(plain, c)
+		}
+	}
+	for i := range on {
+		for _, c := range on[i] {
+			for _, id := range c.Columns() {
+				if b.isOuter(id) {
+					return nil, fmt.Errorf("correlated references are not supported in JOIN ... ON")
+				}
+			}
 		}
 	}
 
@@ -146,14 +299,13 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 	for _, it := range sel.Items {
 		if it.Star {
 			found := false
-			for ri, r := range b.rels {
+			for _, r := range b.rels {
 				if it.StarTable != "" && it.StarTable != r.alias {
 					continue
 				}
 				found = true
-				for ci, c := range r.m.Schema.Cols {
-					_ = ci
-					items = append(items, item{node: &sql.Node{Kind: sql.NCol, Table: b.rels[ri].alias, Name: c.Name}, name: c.Name})
+				for _, c := range r.cols {
+					items = append(items, item{node: &sql.Node{Kind: sql.NCol, Table: r.alias, Name: c.Name}, name: c.Name})
 				}
 			}
 			if !found {
@@ -211,6 +363,9 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 			if gn.HasAgg() {
 				return nil, fmt.Errorf("aggregate functions are not allowed in GROUP BY")
 			}
+			if gn.HasWindow() {
+				return nil, fmt.Errorf("window functions are not allowed in GROUP BY")
+			}
 			e, err := b.bind(gn, nil)
 			if err != nil {
 				return nil, err
@@ -220,6 +375,40 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		}
 	}
 
+	// Correlation with the enclosing query (subquery builders only).
+	correlated := len(b.corrPreds) > 0
+	if correlated {
+		if sel.Limit >= 0 {
+			return nil, fmt.Errorf("LIMIT is not supported in correlated subqueries")
+		}
+		if aggregate {
+			if len(sel.GroupBy) > 0 {
+				return nil, fmt.Errorf("unsupported correlated subquery: GROUP BY with a correlated condition")
+			}
+			for _, p := range b.corrPreds {
+				inner, outer, ok := b.splitCorrEq(p)
+				if !ok {
+					return nil, fmt.Errorf("unsupported correlated subquery: aggregate subqueries need equality correlation (%s)", p)
+				}
+				b.groups = append(b.groups, inner)
+				gid := b.newID(inner.String(), inner.T, -1, -1)
+				b.gIDs = append(b.gIDs, gid)
+				b.corrEqs = append(b.corrEqs, corrEq{outer: outer, gid: gid})
+			}
+		} else {
+			seen := map[int]bool{}
+			for _, p := range b.corrPreds {
+				for _, id := range p.Columns() {
+					if !b.isOuter(id) && !seen[id] {
+						seen[id] = true
+						b.corrInner = append(b.corrInner, id)
+					}
+				}
+			}
+		}
+	}
+
+	b.winOK = true
 	var selExprs []*expr.Expr
 	for _, it := range items {
 		e, err := b.bind(it.node, postMode)
@@ -228,8 +417,12 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		}
 		selExprs = append(selExprs, e)
 	}
+	b.winOK = false
 	var having *expr.Expr
 	if sel.Having != nil {
+		if sel.Having.HasWindow() {
+			return nil, fmt.Errorf("window functions are not allowed in HAVING")
+		}
 		e, err := b.bind(sel.Having, postMode)
 		if err != nil {
 			return nil, err
@@ -238,51 +431,92 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 	}
 	// ORDER BY: output alias/ordinal, else an expression (hidden column).
 	type orderRef struct {
-		pos  int // index into the projection
+		pos  int // index into items, or -1-k for hidden column k
 		desc bool
 	}
 	var orders []orderRef
 	var hidden []*expr.Expr
-	for _, o := range sel.OrderBy {
-		if i := aliasOf(o.Expr); i >= 0 {
-			orders = append(orders, orderRef{pos: i, desc: o.Desc})
-			continue
+	if !correlated {
+		b.winOK = true
+		for _, o := range sel.OrderBy {
+			if i := aliasOf(o.Expr); i >= 0 {
+				orders = append(orders, orderRef{pos: i, desc: o.Desc})
+				continue
+			}
+			e, err := b.bind(o.Expr, postMode)
+			if err != nil {
+				return nil, err
+			}
+			pos := -1
+			for i, se := range selExprs {
+				if exprKey(se) == exprKey(e) {
+					pos = i
+				}
+			}
+			if pos < 0 {
+				if sel.Distinct {
+					return nil, fmt.Errorf("for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+				}
+				pos = -1 - len(hidden)
+				hidden = append(hidden, e)
+			}
+			orders = append(orders, orderRef{pos: pos, desc: o.Desc})
 		}
-		e, err := b.bind(o.Expr, postMode)
-		if err != nil {
+		b.winOK = false
+	}
+	if b.outer != nil {
+		check := func(es ...*expr.Expr) error {
+			for _, e := range es {
+				if e == nil {
+					continue
+				}
+				for _, id := range e.Columns() {
+					if b.isOuter(id) {
+						return fmt.Errorf("unsupported correlated subquery: outer column %s may only be referenced in WHERE", b.sp.cols[id].name)
+					}
+				}
+			}
+			return nil
+		}
+		if err := check(append(append(selExprs, having), append(hidden, b.groups...)...)...); err != nil {
 			return nil, err
 		}
-		pos := -1
-		for i, se := range selExprs {
-			if exprKey(se) == exprKey(e) {
-				pos = i
+		for _, a := range b.aggs {
+			if err := check(a.Arg); err != nil {
+				return nil, err
 			}
 		}
-		if pos < 0 {
-			if sel.Distinct {
-				return nil, fmt.Errorf("for SELECT DISTINCT, ORDER BY expressions must appear in select list")
-			}
-			pos = len(selExprs) + len(hidden)
-			hidden = append(hidden, e)
-		}
-		orders = append(orders, orderRef{pos: pos, desc: o.Desc})
+	}
+	if aggregate && correlated {
+		// value of the select item over an empty group (no correlated
+		// rows): COUNT is 0, everything else NULL
+		b.emptyItem = b.emptyValue(selExprs[0])
 	}
 
 	// ---- build the operator tree ----
 	var root *Node
 	if len(b.rels) == 0 {
 		root = &Node{Kind: KValues, Rows: [][]types.Value{{}}, EstRows: 1, Dist: Dist{Kind: DistSingle}}
+		if len(plain) > 0 {
+			pred := expr.AndAll(plain)
+			root = &Node{Kind: KFilter, Inputs: []*Node{root}, Pred: pred, EstRows: 1, Limit: -1}
+		}
 	} else {
 		var err error
-		if root, err = b.joinTree(conj); err != nil {
+		if root, err = b.joinTree(plain, on); err != nil {
 			return nil, err
 		}
+	}
+	root = b.attachApplies(root, false)
+	if len(afterApply) > 0 {
+		pred := expr.AndAll(afterApply)
+		root = &Node{Kind: KFilter, Inputs: []*Node{root}, Pred: pred, Out: root.Out, OutIDs: root.OutIDs, EstRows: root.EstRows * b.selectivity(pred), Limit: -1}
 	}
 
 	if aggregate {
 		agg := &Node{Kind: KAgg, Inputs: []*Node{root}, Groups: b.groups, Aggs: b.aggs, AggMode: AggComplete, Limit: -1}
 		for i, e := range b.groups {
-			agg.Out = append(agg.Out, types.Column{Name: b.cols[b.gIDs[i]].name, Type: e.T})
+			agg.Out = append(agg.Out, types.Column{Name: b.sp.cols[b.gIDs[i]].name, Type: e.T})
 			agg.OutIDs = append(agg.OutIDs, b.gIDs[i])
 		}
 		for i, a := range b.aggs {
@@ -291,20 +525,37 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		}
 		agg.EstRows = estimateGroups(b, root.EstRows)
 		root = agg
+		root = b.attachApplies(root, true)
 		if having != nil {
 			root = &Node{Kind: KFilter, Inputs: []*Node{root}, Pred: having, Out: root.Out, OutIDs: root.OutIDs, EstRows: root.EstRows / 3, Limit: -1}
 		}
 	}
+	root = b.windowNodes(root)
 
+	// Projection: items, correlation columns, hidden ORDER BY columns.
 	proj := &Node{Kind: KProject, Inputs: []*Node{root}, EstRows: root.EstRows, Limit: -1}
-	for i, e := range append(append([]*expr.Expr{}, selExprs...), hidden...) {
-		name := fmt.Sprintf("_hidden%d", i)
-		if i < len(items) {
-			name = items[i].name
-		}
+	add := func(name string, e *expr.Expr) int {
+		id := b.newID(name, e.T, -1, -1)
 		proj.Exprs = append(proj.Exprs, e)
 		proj.Out = append(proj.Out, types.Column{Name: name, Type: e.T})
-		proj.OutIDs = append(proj.OutIDs, b.newID(name, e.T, -1, -1))
+		proj.OutIDs = append(proj.OutIDs, id)
+		return id
+	}
+	for i, e := range selExprs {
+		b.itemIDs = append(b.itemIDs, add(items[i].name, e))
+	}
+	for _, id := range b.corrInner {
+		b.corrOut[id] = add(b.sp.cols[id].name, b.col(id))
+	}
+	for i := range b.corrEqs {
+		b.corrEqs[i].outID = add(b.sp.cols[b.corrEqs[i].gid].name, b.col(b.corrEqs[i].gid))
+	}
+	if aggregate && correlated {
+		b.presentID = add("_present", expr.Const(types.BoolValue(true)))
+	}
+	visible := len(proj.Exprs)
+	for i, e := range hidden {
+		add(fmt.Sprintf("_hidden%d", i), e)
 	}
 	root = proj
 
@@ -314,14 +565,32 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 			agg.Groups = append(agg.Groups, expr.Col(id, root.Out[i].Type, root.Out[i].Name))
 			agg.OutIDs = append(agg.OutIDs, b.newID(root.Out[i].Name, root.Out[i].Type, -1, -1))
 		}
+		// downstream references use the DISTINCT output ids
+		remapIDs := map[int]int{}
+		for i, id := range root.OutIDs {
+			remapIDs[id] = agg.OutIDs[i]
+		}
+		for i := range b.itemIDs {
+			b.itemIDs[i] = remapIDs[b.itemIDs[i]]
+		}
+		for k, v := range b.corrOut {
+			b.corrOut[k] = remapIDs[v]
+		}
+		for i := range b.corrEqs {
+			b.corrEqs[i].outID = remapIDs[b.corrEqs[i].outID]
+		}
 		root = agg
 	}
 
 	if len(orders) > 0 {
 		s := &Node{Kind: KSort, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Limit: sel.Limit, EstRows: root.EstRows}
 		for _, o := range orders {
-			id := root.OutIDs[o.pos]
-			s.Keys = append(s.Keys, SortKey{Expr: expr.Col(id, root.Out[o.pos].Type, root.Out[o.pos].Name), Desc: o.desc})
+			p := o.pos
+			if p < 0 {
+				p = visible + (-1 - p)
+			}
+			id := root.OutIDs[p]
+			s.Keys = append(s.Keys, SortKey{Expr: expr.Col(id, root.Out[p].Type, root.Out[p].Name), Desc: o.desc})
 		}
 		root = s
 	} else if sel.Limit >= 0 {
@@ -329,7 +598,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 	}
 	if len(hidden) > 0 {
 		p := &Node{Kind: KProject, Inputs: []*Node{root}, EstRows: root.EstRows, Limit: -1}
-		for i := range items {
+		for i := 0; i < visible; i++ {
 			p.Exprs = append(p.Exprs, expr.Col(root.OutIDs[i], root.Out[i].Type, root.Out[i].Name))
 			p.Out = append(p.Out, root.Out[i])
 			p.OutIDs = append(p.OutIDs, root.OutIDs[i])
@@ -337,6 +606,71 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		root = p
 	}
 	return root, nil
+}
+
+// splitCorrEq splits a correlated conjunct inner = outer.
+func (b *builder) splitCorrEq(p *expr.Expr) (inner, outer *expr.Expr, ok bool) {
+	if p.Kind != expr.KBin || p.Op != expr.Eq {
+		return nil, nil, false
+	}
+	side := func(e *expr.Expr) int { // 1 inner only, 2 outer only, 0 mixed/constant
+		in, out := false, false
+		for _, id := range e.Columns() {
+			if !b.isOuter(id) {
+				in = true
+			} else {
+				out = true
+			}
+		}
+		switch {
+		case in && !out:
+			return 1
+		case out && !in:
+			return 2
+		}
+		return 0
+	}
+	l, r := side(p.Args[0]), side(p.Args[1])
+	switch {
+	case l == 1 && r == 2:
+		return p.Args[0], p.Args[1], true
+	case l == 2 && r == 1:
+		return p.Args[1], p.Args[0], true
+	}
+	return nil, nil, false
+}
+
+// emptyValue rewrites a post-aggregation expression to its value over no
+// input rows: COUNT columns become 0, other aggregates and group columns NULL.
+func (b *builder) emptyValue(e *expr.Expr) *expr.Expr {
+	repl := map[int]*expr.Expr{}
+	for i, a := range b.aggs {
+		if a.Func == "count" {
+			repl[b.aggIDs[i]] = expr.Const(types.IntValue(0))
+		} else {
+			repl[b.aggIDs[i]] = expr.Const(types.NullValue(a.T))
+		}
+	}
+	for i, g := range b.groups {
+		repl[b.gIDs[i]] = expr.Const(types.NullValue(g.T))
+	}
+	return substitute(e, repl)
+}
+
+// substitute replaces column references by expressions.
+func substitute(e *expr.Expr, repl map[int]*expr.Expr) *expr.Expr {
+	if e.Kind == expr.KCol {
+		if r, ok := repl[e.Col]; ok {
+			return expr.Cast(r, e.T)
+		}
+		return e
+	}
+	c := *e
+	c.Args = make([]*expr.Expr, len(e.Args))
+	for i, a := range e.Args {
+		c.Args[i] = substitute(a, repl)
+	}
+	return &c
 }
 
 func (b *builder) isColumn(n *sql.Node) bool {
@@ -348,6 +682,8 @@ func (b *builder) isColumn(n *sql.Node) bool {
 }
 
 // lookup resolves a column reference to its id, allocating it on first use.
+// Names not found in this query's FROM resolve against the enclosing query
+// (a correlated reference).
 func (b *builder) lookup(qual, name string, alloc bool) (int, error) {
 	found := -1
 	var fr, fc int
@@ -355,14 +691,24 @@ func (b *builder) lookup(qual, name string, alloc bool) (int, error) {
 		if qual != "" && r.alias != qual {
 			continue
 		}
-		if ci := r.m.Schema.Index(name); ci >= 0 {
-			if found >= 0 {
-				return 0, fmt.Errorf("column reference %q is ambiguous", name)
+		for ci, c := range r.cols {
+			if strings.EqualFold(c.Name, name) {
+				if found >= 0 {
+					return 0, fmt.Errorf("column reference %q is ambiguous", name)
+				}
+				found, fr, fc = 1, ri, ci
+				break
 			}
-			found, fr, fc = 1, ri, ci
 		}
 	}
 	if found < 0 {
+		if b.outer != nil {
+			id, err := b.outer.lookup(qual, name, alloc)
+			if err == nil && id >= 0 && b.sp.cols[id].owner != b.outer {
+				return 0, fmt.Errorf("correlated reference %q to a query more than one level out is not supported", name)
+			}
+			return id, err
+		}
 		if qual != "" {
 			return 0, fmt.Errorf("column %s.%s does not exist", qual, name)
 		}
@@ -375,7 +721,7 @@ func (b *builder) lookup(qual, name string, alloc bool) (int, error) {
 	if !alloc {
 		return -1, nil
 	}
-	id := b.newID(r.alias+"."+r.m.Schema.Cols[fc].Name, r.m.Schema.Cols[fc].Type, fr, fc)
+	id := b.newID(r.alias+"."+r.cols[fc].Name, r.cols[fc].Type, fr, fc)
 	r.ids[fc] = id
 	return id, nil
 }
@@ -404,13 +750,16 @@ func exprKey(e *expr.Expr) string {
 // evaluated above the aggregation: group-by expressions and aggregates
 // become references to the aggregation's output columns.
 func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
+	if n.IsWindow() {
+		return b.bindWindow(n, post)
+	}
 	if post != nil {
-		if !n.HasAgg() {
+		if !n.HasAgg() && !n.HasSubquery() && !n.HasWindow() {
 			if e, err := b.bind(n, nil); err == nil {
 				k := exprKey(e)
 				for i, g := range b.groups {
 					if exprKey(g) == k {
-						return expr.Col(b.gIDs[i], g.T, b.cols[b.gIDs[i]].name), nil
+						return b.col(b.gIDs[i]), nil
 					}
 				}
 				if e.Kind == expr.KConst {
@@ -426,6 +775,16 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		}
 	} else if n.IsAgg() {
 		return nil, fmt.Errorf("aggregate function %s is not allowed here", n.Name)
+	}
+	switch n.Kind {
+	case sql.NSubquery:
+		return b.scalarSubquery(n.Sub, post)
+	case sql.NExists:
+		return b.existsMark(n.Sub, post)
+	case sql.NIn:
+		if n.Sub != nil {
+			return b.inMark(n, post)
+		}
 	}
 
 	args := make([]*expr.Expr, len(n.Args))
@@ -444,7 +803,7 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return expr.Col(id, b.cols[id].t, b.cols[id].name), nil
+		return b.col(id), nil
 	case sql.NLit:
 		return expr.Const(n.Val), nil
 	case sql.NBin:
@@ -456,7 +815,7 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 			if a.T != types.Bool && a.T != types.Unknown {
 				return nil, fmt.Errorf("argument of NOT must be boolean")
 			}
-			return &expr.Expr{Kind: expr.KUnary, Op: expr.Not, T: types.Bool, Args: []*expr.Expr{expr.Cast(a, types.Bool)}}, nil
+			return notExpr(a), nil
 		case "-":
 			if !a.T.IsNumeric() {
 				return nil, fmt.Errorf("unary minus requires a number")
@@ -470,6 +829,9 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	case sql.NFunc:
 		if n.Name == "nvl" {
 			n.Name = "coalesce"
+		}
+		if strings.HasPrefix(n.Name, "__") {
+			return nil, fmt.Errorf("unknown function %s", n.Name)
 		}
 		t, err := expr.FuncType(n.Name, args)
 		if err != nil {
@@ -514,6 +876,10 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	return nil, fmt.Errorf("unsupported expression %s", n)
 }
 
+func notExpr(a *expr.Expr) *expr.Expr {
+	return &expr.Expr{Kind: expr.KUnary, Op: expr.Not, T: types.Bool, Args: []*expr.Expr{expr.Cast(a, types.Bool)}}
+}
+
 func (b *builder) bindCase(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	args := n.Args
 	var operand *expr.Expr
@@ -554,8 +920,12 @@ func (b *builder) bindCase(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		}
 		els = e
 	}
+	return makeCase(conds, vals, els)
+}
+
+func makeCase(conds, vals []*expr.Expr, els *expr.Expr) (*expr.Expr, error) {
 	t := types.Unknown
-	for _, v := range append(vals, els) {
+	for _, v := range append(append([]*expr.Expr{}, vals...), els) {
 		ct, err := expr.CommonType(t, v.T)
 		if err != nil {
 			return nil, fmt.Errorf("CASE types: %w", err)
@@ -574,21 +944,22 @@ func (b *builder) bindCase(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 }
 
 func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
-	if n.Distinct {
-		return nil, fmt.Errorf("%s(DISTINCT ...) is not supported; use GROUP BY", n.Name)
-	}
-	call := AggCall{Func: n.Name}
+	call := AggCall{Func: n.Name, Distinct: n.Distinct}
 	if n.Star {
 		if n.Name != "count" {
 			return nil, fmt.Errorf("%s(*) is not supported", n.Name)
 		}
 		call.T = types.Int64
+		call.Distinct = false
 	} else {
 		if len(n.Args) != 1 {
 			return nil, fmt.Errorf("%s expects one argument", n.Name)
 		}
 		if n.Args[0].HasAgg() {
 			return nil, fmt.Errorf("aggregate calls cannot be nested")
+		}
+		if n.Args[0].HasWindow() {
+			return nil, fmt.Errorf("window functions are not allowed in aggregate arguments")
 		}
 		arg, err := b.bind(n.Args[0], nil)
 		if err != nil {
@@ -610,11 +981,15 @@ func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
 			call.T = types.Float64
 		default:
 			call.T = arg.T
+			call.Distinct = false // min/max(DISTINCT x) = min/max(x)
 		}
 	}
 	key := call.Func + ":" + "*"
 	if call.Arg != nil {
 		key = call.Func + ":" + exprKey(call.Arg)
+	}
+	if call.Distinct {
+		key += ":distinct"
 	}
 	i, ok := b.aggKey[key]
 	if !ok {
@@ -623,18 +998,51 @@ func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
 		b.aggs = append(b.aggs, call)
 		b.aggIDs = append(b.aggIDs, b.newID(call.String(), call.T, -1, -1))
 	}
-	return expr.Col(b.aggIDs[i], call.T, call.String()), nil
+	return b.col(b.aggIDs[i]), nil
 }
 
-// relsOf returns the set of relations an expression references.
+// relsOf returns the set of this query's relations an expression
+// references.
 func (b *builder) relsOf(e *expr.Expr) uint64 {
 	var s uint64
 	for _, id := range e.Columns() {
-		if r := b.cols[id].rel; r >= 0 {
-			s |= 1 << uint(r)
+		if c := b.sp.cols[id]; c.owner == b && c.rel >= 0 {
+			s |= 1 << uint(c.rel)
 		}
 	}
 	return s
+}
+
+// leafNode builds the input of relation ri with its pushed-down predicates.
+func (b *builder) leafNode(ri int) *Node {
+	if b.rels[ri].sub != nil {
+		return b.derivedNode(ri)
+	}
+	return b.scanNode(ri)
+}
+
+// derivedNode exposes a derived table's plan under this query's column ids.
+func (b *builder) derivedNode(ri int) *Node {
+	r := b.rels[ri]
+	var cols []int
+	for c := range r.ids {
+		cols = append(cols, c)
+	}
+	sort.Ints(cols)
+	if len(cols) == 0 {
+		cols = []int{0}
+		r.ids[0] = b.newID(r.alias+"."+r.cols[0].Name, r.cols[0].Type, ri, 0)
+	}
+	p := &Node{Kind: KProject, Inputs: []*Node{r.sub}, Limit: -1, EstRows: r.sub.EstRows}
+	for _, c := range cols {
+		p.Exprs = append(p.Exprs, expr.Col(r.sub.OutIDs[c], r.sub.Out[c].Type, r.sub.Out[c].Name))
+		p.Out = append(p.Out, r.cols[c])
+		p.OutIDs = append(p.OutIDs, r.ids[c])
+	}
+	if len(r.preds) == 0 {
+		return p
+	}
+	return &Node{Kind: KFilter, Inputs: []*Node{p}, Pred: expr.AndAll(r.preds), Out: p.Out, OutIDs: p.OutIDs, EstRows: r.est, Limit: -1}
 }
 
 // scanNode builds the scan for relation ri with its pushed-down predicates.
@@ -683,17 +1091,35 @@ func (b *builder) scanNode(ri int) *Node {
 // indexes in the result are table column positions). A nil manifest binds
 // a constant expression.
 func BindScalar(ctx context.Context, m *catalog.Manifest, alias string, n *sql.Node) (*expr.Expr, error) {
-	b := &builder{ctx: ctx, aggKey: map[string]int{}}
+	b := newBuilder(ctx, nil, Options{}, nil, nil)
 	if m == nil {
 		m = &catalog.Manifest{}
 	}
-	b.rels = []*rel{{alias: alias, table: alias, m: m, ids: map[int]int{}}}
+	b.rels = []*rel{{alias: alias, table: alias, m: m, cols: m.Schema.Cols, ids: map[int]int{}}}
 	if n.HasAgg() {
 		return nil, fmt.Errorf("aggregates are not allowed here")
+	}
+	if n.HasSubquery() {
+		return nil, fmt.Errorf("subqueries are not allowed here")
+	}
+	if n.HasWindow() {
+		return nil, fmt.Errorf("window functions are not allowed here")
 	}
 	e, err := b.bind(n, nil)
 	if err != nil {
 		return nil, err
 	}
-	return e.Remap(func(id int) int { return b.cols[id].col }), nil
+	return e.Remap(func(id int) int { return b.sp.cols[id].col }), nil
+}
+
+// isOuter reports whether a column id belongs to an enclosing query (a
+// correlated reference).
+func (b *builder) isOuter(id int) bool {
+	o := b.sp.cols[id].owner
+	for x := b.outer; x != nil; x = x.outer {
+		if o == x {
+			return true
+		}
+	}
+	return false
 }
