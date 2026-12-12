@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"sort"
 	"strings"
 	"sync"
@@ -123,16 +122,12 @@ var (
 
 // Namespace OIDs.
 const (
-	oidPgCatalog  = 11
-	oidPublic     = 2200
-	oidInfoSchema = 100000
+	oidPgCatalog  = expr.OIDPgCatalog
+	oidPublic     = expr.OIDPublic
+	oidInfoSchema = expr.OIDInfoSchema
 )
 
-func tableOID(name string) int64 {
-	h := fnv.New32a()
-	h.Write([]byte(name))
-	return 100000 + int64(h.Sum32()%900000)
-}
+func tableOID(name string) int64 { return expr.RelOID(name) }
 
 func s(v string) types.Value { return types.StringValue(v) }
 func i(v int64) types.Value  { return types.IntValue(v) }
@@ -234,7 +229,8 @@ func init() {
 				col("relam", tInt), col("relfilenode", tInt), col("reltablespace", tInt), col("relpages", tInt), col("reltuples", tF),
 				col("reltoastrelid", tInt), col("relhasindex", tBool), col("relisshared", tBool), col("relpersistence", tStr), col("relkind", tStr),
 				col("relnatts", tInt), col("relchecks", tInt), col("relhasrules", tBool), col("relhastriggers", tBool), col("relhassubclass", tBool),
-				col("relacl", tStr), col("reloptions", tStr)},
+				col("relacl", tStr), col("reloptions", tStr), col("relhasoids", tBool), col("reloftype", tInt), col("relispartition", tBool),
+				col("relrowsecurity", tBool), col("relforcerowsecurity", tBool), col("relreplident", tStr)},
 			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
 				var out [][]types.Value
 				for _, m := range c.tables {
@@ -245,7 +241,8 @@ func init() {
 					}
 					out = append(out, []types.Value{i(oid), s(m.Name), i(oidPublic), i(0), i(100), i(0), i(oid), i(0),
 						i(int64(len(m.Files))), types.FloatValue(float64(m.LiveRows())), i(0), b(false), b(false), s(pers), s(relKind(m)),
-						i(int64(len(m.Schema.Cols))), i(0), b(m.View != nil), b(false), b(false), null(tStr), null(tStr)})
+						i(int64(len(m.Schema.Cols))), i(0), b(m.View != nil), b(false), b(false), null(tStr), null(tStr),
+						b(false), i(0), b(false), b(false), b(false), s("d")})
 				}
 				return out, nil
 			},
@@ -254,7 +251,8 @@ func init() {
 			cols: []types.Column{col("attrelid", tInt), col("attname", tStr), col("atttypid", tInt), col("attstattarget", tInt), col("attlen", tInt),
 				col("attnum", tInt), col("attndims", tInt), col("atttypmod", tInt), col("attbyval", tBool), col("attnotnull", tBool),
 				col("atthasdef", tBool), col("attisdropped", tBool), col("attislocal", tBool), col("attinhcount", tInt),
-				col("attidentity", tStr), col("attisdistkey", tBool), col("attsortkeyord", tInt), col("attencodingtype", tInt)},
+				col("attidentity", tStr), col("attisdistkey", tBool), col("attsortkeyord", tInt), col("attencodingtype", tInt),
+				col("attcollation", tInt), col("attgenerated", tStr)},
 			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
 				var out [][]types.Value
 				for _, m := range c.tables {
@@ -275,7 +273,8 @@ func init() {
 						}
 						out = append(out, []types.Value{i(oid), s(cl.Name), i(expr.TypeOID(cl.Type)), i(-1), i(typeLen(cl.Type)),
 							i(int64(k + 1)), i(0), i(typmod), b(typeLen(cl.Type) > 0), b(m.Constraints.IsNotNull(cl.Name)),
-							b(hasDef), b(false), b(true), i(0), s(ident), b(m.DistKey == cl.Name), i(sortKeyOrd(m, cl.Name)), i(0)})
+							b(hasDef), b(false), b(true), i(0), s(ident), b(m.DistKey == cl.Name), i(sortKeyOrd(m, cl.Name)), i(0),
+							i(0), s("")})
 					}
 				}
 				return out, nil
@@ -285,7 +284,7 @@ func init() {
 			cols: []types.Column{col("oid", tInt), col("typname", tStr), col("typnamespace", tInt), col("typowner", tInt), col("typlen", tInt),
 				col("typbyval", tBool), col("typtype", tStr), col("typcategory", tStr), col("typisdefined", tBool), col("typdelim", tStr),
 				col("typrelid", tInt), col("typelem", tInt), col("typarray", tInt), col("typnotnull", tBool), col("typbasetype", tInt),
-				col("typtypmod", tInt), col("typndims", tInt)},
+				col("typtypmod", tInt), col("typndims", tInt), col("typcollation", tInt)},
 			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
 				var out [][]types.Value
 				for _, t := range []struct {
@@ -303,10 +302,22 @@ func init() {
 					{4000, "super", -1, "U", 0, 0}, {1016, "_int8", -1, "A", 20, 0}, {1009, "_text", -1, "A", 25, 0},
 				} {
 					out = append(out, []types.Value{i(t.oid), s(t.name), i(oidPgCatalog), i(1), i(t.len), b(t.len > 0 && t.len <= 8),
-						s("b"), s(t.cat), b(true), s(","), i(0), i(t.elem), i(t.ar), b(false), i(0), i(-1), i(0)})
+						s("b"), s(t.cat), b(true), s(","), i(0), i(t.elem), i(t.ar), b(false), i(0), i(-1), i(0), i(0)})
 				}
 				return out, nil
 			},
+		},
+		"pg_collation": {
+			cols: []types.Column{col("oid", tInt), col("collname", tStr), col("collnamespace", tInt), col("collowner", tInt),
+				col("collencoding", tInt), col("collcollate", tStr), col("collctype", tStr)},
+			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
+				return [][]types.Value{{i(100), s("default"), i(oidPgCatalog), i(1), i(-1), s(""), s("")},
+					{i(950), s("C"), i(oidPgCatalog), i(1), i(-1), s("C"), s("C")}}, nil
+			},
+		},
+		"pg_inherits": {
+			cols: []types.Column{col("inhrelid", tInt), col("inhparent", tInt), col("inhseqno", tInt), col("inhdetachpending", tBool)},
+			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) { return nil, nil },
 		},
 		"pg_database": {
 			cols: []types.Column{col("oid", tInt), col("datname", tStr), col("datdba", tInt), col("encoding", tInt), col("datistemplate", tBool),
@@ -690,7 +701,7 @@ func init() {
 	}
 	// aliases
 	for _, n := range []string{"pg_namespace", "pg_class", "pg_attribute", "pg_type", "pg_database", "pg_user", "pg_roles", "pg_tables",
-		"pg_views", "pg_settings", "pg_description", "pg_index", "pg_proc", "pg_attrdef", "pg_constraint", "pg_table_def"} {
+		"pg_views", "pg_settings", "pg_description", "pg_index", "pg_proc", "pg_attrdef", "pg_constraint", "pg_table_def", "pg_collation", "pg_inherits"} {
 		sysTables["pg_catalog."+n] = sysTables[n]
 	}
 	sysTables["svl_qlog"] = sysTables["stl_query"]

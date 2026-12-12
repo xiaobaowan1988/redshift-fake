@@ -389,6 +389,25 @@ type Unload struct {
 // (e.g. SET TRANSACTION ..., DISCARD ALL).
 type Noop struct{ What string }
 
+// Prepare is PREPARE name [(types)] AS statement.
+type Prepare struct {
+	Name  string
+	Types []string // declared parameter types ("" = unspecified)
+	Query string   // statement text with $n placeholders
+}
+
+// ExecutePrepared is EXECUTE name [(args)]; Args are SQL expressions.
+type ExecutePrepared struct {
+	Name string
+	Args []string
+}
+
+// Deallocate is DEALLOCATE [PREPARE] name | ALL.
+type Deallocate struct {
+	Name string
+	All  bool
+}
+
 type CreateExternalTable struct {
 	Name     string
 	Cols     []ColDef
@@ -501,6 +520,9 @@ func (*CreateDatabaseFromShare) stmt() {}
 func (*CreateView) stmt()              {}
 func (*Unload) stmt()                  {}
 func (*Noop) stmt()                    {}
+func (*Prepare) stmt()                 {}
+func (*ExecutePrepared) stmt()         {}
+func (*Deallocate) stmt()              {}
 
 // UsingOn turns FROM item i's JOIN ... USING (cols) into its ON condition:
 // each column is matched with the one earlier FROM item that has it.

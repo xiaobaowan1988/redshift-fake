@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"math/rand/v2"
 	"regexp"
@@ -59,6 +60,85 @@ var (
 	CurrentUser     = "admin"
 	CurrentDatabase = "dev"
 )
+
+// regFn builds an object-identifier cast (::regclass and friends): a
+// name converts to its OID, an OID to its name.
+func regFn(toOID func(string) int64, toName func(int64) string) *fnDef {
+	return &fnDef{min: 1, max: 1, typ: func(a []*Expr) (types.Type, error) {
+		if a[0].T == types.String || a[0].T == types.Unknown {
+			return types.Int64, nil
+		}
+		return types.String, nil
+	}, eval: func(_ *Expr, a []types.Value) types.Value {
+		if a[0].Type == types.String {
+			if toOID == nil {
+				return types.IntValue(0)
+			}
+			return types.IntValue(toOID(a[0].S))
+		}
+		if toName == nil {
+			return types.StringValue(a[0].String())
+		}
+		return types.StringValue(toName(a[0].I))
+	}}
+}
+
+// regclassOID resolves a relation name written in SQL to its OID.
+func regclassOID(name string) int64 {
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, `"`) && strings.HasSuffix(name, `"`) && len(name) > 1 {
+		name = name[1 : len(name)-1]
+	} else {
+		name = strings.ToLower(name)
+	}
+	return RelOID(strings.TrimPrefix(name, "public."))
+}
+
+// RelOID is the OID the virtual catalog gives a relation: a stable hash of
+// its catalog name.
+func RelOID(name string) int64 {
+	h := fnv.New32a()
+	h.Write([]byte(name))
+	return 100000 + int64(h.Sum32()%900000)
+}
+
+func typeOIDByName(name string) int64 {
+	if t, err := types.ParseType(strings.ToLower(strings.TrimSpace(name))); err == nil {
+		return TypeOID(t)
+	}
+	return 0
+}
+
+// Namespace OIDs of the virtual catalog.
+const (
+	OIDPgCatalog  = 11
+	OIDPublic     = 2200
+	OIDInfoSchema = 13000
+)
+
+func namespaceOID(name string) int64 {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "pg_catalog":
+		return OIDPgCatalog
+	case "public":
+		return OIDPublic
+	case "information_schema":
+		return OIDInfoSchema
+	}
+	return 0
+}
+
+func namespaceName(oid int64) string {
+	switch oid {
+	case OIDPgCatalog:
+		return "pg_catalog"
+	case OIDPublic:
+		return "public"
+	case OIDInfoSchema:
+		return "information_schema"
+	}
+	return strconv.FormatInt(oid, 10)
+}
 
 func fixed(t types.Type) func([]*Expr) (types.Type, error) {
 	return func([]*Expr) (types.Type, error) { return t, nil }
@@ -630,7 +710,26 @@ func init() {
 			if a[0].Null {
 				return types.NullValue(types.String)
 			}
-			return types.StringValue(TypeNameByOID(a[0].I))
+			name := TypeNameByOID(a[0].I)
+			if len(a) == 2 && !a[1].Null && a[1].I > 4 && (a[0].I == 1043 || a[0].I == 1042) {
+				name += "(" + strconv.FormatInt(a[1].I-4, 10) + ")"
+			}
+			return types.StringValue(name)
+		}},
+		"rsf_regclass":     regFn(regclassOID, func(oid int64) string { return strconv.FormatInt(oid, 10) }),
+		"rsf_regtype":      regFn(typeOIDByName, TypeNameByOID),
+		"rsf_regproc":      regFn(nil, nil),
+		"rsf_regprocedure": regFn(nil, nil),
+		"rsf_regnamespace": regFn(namespaceOID, namespaceName),
+		"rsf_regrole":      regFn(func(string) int64 { return 100 }, func(int64) string { return CurrentUser }),
+		"rsf_regoper":      regFn(nil, nil),
+		// pg_get_expr(expr, relid [, pretty]): stored expressions are kept as
+		// SQL text, so this returns them unchanged.
+		"pg_get_expr": {min: 2, max: 3, nullOK: true, typ: fixed(types.String), eval: func(_ *Expr, a []types.Value) types.Value {
+			if a[0].Null {
+				return types.NullValue(types.String)
+			}
+			return types.StringValue(a[0].String())
 		}},
 	}
 	for alias, name := range map[string]string{

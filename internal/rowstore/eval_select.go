@@ -699,11 +699,7 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 		}
 		name := it.Alias
 		if name == "" {
-			if it.Expr.Kind == sql.NCol {
-				name = it.Expr.Name
-			} else {
-				name = it.Expr.String()
-			}
+			name = sql.DefaultName(it.Expr)
 		}
 		n, err := inline(it.Expr)
 		if err != nil {

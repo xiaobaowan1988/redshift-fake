@@ -22,6 +22,11 @@ go build -o rsf ./cmd/rsf
 
 # 查看表的文件、分桶与 Zone Map
 ./rsf inspect -dir data -table orders
+
+# 以 PostgreSQL 协议对外服务（psql / JDBC / pgx / psycopg 直接连接）
+./rsf serve -dir data -listen 127.0.0.1:5439
+psql -h 127.0.0.1 -p 5439 -U admin -d dev
+./rsf serve -dir data -auth scram-sha-256 -users admin:secret   # 也支持 password（明文）、md5
 ```
 
 多进程集群：
@@ -67,6 +72,21 @@ go build -o rsf ./cmd/rsf
   `SET join_reorder|codegen|result_cache|mv_rewrite|wlm_queue|query_memory|threads = …`、
   `CREATE DATASHARE s`、`ALTER DATASHARE s ADD TABLE t`、`CREATE DATABASE d FROM DATASHARE s`（之后用 `d.t` 访问）。
 
+## 五层语法兼容流水线
+
+客户端到执行器之间的前端按五层组织，每层只解决一类兼容问题：
+
+| 层 | 职责 | 代码 |
+|---|---|---|
+| 1 PG Wire Protocol v3 | 启动包（SSLRequest 回 `N`）、trust / 明文 / MD5 / SCRAM-SHA-256 认证、ParameterStatus（`server_version 8.0.2` 等，`SET` 后增量上报）、BackendKeyData + CancelRequest、Simple Query（一条消息多语句）、Extended Query 全流程（Parse / Bind / Describe / Execute / Sync / Close / Flush，具名语句与 portal、`$n` 参数、参数与结果的二进制格式、`Execute` 行数上限 + PortalSuspended、出错后跳到 Sync）、SQLSTATE 错误码、ReadyForQuery 事务状态 `I/T/E` | `internal/pgwire` |
+| 2 Redshift 方言预词法 | 在 libpg_query 的 token 流上剥离 / 记录 `DISTKEY SORTKEY [INTERLEAVED] DISTSTYLE ENCODE IDENTITY BACKUP`、`TOP n`、`LISTAGG(DISTINCT …)`，`COPY` / `UNLOAD` / `CREATE EXTERNAL TABLE` 走专用解析器 | `internal/sql/prelex.go` `internal/sql/parser.go` |
+| 3 pg_query_go AST | 真正的 PostgreSQL 17 语法树翻译为引擎 AST：CTE、集合运算、`OFFSET`、`USING`、`NULLS FIRST/LAST`、视图、`SELECT INTO`、`PREPARE / EXECUTE / DEALLOCATE` | `internal/sql/pg.go` |
+| 4 Binder | `DATE / TIMESTAMP / SUPER` 类型与隐式转换、约 80 个 Redshift 函数（`GETDATE DATEADD DATEDIFF DATE_TRUNC NVL NVL2 DECODE LISTAGG MEDIAN PERCENTILE_CONT JSON_EXTRACT_PATH_TEXT` …）、`INTERVAL` 运算、SUPER 路径导航、PK / UNIQUE / FK 只记录不强制、`NOT NULL` / `DEFAULT` / `IDENTITY` 生效 | `internal/plan/rsbind.go` `internal/expr/funcs.go` |
+| 5 虚拟系统目录 | `pg_catalog.*`（`pg_class pg_attribute pg_type pg_namespace pg_constraint pg_attrdef pg_index pg_collation pg_inherits` …）、`information_schema.*`、`pg_table_def`、`svv_table_info`、`stl_query`、`stl_load_errors`，足以让 psql 的 `\dt` / `\d t` 与 JDBC `getColumns` 正常工作 | `internal/engine/syscat.go` |
+
+协议层把 `$n` 参数按声明类型（未声明时按无类型字符串字面量）代入语句文本后交给同一条解析路径，因此扩展协议与简单协议的语义完全一致；
+未加别名的输出列按 PostgreSQL 规则命名（`count`、`sum`、`?column?` …）。
+
 ## 测试
 
 ```bash
@@ -75,6 +95,7 @@ go test ./...          # 加 -race 亦全部通过
 
 - `internal/engine`：27 条基础查询（连接、聚合、排序、HAVING、DISTINCT、CASE 等）和约 50 条进阶查询（外连接、相关 / 非相关子查询、CTE、派生表、窗口函数、DISTINCT 聚合），在 1/3/4 个 Worker、有无 ANALYZE、有无连接重排、强制溢写等配置下，逐一与第 0 步逐行解释器比对；另含 DML、事务隔离与冲突、物化视图改写与结果缓存失效、Datashare、WLM 并发扩展、外部表（Parquet / CSV / Iceberg 多快照）与块缓存测试。
 - `internal/cluster`：真实 TCP 集群，结果与单进程模式比对；Worker 崩溃（租约未过期）后查询自动剔除并重算，新 Worker 加入即被使用。
+- `internal/pgwire`：用 pgx 在五种执行模式（缓存语句 / 缓存 Describe / Describe+Exec / Exec / 简单协议）下跑带类型参数、NULL、LIMIT 参数、DML、错误恢复的查询；四种认证方式（含错误密码 28P01）；事务状态与 ParameterStatus；逐条消息驱动的扩展协议（二进制结果、PortalSuspended、出错跳到 Sync）；CancelRequest；若装有 psql 则直接跑真实 psql 的 `\dt` / `\d`。
 - `internal/codegen`：编译内核（GROUP BY、字符串过滤与分组、DISTINCT 聚合、单 / 多表内连接及其残余条件）与向量化解释器结果一致；GC 压力下的 cgo 指针安全；编译缓存命中。
 
 ## Iceberg 外部表
@@ -94,6 +115,9 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 ## 实现边界
 
 以下是仍然存在的限制（使用时会得到明确的错误，或安静地回退到解释执行）：
+
+- 协议层不提供 TLS（SSLRequest 一律回 `N`）、不支持 `COPY FROM STDIN / TO STDOUT` 子协议与函数调用协议；
+  未声明类型的参数在 ParameterDescription 中报告为 OID 0（驱动按值类型编码），numeric 的二进制参数格式不支持。
 
 - 代码生成只覆盖以扫描表为探测侧的内连接；外连接、半 / 反连接，字符串上的 `min/max`、字符串 `CASE` 和 `LIKE` 等表达式，以及构建侧可能超出内存预算的连接仍走向量化解释器（结果一致）。
 - 外部表不支持 ARRAY / MAP（Parquet 的 repeated 字段）列和 ORC 格式。

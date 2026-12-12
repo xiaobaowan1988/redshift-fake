@@ -400,11 +400,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		}
 		name := it.Alias
 		if name == "" {
-			if it.Expr.Kind == sql.NCol {
-				name = it.Expr.Name
-			} else {
-				name = it.Expr.String()
-			}
+			name = sql.DefaultName(it.Expr)
 		}
 		items = append(items, item{node: it.Expr, name: name})
 	}

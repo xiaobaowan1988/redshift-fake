@@ -315,11 +315,71 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 			a.Table = rangeVarName(v.Rels[0].GetVacuumRelation().GetRelation())
 		}
 		return a, nil
-	case *pg.Node_DiscardStmt, *pg.Node_DeallocateStmt, *pg.Node_ListenStmt, *pg.Node_UnlistenStmt:
+	case *pg.Node_PrepareStmt:
+		return t.prepare(x.PrepareStmt)
+	case *pg.Node_ExecuteStmt:
+		ex := &ExecutePrepared{Name: x.ExecuteStmt.Name}
+		for _, a := range x.ExecuteStmt.Params {
+			sel := &pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: &pg.SelectStmt{TargetList: []*pg.Node{
+				{Node: &pg.Node_ResTarget{ResTarget: &pg.ResTarget{Val: a}}}}}}}
+			txt := strings.TrimSpace(strings.TrimPrefix(deparse(sel), "SELECT "))
+			if txt == "" {
+				return nil, fmt.Errorf("invalid EXECUTE argument")
+			}
+			ex.Args = append(ex.Args, txt)
+		}
+		return ex, nil
+	case *pg.Node_DeallocateStmt:
+		return &Deallocate{Name: x.DeallocateStmt.Name, All: x.DeallocateStmt.Isall || x.DeallocateStmt.Name == ""}, nil
+	case *pg.Node_DiscardStmt, *pg.Node_ListenStmt, *pg.Node_UnlistenStmt:
 		return &Noop{What: fmt.Sprintf("%T", x)}, nil
 	}
 	return nil, fmt.Errorf("unsupported statement %s", strings.TrimPrefix(fmt.Sprintf("%T", n.Node), "*pg_query.Node_"))
 }
+
+// prepare translates PREPARE. The statement text is taken from the
+// original source (after "AS") so Redshift syntax in it survives.
+func (t *translator) prepare(p *pg.PrepareStmt) (Stmt, error) {
+	out := &Prepare{Name: p.Name}
+	for _, a := range p.Argtypes {
+		tn := a.GetTypeName()
+		if tn == nil {
+			return nil, fmt.Errorf("invalid PREPARE parameter type")
+		}
+		out.Types = append(out.Types, typeName(tn))
+	}
+	src := t.src
+	i := prepareBodyStart(src)
+	if i < 0 {
+		return nil, fmt.Errorf("syntax error: PREPARE requires AS")
+	}
+	out.Query = strings.TrimRight(strings.TrimSpace(src[i:]), "; \t\n")
+	return out, nil
+}
+
+// prepareBodyStart finds the start of the statement in
+// PREPARE name [(types)] AS statement.
+func prepareBodyStart(src string) int {
+	depth := 0
+	for i := 0; i < len(src); i++ {
+		switch c := src[i]; {
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+		case c == '"':
+			for i++; i < len(src) && src[i] != '"'; i++ {
+			}
+		case depth == 0 && (c == 'a' || c == 'A') && i+2 <= len(src):
+			if strings.EqualFold(src[i:i+2], "as") && i > 0 && isSpace(src[i-1]) && (i+2 == len(src) || isSpace(src[i+2])) {
+				return i + 2
+			}
+		}
+	}
+	return -1
+}
+
+func isSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
 func defBool(n *pg.Node) bool {
 	switch strings.ToLower(constText(n)) {
@@ -977,6 +1037,11 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 		}
 		if tn == "interval" {
 			return &Node{Kind: NCast, TypeName: "interval", Args: []*Node{a}}, nil
+		}
+		switch tn {
+		case "regclass", "regtype", "regproc", "regprocedure", "regnamespace", "regrole", "regoper":
+			// object identifier types: name <-> OID conversions
+			return &Node{Kind: NFunc, Name: "rsf_" + tn, Args: []*Node{a}}, nil
 		}
 		return &Node{Kind: NCast, TypeName: tn, Args: []*Node{a}}, nil
 	case *pg.Node_CollateClause:

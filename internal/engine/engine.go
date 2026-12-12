@@ -142,6 +142,8 @@ type Session struct {
 	// Params holds run-time parameters set with SET that the engine does
 	// not interpret (search_path, datestyle, application_name, ...).
 	Params map[string]string
+	// prepared holds PREPARE'd statements.
+	prepared map[string]*sql.Prepare
 	// OnResult, if set, is called after each statement of a script.
 	OnResult func(r *types.Result, elapsed time.Duration)
 }
@@ -251,6 +253,12 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 		return s.set(st)
 	case *sql.Noop:
 		return msg("%s", st.What), nil
+	case *sql.Prepare:
+		return s.prepare(st)
+	case *sql.ExecutePrepared:
+		return s.executePrepared(ctx, st)
+	case *sql.Deallocate:
+		return s.deallocate(st)
 	case *sql.CreateView:
 		return s.createView(ctx, st)
 	case *sql.Unload:

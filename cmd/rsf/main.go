@@ -6,6 +6,7 @@
 //	rsf sql     -dir data [-workers N] [-e SQL]  run SQL (interactive without -e)
 //	rsf bench   -dir data SQL                    step-0 row store vs. the columnar MPP engine
 //	rsf inspect -dir data [-table orders]        files, buckets and zone maps of a table
+//	rsf serve   -dir data [-listen :5439]        serve PostgreSQL clients (psql, JDBC, pgx, ...)
 //
 // Cluster (step 3): see `rsf meta`, `rsf worker`, `rsf coordinator`.
 package main
@@ -36,6 +37,7 @@ var commands = map[string]func([]string) error{
 	"sql":     cmdSQL,
 	"bench":   cmdBench,
 	"inspect": cmdInspect,
+	"serve":   cmdServe,
 }
 
 func main() {
@@ -58,9 +60,10 @@ func usage() {
   rsf sql         -dir DIR [-workers N] [-threads N] [-e "SQL; SQL"]
   rsf bench       -dir DIR [-workers N] "SQL"
   rsf inspect     -dir DIR [-table orders] [-cols year,amount]
+  rsf serve       -dir DIR [-listen 127.0.0.1:5439] [-auth trust|password|md5|scram-sha-256 -users u:p,...]
   rsf meta        -addr :7000 [-data meta.json]
   rsf worker      -meta HOST:PORT -objects DIR [-addr :0] [-cache DIR -cache-size BYTES]
-  rsf coordinator -meta HOST:PORT -objects DIR [-ns dev] [-e "SQL"]
+  rsf coordinator -meta HOST:PORT -objects DIR [-ns dev] [-e "SQL" | -listen ADDR]
 `)
 	os.Exit(2)
 }

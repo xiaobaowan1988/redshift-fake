@@ -102,6 +102,8 @@ func cmdCoordinator(args []string) error {
 	tmp := fs.String("tmp", os.TempDir(), "staging / spill directory")
 	burst := fs.Int("scaling", 2, "max concurrency-scaling clusters (0 = off)")
 	burstWorkers := fs.Int("scaling-workers", 2, "workers per concurrency-scaling cluster")
+	listen := fs.String("listen", "", "serve PostgreSQL protocol clients on this address instead of a console")
+	sf := addServeFlags(fs)
 	fs.Parse(args)
 	objs, err := objectStore(*objects, "", 0)
 	if err != nil {
@@ -129,5 +131,8 @@ func cmdCoordinator(args []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "coordinator for namespace %s, cluster %s with %d workers\n", *ns, *name, n)
+	if *listen != "" {
+		return serveWire(e, *listen, sf)
+	}
 	return runSQL(e.NewSession(), *script, true)
 }
