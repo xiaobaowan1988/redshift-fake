@@ -92,8 +92,12 @@ func Open(objs storage.ObjectStore, key, name string, schema *types.Schema, opts
 }
 
 // ListFiles lists the data files of an external table location (a key
-// prefix), filtered by extension for the format.
+// prefix), filtered by extension for the format. Iceberg tables are
+// resolved through their metadata instead.
 func ListFiles(objs storage.ObjectStore, location, name string) ([]storage.ObjectInfo, error) {
+	if strings.EqualFold(name, "iceberg") {
+		return icebergFiles(objs, location)
+	}
 	prefix := strings.TrimPrefix(location, "/")
 	all, err := objs.List(prefix)
 	if err != nil {

@@ -188,3 +188,81 @@ func TestCachedStore(t *testing.T) {
 			before, remote.Stats.BytesRead.Load(), misses, cache.Stats.Misses.Load())
 	}
 }
+
+func TestIcebergTables(t *testing.T) {
+	f := newFixture(t, 3)
+	rng := rand.New(rand.NewSource(11))
+	const loc = "s3://warehouse/db/ice"
+	var files []format.IcebergDataFile
+	var rows [][][]types.Value
+	for i := 0; i < 5; i++ {
+		r := eventRows(rng, i*3000, 3000, i*20)
+		rows = append(rows, r)
+		var buf bytes.Buffer
+		if err := format.WriteParquet(&buf, &eventsSchema, r, 1000); err != nil {
+			t.Fatal(err)
+		}
+		name := fmt.Sprintf("data/part-%d.parquet", i)
+		if err := storage.PutBytes(f.l.Objects, "lake/ice/"+name, buf.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, format.IcebergDataFile{Path: loc + "/" + name, Rows: int64(len(r)), Bytes: int64(buf.Len())})
+	}
+	// Snapshot 1 holds files 0-2; snapshot 2 (current) removes file 0 and
+	// adds file 3. File 4 is an orphan no snapshot references.
+	snaps := []format.IcebergSnapshot{
+		{Files: files[0:3]},
+		{Files: files[1:4], Deleted: files[0:1]},
+	}
+	for _, deflate := range []bool{false, true} {
+		name := "ice"
+		root := "lake/ice"
+		if deflate {
+			// Same data files, metadata in a second location (deflate Avro).
+			name, root = "ice_z", "lake/ice_z"
+		}
+		if err := format.WriteIcebergTable(f.l.Objects, root, loc, &eventsSchema, snaps, deflate); err != nil {
+			t.Fatal(err)
+		}
+		if deflate {
+			// Data paths still point at lake/ice: copy them under ice_z.
+			for i := 1; i < 4; i++ {
+				b, err := storage.Get(f.l.Objects, fmt.Sprintf("lake/ice/data/part-%d.parquet", i))
+				if err != nil {
+					t.Fatal(err)
+				}
+				storage.PutBytes(f.l.Objects, fmt.Sprintf("lake/ice_z/data/part-%d.parquet", i), b)
+			}
+		}
+		f.exec(`CREATE EXTERNAL TABLE ` + name + ` (ev_id BIGINT, ev_cust BIGINT, ev_kind VARCHAR, ev_value DOUBLE, ev_day INT) STORED AS ICEBERG LOCATION '` + root + `/'`)
+		var live [][]types.Value
+		for i := 1; i < 4; i++ {
+			live = append(live, rows[i]...)
+		}
+		f.tables[name] = &rowstore.Table{Schema: eventsSchema, Rows: live}
+		for _, q := range []string{
+			`SELECT count(*), sum(ev_value), min(ev_day), max(ev_id) FROM %s`,
+			`SELECT ev_kind, count(*), avg(ev_value) FROM %s WHERE ev_day BETWEEN 30 AND 45 GROUP BY ev_kind`,
+			`SELECT c_region, count(*) FROM %s JOIN customers ON ev_cust = c_id GROUP BY c_region`,
+		} {
+			f.check(fmt.Sprintf(q, name))
+		}
+	}
+	f.exec(`ANALYZE ice`)
+	f.exec(`CREATE TABLE ice_local AS SELECT * FROM ice WHERE ev_kind = 'view'`)
+	loc2 := &rowstore.Table{Schema: eventsSchema}
+	for _, r := range f.tables["ice"].Rows {
+		if r[2].S == "view" {
+			loc2.Rows = append(loc2.Rows, r)
+		}
+	}
+	f.tables["ice_local"] = loc2
+	f.check(`SELECT count(*), sum(ev_value) FROM ice_local`)
+	if _, err := f.s.Query(context.Background(), `DELETE FROM ice`); err == nil {
+		t.Fatal("DELETE on an Iceberg table must fail")
+	}
+	// A location without metadata is an error.
+	if _, err := f.s.Query(context.Background(), `CREATE EXTERNAL TABLE bad (a BIGINT) STORED AS ICEBERG LOCATION 'lake/nothing/'`); err == nil || !strings.Contains(err.Error(), "iceberg") {
+		t.Fatalf("expected iceberg metadata error, got %v", err)
+	}
+}

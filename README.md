@@ -44,19 +44,24 @@ go build -o rsf ./cmd/rsf
 | 2 | 1024 行向量批、SelectionVector、无分支过滤核、延迟物化、Push-based 流水线 + 线程池 morsel 并行 | `internal/vector` `internal/expr` `internal/exec` |
 | 3 | MPP：DISTKEY/EVEN/ALL 分布、按代价选择 co-located / 广播 / 单边或双边 Shuffle 的 Join、两阶段聚合；Worker 进程 + TCP 数据交换（独占连接池、有界队列反压） | `internal/plan/distribute.go` `internal/exec/exchange.go` `internal/cluster` |
 | 4 | 存算分离：不可变对象 + JSON Manifest；etcd 式元数据服务（CAS、TTL Lease）；目录指针 CAS 提交实现多表原子事务；Worker 租约注册，宕机后剔除重算 | `internal/storage` `internal/meta` `internal/catalog` `internal/cluster` |
-| 5 | 代码生成：Scan→Filter→Project→Agg 融合为一个 C 循环，后台编译、按源码哈希缓存 `.so`，dlopen + cgo 调用 | `internal/codegen` |
+| 5 | 代码生成：Scan→Filter→Project→Agg（含 GROUP BY 的开放寻址哈希表）融合为一个 C 循环，后台编译、按源码哈希缓存 `.so`，dlopen + cgo 调用 | `internal/codegen` |
 | 6 | CBO：ANALYZE（HyperLogLog NDV、等深直方图、空值率）、选择率估计、DP 连接重排；物化视图（含上卷改写）；结果缓存 | `internal/plan/cost.go` `internal/engine/mv.go` `internal/engine/dml.go` |
 | 7 | MVCC：删除向量（DELETE）、UPDATE = 打删除标记 + 追加；快照隔离事务（BEGIN/COMMIT/ROLLBACK），追加可 rebase、冲突时先提交者胜；VACUUM 合并重排 + 带宽限期的 GC | `internal/engine/txn.go` `internal/engine/dml.go` `internal/catalog` |
 | 8 | 溢写：Grace Hash Join、外排序、分区聚合；WLM 队列（短查询加速、按槽位分配内存）+ 并发扩展（临时集群直接读共享存储） | `internal/exec/spill.go` `internal/engine/wlm.go` |
-| 9 | 本地 LRU 块缓存（RMS 式冷热分层）；外部表 Parquet / CSV（Spectrum 式，行组统计参与剪枝）、COPY 入湖；Datashare 跨命名空间零拷贝只读共享 | `internal/storage/cache.go` `internal/format` `internal/catalog` |
+| 9 | 本地 LRU 块缓存（RMS 式冷热分层）；外部表 Parquet / CSV / Iceberg（Spectrum 式，行组统计参与剪枝）、COPY 入湖；Datashare 跨命名空间零拷贝只读共享 | `internal/storage/cache.go` `internal/format` `internal/catalog` |
 
 ## SQL 支持
 
-- 查询：`SELECT [DISTINCT] … FROM t1 [JOIN t2 ON …] [, t3] WHERE … GROUP BY … HAVING … ORDER BY … LIMIT n`（内连接）；
-  `+ - * / % ||`、比较、`AND/OR/NOT`、`IS [NOT] NULL`、`[NOT] IN`、`[NOT] LIKE`、`BETWEEN`、`CASE`、`CAST`/`::`、
-  `count/sum/avg/min/max`、`abs round floor ceil sqrt ln exp lower upper trim length substr concat regexp_like coalesce nvl`。
+- 查询：`[WITH cte AS (…), …] SELECT [DISTINCT] … FROM … WHERE … GROUP BY … HAVING … ORDER BY … LIMIT n`；
+  连接：`[INNER] JOIN`、`LEFT / RIGHT / FULL [OUTER] JOIN`、`CROSS JOIN`、逗号连接；派生表 `(SELECT …) alias(cols)`。
+- 子查询：标量子查询、`[NOT] IN (SELECT …)`、`[NOT] EXISTS (…)`，可以出现在 SELECT / WHERE / HAVING 中，支持相关子查询
+  （去相关为分组聚合 + 左连接 / 半连接 / 反连接 / 标记连接，`NOT IN` 按 SQL 三值逻辑处理 NULL）；非相关标量子查询先执行一次再代入。
+- 窗口函数：`row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value last_value` 以及
+  `count/sum/avg/min/max … OVER (PARTITION BY … ORDER BY … [ROWS|RANGE BETWEEN … AND …])`。
+- 表达式：`+ - * / % ||`、比较、`AND/OR/NOT`、`IS [NOT] NULL`、`[NOT] IN`、`[NOT] LIKE`、`BETWEEN`、`CASE`、`CAST`/`::`、
+  `count/sum/avg/min/max`（均可带 `DISTINCT`）、`abs round floor ceil sqrt ln exp lower upper trim length substr concat regexp_like coalesce nvl`。
 - DDL：`CREATE TABLE … DISTSTYLE EVEN|KEY|ALL DISTKEY(c) SORTKEY(c, …)`、`CREATE TABLE … AS SELECT`、
-  `CREATE EXTERNAL TABLE … STORED AS PARQUET|CSV LOCATION '…' [WITH HEADER]`、`CREATE / REFRESH / DROP MATERIALIZED VIEW`、`DROP TABLE`。
+  `CREATE EXTERNAL TABLE … STORED AS PARQUET|CSV|ICEBERG LOCATION '…' [WITH HEADER]`、`CREATE / REFRESH / DROP MATERIALIZED VIEW`、`DROP TABLE`。
 - DML：`INSERT VALUES / SELECT`、`COPY t FROM 'path' [CSV|PARQUET] [IGNOREHEADER] [DELIMITER 'x']`、`DELETE`、`UPDATE`、`VACUUM [t]`、`ANALYZE [t]`。
 - 其它：`BEGIN/COMMIT/ROLLBACK`、`EXPLAIN [ANALYZE]`、`SHOW tables|queues|queries|workers|settings`、
   `SET join_reorder|codegen|result_cache|mv_rewrite|wlm_queue|query_memory|threads = …`、
@@ -68,12 +73,21 @@ go build -o rsf ./cmd/rsf
 go test ./...          # 加 -race 亦全部通过
 ```
 
-- `internal/engine`：27 条覆盖连接、聚合、排序、HAVING、DISTINCT、CASE 等的查询，在 1/3/4 个 Worker、有无 ANALYZE、有无连接重排、强制溢写等配置下，逐一与第 0 步逐行解释器比对；另含 DML、事务隔离与冲突、物化视图改写与结果缓存失效、Datashare、WLM 并发扩展、外部表与块缓存测试。
+- `internal/engine`：27 条基础查询（连接、聚合、排序、HAVING、DISTINCT、CASE 等）和约 50 条进阶查询（外连接、相关 / 非相关子查询、CTE、派生表、窗口函数、DISTINCT 聚合），在 1/3/4 个 Worker、有无 ANALYZE、有无连接重排、强制溢写等配置下，逐一与第 0 步逐行解释器比对；另含 DML、事务隔离与冲突、物化视图改写与结果缓存失效、Datashare、WLM 并发扩展、外部表（Parquet / CSV / Iceberg 多快照）与块缓存测试。
 - `internal/cluster`：真实 TCP 集群，结果与单进程模式比对；Worker 崩溃（租约未过期）后查询自动剔除并重算，新 Worker 加入即被使用。
-- `internal/codegen`：编译内核与向量化解释器结果一致；GC 压力下的 cgo 指针安全；编译缓存命中。
+- `internal/codegen`：编译内核（含 GROUP BY）与向量化解释器结果一致；GC 压力下的 cgo 指针安全；编译缓存命中。
 
-## 已知限制
+## Iceberg 外部表
 
-- 只支持内连接；不支持子查询、窗口函数、`DISTINCT` 聚合。
-- 代码生成只覆盖无 GROUP BY 的数值聚合，其余查询仍走向量化解释器。
-- 外部表只支持扁平 Parquet 列；`STORED AS iceberg` 能解析，但读取会报不支持。
+`STORED AS ICEBERG LOCATION 'prefix/'` 读取当前快照：`metadata/version-hint.text`（或编号最大的 `*.metadata.json`）→ 当前快照的
+manifest list（Avro）→ manifest（Avro，跳过 DELETED 条目）→ Parquet 数据文件。元数据里的绝对 URI（如 `s3://bucket/wh/t/data/x.parquet`）
+按表的 `location` 映射到 LOCATION 前缀之下。Avro 容器文件由内置的最小解码器读取（null / deflate 编码）；
+`format.WriteIcebergTable` 可以为已有的 Parquet 文件写出 Iceberg v2 元数据，测试即用它构造多快照表。
+
+## 实现边界
+
+以下是有意保留的简化，不影响上面列出的功能：
+
+- 代码生成的 GROUP BY 只处理整数 / 布尔分组键；字符串分组键、DISTINCT 聚合和连接查询仍走向量化解释器（两者结果一致）。
+- 外部表只读扁平列；Iceberg 只支持 Parquet 数据文件、按列名映射，含行级删除文件（delete files）的快照会报错。
+- 相关子查询只支持引用直接外层查询的列，相关条件需出现在子查询的 WHERE 中；`RANGE` 窗口帧不支持带偏移量的边界。
