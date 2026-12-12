@@ -1732,12 +1732,12 @@ func (p *parser) primary() (*Node, error) {
 		if i, err := strconv.ParseInt(t.text, 10, 64); err == nil {
 			return &Node{Kind: NLit, Val: types.IntValue(i)}, nil
 		}
-		f, err := strconv.ParseFloat(t.text, 64)
+		v, err := types.NumberLiteral(t.text)
 		if err != nil {
 			p.p--
 			return nil, p.errf("bad number")
 		}
-		return &Node{Kind: NLit, Val: types.FloatValue(f)}, nil
+		return &Node{Kind: NLit, Val: v}, nil
 	case tString:
 		p.p++
 		return &Node{Kind: NLit, Val: types.StringValue(t.text)}, nil

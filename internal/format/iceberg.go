@@ -77,6 +77,13 @@ func icebergType(raw json.RawMessage) (types.Type, bool) {
 	switch {
 	case s == "int" || s == "long" || s == "date" || s == "time" || strings.HasPrefix(s, "timestamp"):
 		return types.Int64, true
+	case strings.HasPrefix(s, "decimal("):
+		// decimal(p, s)
+		var p, sc int
+		if _, err := fmt.Sscanf(strings.ReplaceAll(s, " ", ""), "decimal(%d,%d)", &p, &sc); err == nil && p >= 1 && p <= types.MaxDecimalPrecision {
+			return types.Decimal(p, sc), true
+		}
+		return types.Float64, true
 	case s == "float" || s == "double" || strings.HasPrefix(s, "decimal"):
 		return types.Float64, true
 	case s == "boolean":
@@ -528,6 +535,9 @@ func WriteIcebergTable(objs storage.ObjectStore, root, tableLoc string, schema [
 		var fields []map[string]any
 		for _, f := range fs {
 			t, ok := icebergTypes[f.Type]
+			if f.Type.IsDecimal() {
+				t, ok = fmt.Sprintf("decimal(%d, %d)", f.Type.Prec(), f.Type.Scale()), true
+			}
 			if !ok {
 				return fmt.Errorf("iceberg: no type for %s", f.Type)
 			}

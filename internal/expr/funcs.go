@@ -164,6 +164,9 @@ func floatFn(f func(x float64) float64) *fnDef {
 
 // num converts a value to float for numeric functions (strings parse).
 func num(v types.Value) float64 {
+	if v.Type.IsDecimal() {
+		return types.DecimalFloat(v)
+	}
 	switch v.Type.Phys() {
 	case types.String:
 		f, _ := strconv.ParseFloat(strings.TrimSpace(v.S), 64)
@@ -177,6 +180,9 @@ func num(v types.Value) float64 {
 func ival(v types.Value) int64 {
 	if v.Type == types.Float64 {
 		return int64(math.Round(v.F))
+	}
+	if v.Type.IsDecimal() {
+		return int64(math.Round(types.DecimalFloat(v)))
 	}
 	if v.Type.Phys() == types.String {
 		return int64(num(v))
@@ -325,10 +331,20 @@ func init() {
 			if args[0].T.IsTemporal() {
 				return types.Date, nil
 			}
+			if args[0].T.IsDecimal() {
+				return roundType("trunc", args), nil
+			}
 			return types.Float64, nil
 		}, eval: func(e *Expr, a []types.Value) types.Value {
 			if e.T == types.Date {
 				return castOrNull(a[0], types.Date)
+			}
+			if a[0].Type.IsDecimal() {
+				n := 0
+				if len(a) == 2 {
+					n = int(ival(a[1]))
+				}
+				return castOrError(types.DecimalRound(a[0], n, true), e.T)
 			}
 			d := 0.0
 			if len(a) == 2 {
@@ -563,8 +579,18 @@ func init() {
 			if args[0].T == types.Float64 || args[1].T == types.Float64 {
 				return types.Float64, nil
 			}
+			if args[0].T.IsDecimal() || args[1].T.IsDecimal() {
+				return types.DecimalArith('%', args[0].T, args[1].T), nil
+			}
 			return types.Int64, nil
 		}, eval: func(e *Expr, a []types.Value) types.Value {
+			if e.T.IsDecimal() {
+				v, err := types.DecimalOp('%', e.T, a[0], a[1])
+				if err != nil {
+					panic(RuntimeError(err.Error()))
+				}
+				return v
+			}
 			if e.T == types.Float64 {
 				if num(a[1]) == 0 {
 					panic(RuntimeError("division by zero"))
@@ -1439,6 +1465,9 @@ func superToText(v types.Value) types.Value {
 // TypeOID returns the PostgreSQL type OID used for t on the wire and in
 // pg_catalog.
 func TypeOID(t types.Type) int64 {
+	if t.IsDecimal() {
+		return 1700
+	}
 	switch t {
 	case types.Int64:
 		return 20

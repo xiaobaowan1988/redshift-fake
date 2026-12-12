@@ -224,6 +224,8 @@ func WriteAvroData(fields []AvroField, rows [][]types.Value, deflate bool) ([]by
 				m[f.Name] = v.F
 			case f.Type == types.Bool:
 				m[f.Name] = v.I != 0
+			case v.Type.IsDecimal():
+				m[f.Name] = v.String()
 			default:
 				m[f.Name] = v.S
 			}

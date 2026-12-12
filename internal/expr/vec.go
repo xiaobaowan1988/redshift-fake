@@ -114,8 +114,20 @@ func b2i(b bool) int64 {
 	return 0
 }
 
+// decimalVec evaluates decimal arithmetic row by row.
+func decimalVec(op Op, t types.Type, n int, l, r func(int) types.Value) *vector.Vector {
+	out := vector.NewBuilder(t, n)
+	for i := 0; i < n; i++ {
+		out.Append(binScalar(op, t, l(i), r(i)))
+	}
+	return out.Build()
+}
+
 func binVec(op Op, t types.Type, l, r *vector.Vector) *vector.Vector {
 	n := l.Len
+	if t.IsDecimal() && !op.IsCompare() {
+		return decimalVec(op, t, n, l.Value, r.Value)
+	}
 	out := &vector.Vector{Type: t, Len: n, Nulls: orNulls(n, l, r)}
 	if op.IsCompare() {
 		out.Type = types.Bool
@@ -192,6 +204,13 @@ func binVecConst(op Op, t types.Type, l *vector.Vector, c types.Value, constLeft
 	n := l.Len
 	if c.Null {
 		return vector.Const(types.NullValue(t), n)
+	}
+	if t.IsDecimal() && !op.IsCompare() {
+		cv := func(int) types.Value { return c }
+		if constLeft {
+			return decimalVec(op, t, n, cv, l.Value)
+		}
+		return decimalVec(op, t, n, l.Value, cv)
 	}
 	out := &vector.Vector{Type: t, Len: n}
 	if l.Nulls != nil {
@@ -324,6 +343,17 @@ func unaryVec(op Op, v *vector.Vector) *vector.Vector {
 		}
 		return out
 	default: // Neg
+		if v.Type.IsDecimal() {
+			b := vector.NewBuilder(v.Type, n)
+			for i := 0; i < n; i++ {
+				x := v.Value(i)
+				if !x.Null {
+					x = types.DecimalNeg(x)
+				}
+				b.Append(x)
+			}
+			return b.Build()
+		}
 		out := &vector.Vector{Type: v.Type, Len: n, Nulls: v.Nulls}
 		if v.Type == types.Float64 {
 			out.F64 = make([]float64, n)

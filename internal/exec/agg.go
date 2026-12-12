@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"math/big"
 	"sync"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
@@ -15,6 +16,7 @@ type aggState struct {
 	i    []int64                  // int sum, int/bool min/max
 	f    []float64                // float sum / avg sum / float min/max
 	s    []string                 // string min/max
+	d    []*big.Int               // decimal sum: what overflowed the int64 in i
 	cnt  []int64                  // inputs seen (non-NULL); also "has value" for min/max
 	dset []map[string]types.Value // DISTINCT aggregates: distinct values per group
 	coll [][][]types.Value        // collecting aggregates: [value, order keys...] per group
@@ -22,6 +24,9 @@ type aggState struct {
 
 func (a *aggState) grow() {
 	a.i, a.f, a.s, a.cnt = append(a.i, 0), append(a.f, 0), append(a.s, ""), append(a.cnt, 0)
+	if a.call.InT.IsDecimal() {
+		a.d = append(a.d, nil)
+	}
 	if a.call.Distinct {
 		a.dset = append(a.dset, nil)
 	}
@@ -187,6 +192,16 @@ func (a *aggState) distinctValue(g int32) types.Value {
 	if len(set) == 0 {
 		return types.NullValue(a.call.T)
 	}
+	if a.call.T.IsDecimal() {
+		sum := new(big.Int)
+		for _, v := range set {
+			sum.Add(sum, v.Unscaled())
+		}
+		if a.call.Func == "avg" {
+			sum.Quo(sum, big.NewInt(int64(len(set))))
+		}
+		return types.MustDecimal(a.call.T, sum)
+	}
 	var si int64
 	var sf float64
 	for _, v := range set {
@@ -239,7 +254,11 @@ func (t *aggTable) mergeGroups(o *aggTable) {
 			case "count":
 				a.cnt[g] += oa.cnt[og]
 			case "sum", "avg":
-				a.i[g] += oa.i[og]
+				if a.d != nil {
+					a.addBig(g, oa.decSum(int32(og)))
+				} else {
+					a.i[g] += oa.i[og]
+				}
 				a.f[g] += oa.f[og]
 				a.cnt[g] += oa.cnt[og]
 			default:
@@ -302,6 +321,13 @@ func updateRaw(a *aggState, v *vector.Vector, gids []int32, noGroup bool) {
 		first := a.cnt[g] == 0
 		a.cnt[g]++
 		switch fn {
+		case "sum", "avg":
+			if v.Type.IsDecimal() {
+				a.addDecText(g, v.Str(k))
+				continue
+			}
+		}
+		switch fn {
 		case "sum":
 			if v.Type == types.Float64 {
 				a.f[g] += v.F64[k]
@@ -332,6 +358,51 @@ func updateRaw(a *aggState, v *vector.Vector, gids []int32, noGroup bool) {
 			}
 		}
 	}
+}
+
+// addDec adds an unscaled decimal to group g's exact sum: in the int64
+// while it fits, the overflow carried in a big integer.
+func (a *aggState) addDec(g int32, x int64) {
+	s := a.i[g] + x
+	if (x > 0 && s < a.i[g]) || (x < 0 && s > a.i[g]) {
+		a.addBig(g, big.NewInt(a.i[g]))
+		s = x
+	}
+	a.i[g] = s
+}
+
+func (a *aggState) addBig(g int32, x *big.Int) {
+	if a.d[g] == nil {
+		a.d[g] = new(big.Int)
+	}
+	a.d[g].Add(a.d[g], x)
+}
+
+// addDecText adds an encoded decimal value.
+func (a *aggState) addDecText(g int32, s string) {
+	if x, ok := types.DecodeDecimal64(s); ok {
+		a.addDec(g, x)
+	} else {
+		a.addBig(g, types.DecodeDecimal(s))
+	}
+}
+
+// decSum is group g's exact decimal sum (unscaled).
+func (a *aggState) decSum(g int32) *big.Int {
+	r := big.NewInt(a.i[g])
+	if a.d[g] != nil {
+		r.Add(r, a.d[g])
+	}
+	return r
+}
+
+// decResult is a decimal SUM or AVG (truncated to the argument's scale).
+func (a *aggState) decResult(g int32) types.Value {
+	s := a.decSum(g)
+	if a.call.Func == "avg" {
+		s.Quo(s, big.NewInt(a.cnt[g]))
+	}
+	return types.MustDecimal(a.call.T, s)
 }
 
 func better[T int64 | float64 | string](v, cur T, less bool) bool {
@@ -388,7 +459,9 @@ func (t *aggTable) addStates(b *vector.Batch) {
 				if s1.I64[k] == 0 {
 					continue
 				}
-				if s0.Type == types.Float64 {
+				if s0.Type.IsDecimal() {
+					a.addDecText(gi, s0.Str(k))
+				} else if s0.Type == types.Float64 {
 					a.f[gi] += s0.F64[k]
 				} else {
 					a.i[gi] += s0.I64[k]
@@ -506,7 +579,9 @@ func (t *aggTable) stateBatch() *vector.Batch {
 			case a.call.Func == "count":
 				b0.AppendInt(a.cnt[g])
 			case a.call.Func == "sum" || a.call.Func == "avg":
-				if st[0] == types.Float64 {
+				if st[0].IsDecimal() {
+					b0.Append(types.MustDecimal(st[0], a.decSum(int32(g))))
+				} else if st[0] == types.Float64 {
 					b0.AppendFloat(a.f[g])
 				} else {
 					b0.AppendInt(a.i[g])
@@ -561,6 +636,8 @@ func (t *aggTable) finalBatch() *vector.Batch {
 				bl.AppendInt(a.cnt[g])
 			case a.cnt[g] == 0:
 				bl.AppendNull()
+			case a.d != nil && (a.call.Func == "sum" || a.call.Func == "avg"):
+				bl.Append(a.decResult(g))
 			case a.call.Func == "avg":
 				bl.AppendFloat(a.f[g] / float64(a.cnt[g]))
 			default:

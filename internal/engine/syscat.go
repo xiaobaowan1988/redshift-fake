@@ -176,6 +176,9 @@ func tableType(m *catalog.Manifest) string {
 
 // typeSQL renders a column type as Redshift's format_type does.
 func typeSQL(t types.Type) string {
+	if t.IsDecimal() {
+		return fmt.Sprintf("numeric(%d,%d)", t.Prec(), t.Scale())
+	}
 	switch t {
 	case types.String:
 		return "character varying(256)"

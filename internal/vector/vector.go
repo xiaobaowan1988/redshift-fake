@@ -285,6 +285,15 @@ func (b *Builder) Len() int { return b.v.Len }
 func (b *Builder) Append(val types.Value) {
 	b.nulls = append(b.nulls, val.Null)
 	b.any = b.any || val.Null
+	if !val.Null && val.Type != b.v.Type && (val.Type.IsDecimal() || b.v.Type.IsDecimal()) {
+		// a decimal of another precision or scale, or a number into a
+		// decimal column (or the reverse): convert the value
+		cv, err := types.Cast(val, b.v.Type)
+		if err != nil {
+			panic(types.RuntimeError(err.Error()))
+		}
+		val = cv
+	}
 	switch b.v.Type.Phys() {
 	case types.Int64, types.Bool:
 		b.v.I64 = append(b.v.I64, val.I)

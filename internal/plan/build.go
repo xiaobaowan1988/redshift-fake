@@ -1081,7 +1081,22 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	case sql.NLit:
 		return expr.Const(n.Val), nil
 	case sql.NBin:
-		return expr.NewBin(binOps[n.Op], args[0], args[1])
+		op := binOps[n.Op]
+		if op >= expr.Add && op <= expr.Mod && (args[0].T.IsDecimal() || args[1].T.IsDecimal()) {
+			// in decimal arithmetic an INTEGER / SMALLINT column counts
+			// as NUMERIC(10,0) / NUMERIC(5,0), as in Redshift
+			for i, a := range args {
+				if a.T == types.Int64 {
+					switch types.ParseDecl(b.declOf(a)).Kind {
+					case "integer":
+						args[i] = expr.Cast(a, types.Decimal(10, 0))
+					case "smallint":
+						args[i] = expr.Cast(a, types.Decimal(5, 0))
+					}
+				}
+			}
+		}
+		return expr.NewBin(op, args[0], args[1])
 	case sql.NUnary:
 		a := args[0]
 		switch n.Op {
@@ -1272,11 +1287,18 @@ func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
 				return nil, fmt.Errorf("sum requires a numeric argument")
 			}
 			call.T = arg.T
+			if arg.T.IsDecimal() {
+				call.T = types.Decimal(types.MaxDecimalPrecision, arg.T.Scale())
+			}
 		case "avg":
 			if !arg.T.IsNumeric() {
 				return nil, fmt.Errorf("avg requires a numeric argument")
 			}
 			call.T = types.Float64
+			if arg.T.IsDecimal() {
+				// NUMERIC(38, s), the argument's scale
+				call.T = types.Decimal(types.MaxDecimalPrecision, arg.T.Scale())
+			}
 		default:
 			call.T = arg.T
 			call.Distinct = false // min/max(DISTINCT x) = min/max(x)

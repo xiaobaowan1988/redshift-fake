@@ -25,7 +25,7 @@ func EncodeBatch(dst []byte, b *Batch) []byte {
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(b.N))
 	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(b.Vecs)))
 	for _, v := range b.Vecs {
-		dst = append(dst, byte(v.Type))
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(v.Type))
 		if v.Nulls != nil {
 			dst = append(dst, 1)
 			dst = append(dst, v.Nulls[:(v.Len+7)/8]...)
@@ -66,7 +66,7 @@ func DecodeBatch(buf []byte) (*Batch, error) {
 	}
 	b := &Batch{N: n, Vecs: make([]*Vector, nc)}
 	for c := 0; c < nc; c++ {
-		v := &Vector{Type: types.Type(d.u8()), Len: n}
+		v := &Vector{Type: types.Type(d.u16()), Len: n}
 		if d.u8() == 1 {
 			v.Nulls = d.take((n + 7) / 8)
 		}

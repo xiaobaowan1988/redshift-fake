@@ -78,7 +78,7 @@ func TestRedshiftFunctions(t *testing.T) {
 		`SELECT 'abc' ~ 'b', 'abc' SIMILAR TO 'a%' IS NULL, MD5('a'), ASCII('A'), CHR(66), TRANSLATE('abc', 'ab', 'xy')`:                                      "ERR",
 		`SELECT MOD(10, 3), POWER(2, 10), SIGN(-5), ABS(-2.5), ROUND(2.567, 2), TRUNC(2.567, 1), CEIL(1.2), FLOOR(-1.2), SQRT(16), CBRT(27)`:                  "1 1024 -1 2.5 2.57 2.5 2 -2 4 3",
 		`SELECT LOG(100), LN(EXP(1)), PI() > 3.14, RANDOM() < 1`:                                                                                              "2 1 true true",
-		`SELECT CAST('12' AS INT) + 1, '3'::int * 2, CAST(1.9 AS INT), CAST('2.5' AS FLOAT), CAST(1 AS BOOLEAN), CAST('t' AS BOOLEAN)`:                        "13 6 1 2.5 true true",
+		`SELECT CAST('12' AS INT) + 1, '3'::int * 2, CAST(1.9 AS INT), CAST('2.5' AS FLOAT), CAST(1 AS BOOLEAN), CAST('t' AS BOOLEAN)`:                        "13 6 2 2.5 true true",
 		`SELECT 1 = '1', '10' > 9, 'abc' < 'abd'`:                                                       "true true true",
 		`SELECT CURRENT_USER, CURRENT_DATABASE(), CURRENT_SCHEMA(), VERSION() LIKE 'PostgreSQL 8.0.2%'`: "admin dev public true",
 		`SELECT TO_CHAR(1234.5, '9,999.99'), TO_NUMBER('1,234.50', '9,999.99')`:                         "1,234.50 1234.5",

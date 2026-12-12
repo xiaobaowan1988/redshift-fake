@@ -23,7 +23,7 @@ func UnifyTypes(a, b types.Type) (types.Type, error) {
 	case b == types.Unknown:
 		return a, nil
 	case a.IsNumeric() && b.IsNumeric():
-		return types.Float64, nil
+		return expr.CommonType(a, b)
 	}
 	return types.Unknown, fmt.Errorf("types %s and %s cannot be matched", a, b)
 }

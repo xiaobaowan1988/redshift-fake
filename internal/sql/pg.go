@@ -1325,6 +1325,10 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 			return &Node{Kind: NFunc, Name: "rsf_" + tn, Args: []*Node{a}}, nil
 		}
 		cast := &Node{Kind: NCast, TypeName: tn, Args: []*Node{a}}
+		if t, decl, err := declOf(x.TypeCast.TypeName); err == nil && t.IsDecimal() {
+			cast.TypeName = decl // numeric(p,s): the cast rounds and checks
+			return cast, nil
+		}
 		if decl := castDecl(x.TypeCast.TypeName); decl != "" {
 			return &Node{Kind: NFunc, Name: "rsf_conform", Args: []*Node{cast, lit(types.StringValue(decl))}}, nil
 		}
@@ -1526,11 +1530,11 @@ func constNode(c *pg.A_Const) (*Node, error) {
 				return lit(types.IntValue(i)), nil
 			}
 		}
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil && !strings.Contains(err.Error(), "range") {
-			return nil, fmt.Errorf("bad number %s", s)
+		num, err := types.NumberLiteral(s)
+		if err != nil {
+			return nil, err
 		}
-		return lit(types.FloatValue(f)), nil
+		return lit(num), nil
 	case *pg.A_Const_Sval:
 		return lit(types.StringValue(v.Sval.Sval)), nil
 	case *pg.A_Const_Boolval:

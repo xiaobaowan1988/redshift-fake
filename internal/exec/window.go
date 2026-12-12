@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"math/big"
 	"sort"
 	"sync"
 
@@ -265,6 +266,8 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 			lo, hi = min(lo, j), j+1
 			if rk.Type == types.Float64 {
 				kf[j] = rk.F64[r]
+			} else if rk.Type.IsDecimal() {
+				kf[j] = rk.Value(r).AsFloat()
 			} else {
 				kf[j] = float64(rk.I64[r])
 			}
@@ -393,8 +396,16 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 	if !f.Star {
 		a = args[0]
 	}
+	var sumD []*big.Int // exact prefix sums of a decimal argument
+	if a != nil && a.Type.IsDecimal() {
+		sumD = make([]*big.Int, n+1)
+		sumD[0] = new(big.Int)
+	}
 	for i := 0; i < n; i++ {
 		cnt[i+1], sumI[i+1], sumF[i+1] = cnt[i], sumI[i], sumF[i]
+		if sumD != nil {
+			sumD[i+1] = sumD[i]
+		}
 		if f.Star {
 			cnt[i+1]++
 			continue
@@ -404,6 +415,10 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 			continue
 		}
 		cnt[i+1]++
+		if sumD != nil {
+			sumD[i+1] = new(big.Int).Add(sumD[i], types.DecodeDecimal(a.Str(r)))
+			continue
+		}
 		switch a.Type.Phys() {
 		case types.Float64:
 			sumF[i+1] += a.F64[r]
@@ -432,15 +447,21 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 			switch {
 			case c == 0:
 				out.AppendNull()
+			case sumD != nil:
+				out.Append(types.MustDecimal(f.T, new(big.Int).Sub(sumD[e+1], sumD[s])))
 			case f.T == types.Float64:
 				out.AppendFloat(sumF[e+1] - sumF[s])
 			default:
 				out.AppendInt(sumI[e+1] - sumI[s])
 			}
 		case "avg":
-			if c == 0 {
+			switch {
+			case c == 0:
 				out.AppendNull()
-			} else {
+			case sumD != nil:
+				d := new(big.Int).Sub(sumD[e+1], sumD[s])
+				out.Append(types.MustDecimal(f.T, d.Quo(d, big.NewInt(c))))
+			default:
 				out.AppendFloat((sumF[e+1] - sumF[s]) / float64(c))
 			}
 		case "min", "max":

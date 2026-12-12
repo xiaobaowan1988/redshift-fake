@@ -295,6 +295,9 @@ func escapeText(f, delim string) string {
 }
 
 func jsonValue(v types.Value) any {
+	if v.Type.IsDecimal() {
+		return json.Number(v.String())
+	}
 	switch v.Type {
 	case types.Int64:
 		return v.I

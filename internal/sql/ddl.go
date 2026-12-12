@@ -237,7 +237,11 @@ func (t *translator) createFunction(f *pg.CreateFunctionStmt) (Stmt, error) {
 		case pg.FunctionParameterMode_FUNC_PARAM_VARIADIC:
 			return nil, errUnsupported("VARIADIC parameters")
 		}
-		cf.ArgTypes = append(cf.ArgTypes, typeName(fp.ArgType))
+		at := typeName(fp.ArgType)
+		if t, decl, err := declOf(fp.ArgType); err == nil && t.IsDecimal() {
+			at = decl // numeric(p,s) keeps its precision and scale
+		}
+		cf.ArgTypes = append(cf.ArgTypes, at)
 		cf.ArgNames = append(cf.ArgNames, fp.Name)
 		cf.ArgModes = append(cf.ArgModes, mode)
 	}

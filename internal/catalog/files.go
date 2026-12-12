@@ -260,8 +260,12 @@ func conform(m *Manifest, batches []*vector.Batch) ([]*vector.Batch, error) {
 				continue
 			}
 			v := b.Vecs[c]
+			tt := m.Schema.Cols[c].Type
 			var bld *vector.Builder // set once a value changes
 			n := b.Count()
+			if v.Type != tt {
+				bld = vector.NewBuilder(tt, n) // e.g. numeric(5,2) into numeric(10,2)
+			}
 			for k := 0; k < n; k++ {
 				row := b.Row(k)
 				if v.IsNull(row) {
@@ -278,6 +282,8 @@ func conform(m *Manifest, batches []*vector.Batch) ([]*vector.Batch, error) {
 					fits = v.I64[row] >= -32768 && v.I64[row] <= 32767
 				case "integer":
 					fits = v.I64[row] >= -1<<31 && v.I64[row] <= 1<<31-1
+				case "numeric":
+					fits = v.Type == tt
 				}
 				if fits {
 					if bld != nil {
@@ -292,7 +298,7 @@ func conform(m *Manifest, batches []*vector.Batch) ([]*vector.Batch, error) {
 				}
 				if bld == nil && !sameValue(cv, val) {
 					// rebuild the column over the batch's selected rows
-					bld = vector.NewBuilder(v.Type, n)
+					bld = vector.NewBuilder(tt, n)
 					for j := 0; j < k; j++ {
 						bld.AppendFrom(v, b.Row(j))
 					}
@@ -312,7 +318,7 @@ func conform(m *Manifest, batches []*vector.Batch) ([]*vector.Batch, error) {
 }
 
 func sameValue(a, b types.Value) bool {
-	return a.Null == b.Null && a.I == b.I && a.S == b.S && (a.F == b.F || (a.F != a.F && b.F != b.F))
+	return a.Null == b.Null && a.Type == b.Type && a.I == b.I && a.S == b.S && (a.F == b.F || (a.F != a.F && b.F != b.F))
 }
 
 // densify returns b with column c replaced by vec, which holds b's selected

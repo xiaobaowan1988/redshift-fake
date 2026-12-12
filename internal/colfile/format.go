@@ -32,7 +32,7 @@ const (
 	headerMagic   = "RSFC"
 	trailerMagic  = 0x43465352 // "RSFC" read as little-endian u32
 	trailerSize   = 8
-	formatVersion = 1
+	formatVersion = 2
 
 	// DefaultRowGroupSize is the number of rows per RowGroup.
 	DefaultRowGroupSize = 65536
@@ -95,7 +95,7 @@ func encodeFooter(f *Footer) []byte {
 	e.u16(uint16(len(f.Schema.Cols)))
 	for _, c := range f.Schema.Cols {
 		e.str(c.Name)
-		e.u8(uint8(c.Type))
+		e.u16(uint16(c.Type))
 	}
 	e.u16(uint16(len(f.SortKey)))
 	for _, k := range f.SortKey {
@@ -162,8 +162,8 @@ func decodeFooter(b []byte) (*Footer, error) {
 	ncols := int(d.u16())
 	for i := 0; i < ncols && d.err == nil; i++ {
 		name := d.str()
-		t := types.Type(d.u8())
-		if t < types.Int64 || t > types.Super {
+		t := types.Type(d.u16())
+		if (t < types.Int64 || t > types.Super) && !t.IsDecimal() {
 			return nil, fmt.Errorf("colfile: bad column type %d", t)
 		}
 		f.Schema.Cols = append(f.Schema.Cols, types.Column{Name: name, Type: t})

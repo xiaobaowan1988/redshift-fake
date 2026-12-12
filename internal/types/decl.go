@@ -70,7 +70,7 @@ func DeclType(name string, mods []int) (Type, string, error) {
 		if s < 0 || s > p {
 			return Unknown, "", fmt.Errorf("NUMERIC scale %d must be between 0 and precision %d", s, p)
 		}
-		return Float64, fmt.Sprintf("numeric(%d,%d)", p, s), nil
+		return Decimal(p, s), fmt.Sprintf("numeric(%d,%d)", p, s), nil
 	case "varchar", "character varying", "nvarchar", "text", "string":
 		l := mod(0, DefaultVarchar)
 		if l < 1 || l > MaxVarchar {
@@ -205,18 +205,14 @@ func (d Decl) Conform(v Value, truncate bool) (Value, error) {
 			v.F = float64(f)
 		}
 	case "numeric":
-		if math.IsNaN(v.F) || math.IsInf(v.F, 0) {
-			return v, fmt.Errorf("numeric field overflow: cannot store %v in %s", v.F, d.Name)
+		c, err := Cast(v, Decimal(d.Prec, d.Scale))
+		if err != nil {
+			if err == ErrNumericOverflow {
+				return v, fmt.Errorf("Numeric data overflow (result precision): %s cannot hold %s", d.Name, v.String())
+			}
+			return v, fmt.Errorf("numeric field overflow: cannot store %s in %s", v.String(), d.Name)
 		}
-		p := math.Pow10(d.Scale)
-		r := math.Round(v.F*p) / p
-		if math.Abs(r) >= math.Pow10(d.Prec-d.Scale) {
-			return v, fmt.Errorf("Numeric data overflow (result precision): %s cannot hold %s", d.Name, strconv.FormatFloat(v.F, 'f', -1, 64))
-		}
-		if r == 0 {
-			r = 0 // no negative zero
-		}
-		v.F = r
+		return c, nil
 	case "varchar", "varbyte", "char":
 		s := v.S
 		if d.Kind == "char" {

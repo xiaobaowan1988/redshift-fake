@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -259,6 +260,10 @@ func CommonType(a, b types.Type) (types.Type, error) {
 		return b, nil
 	case b == types.Unknown:
 		return a, nil
+	case a == types.Float64 && b.IsNumeric(), b == types.Float64 && a.IsNumeric():
+		return types.Float64, nil
+	case (a.IsDecimal() && (b.IsDecimal() || b == types.Int64)) || (b.IsDecimal() && a == types.Int64):
+		return types.DecimalCommon(a, b), nil
 	case a.IsNumeric() && b.IsNumeric():
 		return types.Float64, nil
 	case (a == types.Bool && b == types.Int64) || (a == types.Int64 && b == types.Bool):
@@ -337,6 +342,19 @@ func NewBin(op Op, l, r *Expr) (*Expr, error) {
 		if !(l.T.IsNumeric() || l.T == types.Unknown) || !(r.T.IsNumeric() || r.T == types.Unknown) {
 			return nil, fmt.Errorf("operator %s requires numeric operands", op)
 		}
+		if (l.T.IsDecimal() || r.T.IsDecimal()) && l.T != types.Float64 && r.T != types.Float64 {
+			// exact arithmetic: the operands keep their scales; the
+			// result type follows Redshift's precision and scale rules
+			lt, rt := intLiteralType(l), intLiteralType(r)
+			if lt == types.Unknown {
+				lt = rt
+			}
+			if rt == types.Unknown {
+				rt = lt
+			}
+			t := types.DecimalArith(arithSym[op], lt, rt)
+			return &Expr{Kind: KBin, Op: op, T: t, Args: []*Expr{Cast(l, lt), Cast(r, rt)}}, nil
+		}
 		ct, _ := CommonType(l.T, r.T)
 		if ct == types.Unknown {
 			ct = types.Int64
@@ -387,6 +405,9 @@ func (e *Expr) Eval(row []types.Value) types.Value {
 			if v.Type == types.Float64 {
 				return types.FloatValue(-v.F)
 			}
+			if v.Type.IsDecimal() {
+				return types.DecimalNeg(v)
+			}
 			return types.IntValue(-v.I)
 		}
 	case KCase:
@@ -431,6 +452,38 @@ func (e *Expr) Eval(row []types.Value) types.Value {
 	return types.NullValue(e.T)
 }
 
+// roundType is the result type of ROUND / TRUNC / FLOOR / CEIL of a
+// decimal: the input's integer digits (one more for a carry when
+// rounding up) and the digits kept after the point.
+func roundType(name string, args []*Expr) types.Type {
+	t := args[0].T
+	p, s := t.Prec(), t.Scale()
+	n := 0
+	if len(args) == 2 {
+		if args[1].Kind != KConst || args[1].Val.Null {
+			return t
+		}
+		n = int(ival(args[1].Val))
+	}
+	if n >= s {
+		return t
+	}
+	n = max(n, 0)
+	carry := 1
+	if name == "trunc" {
+		carry = 0
+	}
+	return types.Decimal(min(max(p-s+n+carry, 1), types.MaxDecimalPrecision), n)
+}
+
+func castOrError(v types.Value, t types.Type) types.Value {
+	c, err := types.Cast(v, t)
+	if err != nil {
+		panic(RuntimeError(err.Error()))
+	}
+	return c
+}
+
 func castOrNull(v types.Value, t types.Type) types.Value {
 	c, err := types.Cast(v, t)
 	if err != nil {
@@ -467,12 +520,35 @@ func logic(op Op, l types.Value, r func() types.Value) types.Value {
 	return types.BoolValue(false)
 }
 
+// intLiteralType types an integer constant in decimal arithmetic by its
+// digits (a column or expression counts as BIGINT, NUMERIC(19,0)).
+func intLiteralType(e *Expr) types.Type {
+	if e.Kind == KConst && e.T == types.Int64 && !e.Val.Null {
+		x := e.Val.I
+		if x < 0 {
+			x = -x
+		}
+		return types.Decimal(len(strconv.FormatInt(x, 10)), 0)
+	}
+	return e.T
+}
+
+// arithSym names the arithmetic operators for types.DecimalArith.
+var arithSym = map[Op]byte{Add: '+', Sub: '-', Mul: '*', Div: '/', Mod: '%'}
+
 func binScalar(op Op, t types.Type, a, b types.Value) types.Value {
 	if a.Null || b.Null {
 		return types.NullValue(t)
 	}
 	if op.IsCompare() {
 		return types.BoolValue(op.Holds(types.Compare(a, b)))
+	}
+	if t.IsDecimal() {
+		v, err := types.DecimalOp(arithSym[op], t, a, b)
+		if err != nil {
+			panic(RuntimeError(err.Error()))
+		}
+		return v
 	}
 	if t == types.Float64 {
 		x, y := a.AsFloat(), b.AsFloat()
@@ -552,6 +628,9 @@ func FuncType(name string, args []*Expr) (types.Type, error) {
 		if len(args) < 1 || len(args) > 2 || (name != "round" && len(args) != 1) {
 			return 0, fmt.Errorf("bad arguments to %s", name)
 		}
+		if name != "sqrt" && name != "ln" && name != "exp" && args[0].T.IsDecimal() {
+			return roundType(name, args), nil
+		}
 		return types.Float64, nil
 	case "lower", "upper":
 		if err := need(1); err != nil {
@@ -615,9 +694,7 @@ func FuncType(name string, args []*Expr) (types.Type, error) {
 
 // RuntimeError is a query error raised while evaluating an expression.
 // Evaluation panics with it; the executor turns the panic into an error.
-type RuntimeError string
-
-func (e RuntimeError) Error() string { return string(e) }
+type RuntimeError = types.RuntimeError
 
 var reCache sync.Map // pattern -> *regexp.Regexp
 
@@ -697,6 +774,23 @@ func (e *Expr) callFunc(a []types.Value) types.Value {
 	for _, v := range a {
 		if v.Null {
 			return types.NullValue(e.T)
+		}
+	}
+	if len(a) > 0 && a[0].Type.IsDecimal() {
+		switch e.Name {
+		case "abs":
+			if types.DecimalSign(a[0]) < 0 {
+				return types.DecimalNeg(a[0])
+			}
+			return a[0]
+		case "round":
+			n := 0
+			if len(a) == 2 {
+				n = int(ival(a[1]))
+			}
+			return castOrError(types.DecimalRound(a[0], n, false), e.T)
+		case "floor", "ceil":
+			return castOrError(types.DecimalFloor(a[0], e.Name == "ceil"), e.T)
 		}
 	}
 	switch e.Name {

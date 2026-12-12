@@ -12,8 +12,9 @@ import (
 	"strings"
 )
 
-// Type is a column's logical type.
-type Type uint8
+// Type is a column's logical type. Decimal(p, s) types carry their
+// precision and scale in the upper bits (see decimal.go).
+type Type uint16
 
 const (
 	Unknown Type = iota
@@ -38,6 +39,9 @@ func (t Type) Phys() Type {
 	case Super:
 		return String
 	}
+	if t.IsDecimal() {
+		return String
+	}
 	return t
 }
 
@@ -45,6 +49,9 @@ func (t Type) Phys() Type {
 func (t Type) IsTemporal() bool { return t == Date || t == Timestamp }
 
 func (t Type) String() string {
+	if t.IsDecimal() {
+		return fmt.Sprintf("numeric(%d,%d)", t.Prec(), t.Scale())
+	}
 	switch t {
 	case Int64:
 		return "int64"
@@ -66,6 +73,9 @@ func (t Type) String() string {
 
 // SQLName is the PostgreSQL/Redshift name of t.
 func (t Type) SQLName() string {
+	if t.IsDecimal() {
+		return fmt.Sprintf("numeric(%d,%d)", t.Prec(), t.Scale())
+	}
 	switch t {
 	case Int64:
 		return "bigint"
@@ -85,15 +95,31 @@ func (t Type) SQLName() string {
 	return "unknown"
 }
 
-// IsNumeric reports whether t is Int64 or Float64.
-func (t Type) IsNumeric() bool { return t == Int64 || t == Float64 }
+// IsNumeric reports whether t is Int64, Float64 or a decimal.
+func (t Type) IsNumeric() bool { return t == Int64 || t == Float64 || t.IsDecimal() }
 
 // ParseType parses SQL type names.
 func ParseType(s string) (Type, error) {
-	switch strings.ToLower(s) {
+	ls := strings.ToLower(strings.TrimSpace(s))
+	if name, mods, ok := strings.Cut(ls, "("); ok && (strings.HasPrefix(name, "numeric") || strings.HasPrefix(name, "decimal")) {
+		// numeric(p[,s])
+		ps := strings.Split(strings.TrimSuffix(mods, ")"), ",")
+		p, err := strconv.Atoi(strings.TrimSpace(ps[0]))
+		sc := 0
+		if err == nil && len(ps) > 1 {
+			sc, err = strconv.Atoi(strings.TrimSpace(ps[1]))
+		}
+		if err != nil || p < 1 || p > MaxDecimalPrecision || sc < 0 || sc > p {
+			return Unknown, fmt.Errorf("invalid type %q", s)
+		}
+		return Decimal(p, sc), nil
+	}
+	switch ls {
+	case "decimal", "numeric":
+		return Decimal(DefaultNumPrec, 0), nil
 	case "int64", "int", "integer", "bigint", "smallint", "int8", "int4", "int2", "oid", "xid", "regproc", "regtype", "regclass_oid":
 		return Int64, nil
-	case "float64", "float", "double", "double precision", "real", "decimal", "numeric", "float8", "float4":
+	case "float64", "float", "double", "double precision", "real", "float8", "float4":
 		return Float64, nil
 	case "string", "varchar", "text", "char", "character", "bpchar", "name", "character varying", "nvarchar", "nchar",
 		// TIME / TIMETZ are kept as 'HH:MM:SS' text; VARBYTE as hexadecimal text
@@ -167,6 +193,9 @@ func (v Value) AsFloat() float64 {
 	if v.Type == Float64 {
 		return v.F
 	}
+	if v.Type.IsDecimal() {
+		return DecimalFloat(v)
+	}
 	return float64(v.I)
 }
 
@@ -176,6 +205,12 @@ func (v Value) True() bool { return !v.Null && v.I != 0 }
 func (v Value) String() string {
 	if v.Null {
 		return "NULL"
+	}
+	if v.Type.IsDecimal() {
+		if i, ok := DecodeDecimal64(v.S); ok && v.Type.Scale() == 0 {
+			return strconv.FormatInt(i, 10)
+		}
+		return FormatDecimal(DecodeDecimal(v.S), v.Type.Scale())
 	}
 	switch v.Type {
 	case Int64:
@@ -202,6 +237,9 @@ func (v Value) SQL() string {
 	if v.Null {
 		return "NULL"
 	}
+	if v.Type.IsDecimal() {
+		return v.String() // a numeric literal
+	}
 	switch v.Type {
 	case String:
 		return "'" + strings.ReplaceAll(v.S, "'", "''") + "'"
@@ -216,6 +254,9 @@ func (v Value) SQL() string {
 
 // ParseValue parses s as a value of type t.
 func ParseValue(t Type, s string) (Value, error) {
+	if t.IsDecimal() {
+		return castDecimal(StringValue(s), t)
+	}
 	switch t {
 	case Int64:
 		i, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
@@ -269,6 +310,12 @@ func Cast(v Value, t Type) (Value, error) {
 		// a scalar SUPER value converts through its JSON scalar
 		return CastSuper(v, t)
 	}
+	if t.IsDecimal() {
+		return castDecimal(v, t)
+	}
+	if v.Type.IsDecimal() {
+		return castFromDecimal(v, t)
+	}
 	switch t {
 	case Float64:
 		if v.Type == Int64 || v.Type == Bool {
@@ -316,6 +363,9 @@ func Compare(a, b Value) int {
 		default:
 			return 1
 		}
+	}
+	if a.Type.IsDecimal() || b.Type.IsDecimal() {
+		return CompareDecimal(a, b)
 	}
 	if a.Type.Phys() == String || b.Type.Phys() == String {
 		return strings.Compare(a.S, b.S)

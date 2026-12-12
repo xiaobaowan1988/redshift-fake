@@ -127,6 +127,9 @@ func parseProc(text string) (plNode, error) {
 func plType(name string) types.Type {
 	n := strings.TrimSpace(strings.TrimPrefix(name, "pg_catalog."))
 	n = strings.Trim(n, `"`)
+	if t, err := types.ParseType(n); err == nil && t.IsDecimal() {
+		return t // numeric(p,s)
+	}
 	if i := strings.IndexByte(n, '('); i >= 0 {
 		n = strings.TrimSpace(n[:i])
 	}
@@ -236,6 +239,9 @@ func (p *plExec) run(fn plNode, def *catalog.FuncDef, args []types.Value) (*type
 			break
 		}
 		v := p.vars[i]
+		if t, err := types.ParseType(def.ArgTypes[i]); err == nil && t.IsDecimal() {
+			v.typ, v.val = t, types.NullValue(t) // the parse tree drops typmods
+		}
 		if def.ArgModes[i] != "out" {
 			if ai < len(args) {
 				v.val = castVal(args[ai], v.typ)

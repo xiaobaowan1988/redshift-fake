@@ -334,7 +334,7 @@ func TestRawProtocol(t *testing.T) {
 	send(&pgproto3.Query{String: "create table r (i int, s varchar(10)); insert into r values (1,'a'),(2,'b'),(3,'c')"})
 	until("ReadyForQuery")
 
-	send(&pgproto3.Parse{Name: "q", Query: "select i, s, i * 1.5 as f, i > 1 as b from r where i >= $1 order by i", ParameterOIDs: []uint32{oidInt4}},
+	send(&pgproto3.Parse{Name: "q", Query: "select i, s, i * 1.5::float8 as f, i > 1 as b from r where i >= $1 order by i", ParameterOIDs: []uint32{oidInt4}},
 		&pgproto3.Describe{ObjectType: 'S', Name: "q"},
 		&pgproto3.Bind{DestinationPortal: "p", PreparedStatement: "q", ParameterFormatCodes: []int16{1},
 			Parameters: [][]byte{{0, 0, 0, 1}}, ResultFormatCodes: []int16{1, 0, 1, 1}},
@@ -614,6 +614,24 @@ func TestDeclaredTypesOnWire(t *testing.T) {
 		}
 		if _, ok := vals[0].(int16); !ok {
 			t.Errorf("mode %v: smallint decoded as %T", mode, vals[0])
+		}
+		// exact numeric parameters and results (binary in the extended modes)
+		var p pgtype.Numeric
+		if err := p.Scan("12345678901234567890.1234"); err != nil {
+			t.Fatal(err)
+		}
+		var out string
+		if err := c.QueryRow(ctx, `select ($1::numeric(30,4) + 0.0001)::varchar`, p).Scan(&out); err != nil {
+			t.Fatalf("mode %v: numeric parameter: %v", mode, err)
+		} else if out != "12345678901234567890.1235" {
+			t.Errorf("mode %v: numeric parameter: %s", mode, out)
+		}
+		var gotN pgtype.Numeric
+		if err := c.QueryRow(ctx, `select 98765432109876543210.98765::numeric(25,5)`).Scan(&gotN); err != nil {
+			t.Fatalf("mode %v: numeric result: %v", mode, err)
+		}
+		if b, _ := gotN.MarshalJSON(); string(b) != "98765432109876543210.98765" {
+			t.Errorf("mode %v: numeric result %s", mode, b)
 		}
 	}
 }

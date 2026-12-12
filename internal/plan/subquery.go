@@ -488,11 +488,17 @@ func (b *builder) bindWindow(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 				return nil, fmt.Errorf("sum requires a numeric argument")
 			}
 			call.T = args[0].T
+			if call.T.IsDecimal() {
+				call.T = types.Decimal(types.MaxDecimalPrecision, call.T.Scale())
+			}
 		case "avg":
 			if !args[0].T.IsNumeric() {
 				return nil, fmt.Errorf("avg requires a numeric argument")
 			}
 			call.T = types.Float64
+			if args[0].T.IsDecimal() {
+				call.T = types.Decimal(types.MaxDecimalPrecision, args[0].T.Scale())
+			}
 		default:
 			call.T = args[0].T
 		}

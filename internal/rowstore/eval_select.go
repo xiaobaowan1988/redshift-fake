@@ -1344,7 +1344,7 @@ func (ev *evaluator) evalSetOp(sel *sql.Select) (*types.Result, error) {
 			t = b
 		case b == types.Unknown:
 		case a.IsNumeric() && b.IsNumeric():
-			t = types.Float64
+			t, _ = expr.CommonType(a, b)
 		default:
 			return nil, fmt.Errorf("%s types %s and %s cannot be matched", strings.ToUpper(so.Op), a, b)
 		}
@@ -1359,6 +1359,8 @@ func (ev *evaluator) evalSetOp(sel *sql.Select) (*types.Result, error) {
 				out[i] = types.NullValue(t)
 			case t == types.Float64 && v.Type == types.Int64:
 				out[i] = types.FloatValue(float64(v.I))
+			case v.Type != t && (t.IsDecimal() || v.Type.IsDecimal()):
+				out[i], _ = types.Cast(v, t)
 			default:
 				out[i] = v
 			}

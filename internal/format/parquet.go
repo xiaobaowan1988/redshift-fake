@@ -2,9 +2,11 @@ package format
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"strings"
 	"sync/atomic"
 
@@ -28,6 +30,7 @@ type parquetReader struct {
 	f      *parquet.File
 	schema *types.Schema
 	leaf   []int // table column -> leaf column index (-1 = missing: NULL)
+	scale  []int // table column -> scale of a DECIMAL leaf (-1: not decimal)
 	read   atomic.Int64
 }
 
@@ -49,12 +52,16 @@ func openParquet(obj storage.Object, schema *types.Schema, opts Options) (FileRe
 		return nil, err
 	}
 	pr.f = f
-	byID := map[int]int{} // field id -> leaf column index
+	byID := map[int]int{}     // field id -> leaf column index
+	decScale := map[int]int{} // leaf column index -> DECIMAL scale
 	var walk func(c *parquet.Column)
 	walk = func(c *parquet.Column) {
 		if c.Leaf() {
 			if c.ID() > 0 {
 				byID[c.ID()] = c.Index()
+			}
+			if lt := c.Type().LogicalType(); lt != nil && lt.Decimal != nil {
+				decScale[c.Index()] = int(lt.Decimal.Scale)
 			}
 			return
 		}
@@ -84,6 +91,11 @@ func openParquet(obj storage.Object, schema *types.Schema, opts Options) (FileRe
 			}
 		}
 		pr.leaf = append(pr.leaf, idx)
+		sc, ok := decScale[idx]
+		if !ok {
+			sc = -1
+		}
+		pr.scale = append(pr.scale, sc)
 	}
 	return pr, nil
 }
@@ -97,8 +109,31 @@ func (p *parquetReader) BytesRead() int64 { return p.read.Load() }
 func (p *parquetReader) Close() error { return p.obj.Close() }
 
 // decodeStat decodes a plain-encoded statistics value.
-func decodeStat(b []byte, phys pqformat.Type, t types.Type) (types.Value, bool) {
+func decodeStat(b []byte, phys pqformat.Type, t types.Type, scale int) (types.Value, bool) {
 	var v types.Value
+	if scale >= 0 {
+		var x *big.Int
+		switch phys {
+		case pqformat.Int32:
+			if len(b) != 4 {
+				return v, false
+			}
+			x = big.NewInt(int64(int32(binary.LittleEndian.Uint32(b))))
+		case pqformat.Int64:
+			if len(b) != 8 {
+				return v, false
+			}
+			x = big.NewInt(int64(binary.LittleEndian.Uint64(b)))
+		default:
+			x = signedBigEndian(b)
+		}
+		c, err := types.Cast(decimalOf(x, scale), t)
+		return c, err == nil
+	}
+	if phys == pqformat.ByteArray && t.IsDecimal() {
+		c, err := types.Cast(types.StringValue(string(b)), t)
+		return c, err == nil
+	}
 	switch phys {
 	case pqformat.Int32:
 		if len(b) != 4 {
@@ -152,8 +187,8 @@ func (p *parquetReader) ColumnStats(rg, col int) (types.Value, types.Value, int6
 		return none, none, st.NullCount, false
 	}
 	t := p.schema.Cols[col].Type
-	l, ok1 := decodeStat(lo, cm.Type, t)
-	h, ok2 := decodeStat(hi, cm.Type, t)
+	l, ok1 := decodeStat(lo, cm.Type, t, p.scale[col])
+	h, ok2 := decodeStat(hi, cm.Type, t, p.scale[col])
 	return l, h, st.NullCount, ok1 && ok2
 }
 
@@ -181,7 +216,7 @@ func (p *parquetReader) ReadColumn(rg, col int) (*vector.Vector, error) {
 		for {
 			k, err := vr.ReadValues(buf)
 			for _, v := range buf[:k] {
-				if err := appendParquet(b, v, t); err != nil {
+				if err := appendParquet(b, v, t, p.scale[col]); err != nil {
 					parquet.Release(pg)
 					return nil, err
 				}
@@ -202,12 +237,44 @@ func (p *parquetReader) ReadColumn(rg, col int) (*vector.Vector, error) {
 	return b.Build(), nil
 }
 
-func appendParquet(b *vector.Builder, v parquet.Value, t types.Type) error {
+// signedBigEndian decodes a big-endian two's complement integer.
+func signedBigEndian(b []byte) *big.Int {
+	x := new(big.Int).SetBytes(b)
+	if len(b) > 0 && b[0]&0x80 != 0 {
+		x.Sub(x, new(big.Int).Lsh(big.NewInt(1), uint(8*len(b))))
+	}
+	return x
+}
+
+// decimalOf is a DECIMAL value of the given scale (at full precision).
+func decimalOf(x *big.Int, scale int) types.Value {
+	return types.Value{Type: types.Decimal(types.MaxDecimalPrecision, scale), S: types.EncodeDecimal(x)}
+}
+
+func appendParquet(b *vector.Builder, v parquet.Value, t types.Type, scale int) error {
 	if v.IsNull() {
 		b.AppendNull()
 		return nil
 	}
 	var x types.Value
+	if scale >= 0 {
+		// a DECIMAL logical column: the unscaled integer
+		var u *big.Int
+		switch v.Kind() {
+		case parquet.Int32:
+			u = big.NewInt(int64(v.Int32()))
+		case parquet.Int64:
+			u = big.NewInt(v.Int64())
+		default:
+			u = signedBigEndian(v.ByteArray())
+		}
+		c, err := types.Cast(decimalOf(u, scale), t)
+		if err != nil {
+			return err
+		}
+		b.Append(c)
+		return nil
+	}
 	switch v.Kind() {
 	case parquet.Boolean:
 		x = types.BoolValue(v.Boolean())
@@ -260,14 +327,17 @@ func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]type
 		case types.Timestamp:
 			node = parquet.Timestamp(parquet.Microsecond)
 		}
-		switch c.Type.Phys() {
-		case types.Int64:
+		switch {
+		case c.Type.IsDecimal():
+			// DECIMAL(p,s) over a 16-byte two's complement integer
+			node = parquet.Decimal(c.Type.Scale(), c.Type.Prec(), parquet.FixedLenByteArrayType(16))
+		case c.Type.Phys() == types.Int64:
 			if node == nil {
 				node = parquet.Int(64)
 			}
-		case types.Float64:
+		case c.Type.Phys() == types.Float64:
 			node = parquet.Leaf(parquet.DoubleType)
-		case types.Bool:
+		case c.Type.Phys() == types.Bool:
 			node = parquet.Leaf(parquet.BooleanType)
 		default:
 			node = parquet.String()
@@ -327,6 +397,12 @@ func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]type
 					pv = parquet.Int32Value(int32(v.I)).Level(0, def[i], idx[i])
 				case v.Type == types.Int64 || v.Type == types.Timestamp:
 					pv = parquet.Int64Value(v.I).Level(0, def[i], idx[i])
+				case v.Type.IsDecimal():
+					raw, _ := hex.DecodeString(v.S)
+					if len(raw) == 16 {
+						raw[0] ^= 0x80 // the order-preserving encoding's sign bit
+					}
+					pv = parquet.FixedLenByteArrayValue(raw).Level(0, def[i], idx[i])
 				case v.Type == types.Float64:
 					pv = parquet.DoubleValue(v.F).Level(0, def[i], idx[i])
 				case v.Type == types.Bool:

@@ -136,6 +136,9 @@ func pyArg(v types.Value) any {
 	if v.Null {
 		return nil
 	}
+	if v.Type.IsDecimal() {
+		return v.AsFloat()
+	}
 	switch v.Type {
 	case types.Int64:
 		return v.I

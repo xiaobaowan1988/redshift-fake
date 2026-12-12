@@ -115,13 +115,14 @@ func (a AggCall) StateTypes() []types.Type {
 	switch a.Func {
 	case "count":
 		return []types.Type{types.Int64}
-	case "sum":
-		if a.InT == types.Float64 {
+	case "sum", "avg":
+		if a.InT.IsDecimal() {
+			return []types.Type{a.T, types.Int64} // the exact sum
+		}
+		if a.InT == types.Float64 || a.Func == "avg" {
 			return []types.Type{types.Float64, types.Int64}
 		}
 		return []types.Type{types.Int64, types.Int64}
-	case "avg":
-		return []types.Type{types.Float64, types.Int64}
 	default: // min, max
 		return []types.Type{a.InT}
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -55,8 +56,10 @@ func sqlTypeName(oid uint32) string {
 		return "boolean"
 	case oidInt2, oidInt4, oidInt8, oidOID:
 		return "bigint"
-	case oidFloat4, oidFloat8, oidNumeric:
+	case oidFloat4, oidFloat8:
 		return "float8"
+	case oidNumeric:
+		return "numeric(38,10)"
 	case oidText, oidVarchar, oidBPChar, oidName:
 		return "varchar"
 	case oidDate:
@@ -100,7 +103,13 @@ func paramLiteral(oid uint32, format int16, data []byte) (string, error) {
 			return "", bad(err)
 		}
 		return valueLiteral(types.IntValue(i)), nil
-	case oidFloat4, oidFloat8, oidNumeric:
+	case oidNumeric:
+		v, err := types.NumberLiteral(strings.TrimSpace(s))
+		if err != nil {
+			return "", bad(err)
+		}
+		return valueLiteral(v), nil
+	case oidFloat4, oidFloat8:
 		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 		if err != nil {
 			return "", bad(err)
@@ -129,6 +138,9 @@ func valueLiteral(v types.Value) string {
 	if v.Null {
 		return "NULL"
 	}
+	if v.Type.IsDecimal() {
+		return fmt.Sprintf("(%s::numeric(%d,%d))", v.String(), v.Type.Prec(), v.Type.Scale())
+	}
 	switch v.Type {
 	case types.Int64:
 		if v.I < 0 {
@@ -139,14 +151,8 @@ func valueLiteral(v types.Value) string {
 		if math.IsNaN(v.F) || math.IsInf(v.F, 0) {
 			return "CAST(" + quoteLiteral(textFloat(v.F)) + " AS float8)"
 		}
-		s := strconv.FormatFloat(v.F, 'g', -1, 64)
-		if !strings.ContainsAny(s, ".e") {
-			s += ".0"
-		}
-		if v.F < 0 {
-			return "(" + s + ")"
-		}
-		return s
+		// a float literal (a plain 1.5 would be a NUMERIC)
+		return "(" + strconv.FormatFloat(v.F, 'g', -1, 64) + "::float8)"
 	case types.Bool:
 		if v.I != 0 {
 			return "TRUE"
@@ -194,6 +200,8 @@ func decodeBinary(oid uint32, b []byte) (types.Value, error) {
 			return types.Value{}, err
 		}
 		return types.IntValue(int64(binary.BigEndian.Uint64(b))), nil
+	case oidNumeric:
+		return decodeNumeric(b)
 	case oidFloat4:
 		if err := need(4); err != nil {
 			return types.Value{}, err
@@ -238,6 +246,9 @@ func typeLen(t types.Type) int16 {
 
 // canBinary reports whether a result column can be sent in binary format.
 func canBinary(t types.Type) bool {
+	if t.IsDecimal() {
+		return true
+	}
 	switch t {
 	case types.Int64, types.Float64, types.Bool, types.Date, types.Timestamp, types.String, types.Unknown:
 		return true
@@ -270,6 +281,9 @@ func textFloat(f float64) string {
 
 // appendText appends a value's text-format encoding.
 func appendText(b []byte, v types.Value) []byte {
+	if v.Type.IsDecimal() {
+		return append(b, v.String()...)
+	}
 	switch v.Type {
 	case types.Int64:
 		return strconv.AppendInt(b, v.I, 10)
@@ -290,6 +304,9 @@ func appendText(b []byte, v types.Value) []byte {
 
 // appendBinary appends a value's binary-format encoding.
 func appendBinary(b []byte, v types.Value) []byte {
+	if v.Type.IsDecimal() {
+		return appendNumeric(b, v.String(), v.Type.Scale())
+	}
 	switch v.Type {
 	case types.Int64:
 		return binary.BigEndian.AppendUint64(b, uint64(v.I))
@@ -322,6 +339,11 @@ type wireCol struct {
 
 func wireOf(c types.Column) wireCol {
 	w := wireCol{oid: colOID(c.Type), size: typeLen(c.Type), typmod: -1}
+	if c.Type.IsDecimal() {
+		w.kind, w.scale = 'n', c.Type.Scale()
+		w.typmod = int32(c.Type.Prec()<<16|c.Type.Scale()) + 4
+		return w
+	}
 	if c.Decl == "" {
 		return w
 	}
@@ -352,6 +374,9 @@ func appendTextAs(b []byte, v types.Value, w wireCol) []byte {
 	case 'f':
 		return append(b, textFloat32(float32(v.F))...)
 	case 'n':
+		if v.Type.IsDecimal() {
+			return append(b, v.String()...)
+		}
 		return strconv.AppendFloat(b, v.F, 'f', w.scale, 64)
 	case 'c':
 		b = append(b, v.S...)
@@ -375,6 +400,9 @@ func appendBinaryAs(b []byte, v types.Value, w wireCol) []byte {
 	case 'f':
 		return binary.BigEndian.AppendUint32(b, math.Float32bits(float32(v.F)))
 	case 'n':
+		if v.Type.IsDecimal() {
+			return appendNumeric(b, v.String(), w.scale)
+		}
 		return appendNumeric(b, strconv.FormatFloat(v.F, 'f', w.scale, 64), w.scale)
 	case 'c':
 		return appendTextAs(b, v, w)
@@ -441,4 +469,41 @@ func appendNumeric(b []byte, s string, dscale int) []byte {
 		b = binary.BigEndian.AppendUint16(b, d)
 	}
 	return b
+}
+
+// decodeNumeric decodes PostgreSQL's binary NUMERIC: ndigits, weight, sign
+// and display scale (int16 each), then base-10000 digits.
+func decodeNumeric(b []byte) (types.Value, error) {
+	if len(b) < 8 {
+		return types.Value{}, fmt.Errorf("numeric: %d bytes", len(b))
+	}
+	nd := int(binary.BigEndian.Uint16(b))
+	weight := int(int16(binary.BigEndian.Uint16(b[2:])))
+	sign := binary.BigEndian.Uint16(b[4:])
+	dscale := int(binary.BigEndian.Uint16(b[6:]))
+	if len(b) != 8+2*nd {
+		return types.Value{}, fmt.Errorf("numeric: %d bytes for %d digits", len(b), nd)
+	}
+	if sign == 0xC000 {
+		return types.Value{}, fmt.Errorf("numeric: NaN is not supported")
+	}
+	// value = sum(d[i] * 10000^(weight-i)); build its unscaled integer at
+	// dscale digits after the point
+	x := new(big.Int)
+	base := big.NewInt(10000)
+	for i := 0; i < nd; i++ {
+		x.Mul(x, base)
+		x.Add(x, big.NewInt(int64(binary.BigEndian.Uint16(b[8+2*i:]))))
+	}
+	// x now has (nd-1-weight)*4 digits after the point
+	frac := (nd - 1 - weight) * 4
+	x = types.Rescale(x, frac, dscale)
+	if sign == 0x4000 {
+		x.Neg(x)
+	}
+	if dscale > types.MaxDecimalPrecision {
+		return types.Value{}, fmt.Errorf("numeric: scale %d too large", dscale)
+	}
+	p := max(len(new(big.Int).Abs(x).String()), dscale+1, 1)
+	return types.DecimalValue(types.Decimal(min(p, types.MaxDecimalPrecision), dscale), x)
 }

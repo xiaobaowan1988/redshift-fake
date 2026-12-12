@@ -286,7 +286,21 @@ func forEachFile(files []catalog.DataFile, fn func(i int, f catalog.DataFile) er
 		go func(i int, f catalog.DataFile) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := fn(i, f); err != nil {
+			err := func() (err error) {
+				defer func() {
+					// an expression's runtime error (overflow, division
+					// by zero) fails the statement
+					if r := recover(); r != nil {
+						re, ok := r.(expr.RuntimeError)
+						if !ok {
+							panic(r)
+						}
+						err = re
+					}
+				}()
+				return fn(i, f)
+			}()
+			if err != nil {
 				mu.Lock()
 				if first == nil {
 					first = err
