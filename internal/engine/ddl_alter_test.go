@@ -347,6 +347,9 @@ func TestPartiQLUnnest(t *testing.T) {
 		{`select count(*) from j t, t.doc.orders o, o.lines l`, "3"},
 		{`select o.n, l from j t, t.doc.orders o, o.lines l order by l`, "1,10;1,20;2,30"},
 		{`select id, tag from j, j.doc.tags tag where tag = 'c'`, `3,"c"`},
+		{`select t.id, tag, i from j as t, t.doc.tags as tag at i order by 1, 3`, `1,"a",0;1,"b",1;3,"c",0`},
+		{`select o.n, oi, l, li from j t, t.doc.orders as o at oi, o.lines as l at li order by l`, "1,0,10,0;1,0,20,1;2,1,30,0"},
+		{`select ts at time zone 'UTC' from (select timestamp '2024-01-01 10:00' as ts) x`, "2024-01-01 10:00:00"},
 	}
 	for _, c := range cases {
 		if got := rsRows(t, s, c.q); got != c.want {

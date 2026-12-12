@@ -120,6 +120,22 @@ func prelex(src string) (string, *rsMeta, error) {
 			drop[e-1] = true
 		}
 	}
+	// PartiQL FROM t, t.arr AS x AT i: the element index is kept in the
+	// alias (x__rsf_at__i), which the binder's unnest rewrite splits.
+	for k := 2; k+1 < len(toks); k++ {
+		if toks[k].lower != "at" || !isWord(toks[k-1].text) || !isWord(toks[k+1].text) || toks[k+1].lower == "time" {
+			continue
+		}
+		if toks[k-2].lower != "as" && !isWord(toks[k-2].text) {
+			continue
+		}
+		if k+2 < len(toks) && (toks[k+2].lower == "zone" || toks[k+2].text == "(" || toks[k+2].text == ".") {
+			continue
+		}
+		repl[k-1] = toks[k-1].lower + AtIndexSep + toks[k+1].lower
+		drop[k], drop[k+1] = true, true
+		k++
+	}
 	// matching returns the index of the ')' closing the '(' at k.
 	matching := func(k int) int {
 		d := 0
@@ -552,4 +568,19 @@ func windowCallName(toks []ptok, j int) int {
 		}
 	}
 	return -1
+}
+
+// AtIndexSep joins an unnest alias and its AT index name.
+const AtIndexSep = "__rsf_at__"
+
+func isWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
 }

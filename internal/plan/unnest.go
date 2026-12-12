@@ -50,7 +50,8 @@ func (b *builder) rewriteUnnest(sel *sql.Select) {
 					if name == "" {
 						name = rest[strings.LastIndex(rest, ".")+1:]
 					}
-					sel.From[j] = unnestItem(src, alias, path, name)
+					name, at, _ := strings.Cut(name, sql.AtIndexSep)
+					sel.From[j] = unnestItem(src, alias, path, name, at)
 					sel.From = append(sel.From[:i], sel.From[i+1:]...)
 					owner[name], elem[name] = j, true
 					i--
@@ -62,7 +63,7 @@ func (b *builder) rewriteUnnest(sel *sql.Select) {
 	}
 }
 
-func unnestItem(src sql.FromItem, alias string, path *sql.Node, name string) sql.FromItem {
+func unnestItem(src sql.FromItem, alias string, path *sql.Node, name, at string) sql.FromItem {
 	inner := src
 	inner.Join, inner.On, inner.Using = "", nil, nil
 	length := &sql.Node{Kind: sql.NFunc, Name: "get_array_length", Args: []*sql.Node{path}}
@@ -76,6 +77,9 @@ func unnestItem(src sql.FromItem, alias string, path *sql.Node, name string) sql
 		// array length) as Sub.
 		From:  []sql.FromItem{inner, {Table: seriesTable, Alias: "__rsf_s", Sub: maxLen}},
 		Where: &sql.Node{Kind: sql.NBin, Op: "<", Args: []*sql.Node{idx, length}}}
+	if at != "" {
+		sub.Items = append(sub.Items, sql.SelectItem{Expr: idx, Alias: at})
+	}
 	return sql.FromItem{Sub: sub, Alias: alias, Join: src.Join, On: src.On, Using: src.Using}
 }
 
