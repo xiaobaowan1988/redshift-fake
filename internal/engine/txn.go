@@ -186,9 +186,14 @@ func (tx *txState) commit(ctx context.Context) error {
 type txView struct {
 	snap *catalog.Snapshot
 	tx   *txState
+	s    *Session    // set for query planning: enables system tables
+	sys  *sysContext // system tables computed for this statement
 }
 
 func (v *txView) Table(ctx context.Context, name string) (*catalog.Manifest, string, error) {
+	if m, ok, err := v.systemTable(ctx, name); ok {
+		return m, "", err
+	}
 	if v.tx != nil {
 		if t, ok := v.tx.tables[name]; ok {
 			if t.m == nil {

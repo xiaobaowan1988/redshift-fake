@@ -230,10 +230,7 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 		if err != nil {
 			return nil, err
 		}
-		ts := make([]types.Type, len(t.m.Schema.Cols))
-		for i, c := range t.m.Schema.Cols {
-			ts[i] = c.Type
-		}
+		errs := &loadErrorSink{e: s.e, table: st.Table, max: st.MaxError}
 		var total int64
 		var pending []*vector.Batch
 		pendingRows := 0
@@ -265,7 +262,7 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 				return nil, err
 			}
 			if fm == "csv" {
-				err = copyCSV(open, ts, st, add)
+				err = copyCSV(open, names[i], t.m, st, errs, add)
 			} else {
 				err = s.e.copyFormat(names[i], fm, &t.m.Schema, add)
 			}
@@ -280,7 +277,11 @@ func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, er
 	})
 }
 
-func copyCSV(open func() (io.ReadCloser, error), ts []types.Type, st *sql.Copy, add func(*vector.Batch) error) error {
+func copyCSV(open func() (io.ReadCloser, error), name string, m *catalog.Manifest, st *sql.Copy, errs *loadErrorSink, add func(*vector.Batch) error) error {
+	ts := make([]types.Type, len(m.Schema.Cols))
+	for i, c := range m.Schema.Cols {
+		ts[i] = c.Type
+	}
 	rc, err := open()
 	if err != nil {
 		return err
@@ -288,11 +289,13 @@ func copyCSV(open func() (io.ReadCloser, error), ts []types.Type, st *sql.Copy, 
 	defer rc.Close()
 	r := csv.NewReader(rc)
 	r.ReuseRecord = true
-	r.FieldsPerRecord = len(ts)
+	r.FieldsPerRecord = -1
 	if st.Delimiter != "" {
 		r.Comma = []rune(st.Delimiter)[0]
 	}
+	line := 0
 	if st.Header {
+		line++
 		if _, err := r.Read(); err != nil {
 			if err == io.EOF {
 				return nil
@@ -319,7 +322,7 @@ func copyCSV(open func() (io.ReadCloser, error), ts []types.Type, st *sql.Copy, 
 		return add(b)
 	}
 	reset()
-	line := 0
+	row := make([]types.Value, len(ts))
 	for {
 		rec, err := r.Read()
 		if err == io.EOF {
@@ -327,17 +330,52 @@ func copyCSV(open func() (io.ReadCloser, error), ts []types.Type, st *sql.Copy, 
 		}
 		line++
 		if err != nil {
-			return err
+			if lerr := errs.add(LoadError{File: name, Line: line, Code: 1200, Reason: err.Error()}); lerr != nil {
+				return lerr
+			}
+			continue
 		}
+		bad := func(col int, field string, reason string, code int) error {
+			le := LoadError{File: name, Line: line, Code: code, Reason: reason, RawLine: strings.Join(rec, string(r.Comma)), RawField: field}
+			if col >= 0 {
+				le.Column, le.Type, le.Position = m.Schema.Cols[col].Name, ts[col].SQLName(), col+1
+			}
+			return errs.add(le)
+		}
+		if len(rec) != len(ts) {
+			if err := bad(-1, "", fmt.Sprintf("Delimiter not found: expected %d columns, found %d", len(ts), len(rec)), 1214); err != nil {
+				return err
+			}
+			continue
+		}
+		ok := true
 		for i, f := range rec {
 			if f == `\N` || (f == "" && ts[i] != types.String) {
-				builders[i].AppendNull()
+				row[i] = types.NullValue(ts[i])
 				continue
 			}
 			v, err := types.ParseValue(ts[i], f)
 			if err != nil {
-				return fmt.Errorf("line %d column %d: %w", line, i+1, err)
+				if err := bad(i, f, "Invalid digit, Value '"+f+"', Pos 0, Type: "+ts[i].SQLName(), 1207); err != nil {
+					return err
+				}
+				ok = false
+				break
 			}
+			row[i] = v
+		}
+		if ok {
+			if err := checkNotNull(m, row); err != nil {
+				if err := bad(-1, "", err.Error(), 1213); err != nil {
+					return err
+				}
+				ok = false
+			}
+		}
+		if !ok {
+			continue
+		}
+		for i, v := range row {
 			builders[i].Append(v)
 		}
 		if builders[0].Len() >= 1<<16 {

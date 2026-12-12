@@ -1263,6 +1263,9 @@ func (b *builder) scanNode(ri int) *Node {
 		cols = []int{best}
 		r.ids[best] = b.newID(r.alias+"."+r.m.Schema.Cols[best].Name, r.m.Schema.Cols[best].Type, ri, best)
 	}
+	if r.m.Virtual {
+		return b.virtualNode(r, cols)
+	}
 	n := &Node{Kind: KScan, Table: r.table, ManifestKey: r.key, ScanCols: cols, External: r.m.External, Limit: -1, Shared: r.m.ReadOnly}
 	for _, c := range cols {
 		n.Out = append(n.Out, types.Column{Name: r.m.Schema.Cols[c].Name, Type: r.m.Schema.Cols[c].Type})

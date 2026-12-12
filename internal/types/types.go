@@ -91,11 +91,11 @@ func (t Type) IsNumeric() bool { return t == Int64 || t == Float64 }
 // ParseType parses SQL type names.
 func ParseType(s string) (Type, error) {
 	switch strings.ToLower(s) {
-	case "int64", "int", "integer", "bigint", "smallint", "int8", "int4", "int2":
+	case "int64", "int", "integer", "bigint", "smallint", "int8", "int4", "int2", "oid", "xid", "regproc", "regtype", "regclass_oid":
 		return Int64, nil
 	case "float64", "float", "double", "real", "decimal", "numeric", "float8", "float4":
 		return Float64, nil
-	case "string", "varchar", "text", "char", "character", "bpchar":
+	case "string", "varchar", "text", "char", "character", "bpchar", "name", "character varying", "nvarchar", "nchar":
 		return String, nil
 	case "bool", "boolean":
 		return Bool, nil

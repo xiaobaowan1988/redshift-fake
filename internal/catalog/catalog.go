@@ -82,7 +82,6 @@ type External struct {
 	Header   bool   `json:"header,omitempty"`
 }
 
-// MVDef describes a materialized view.
 // ViewDef is a (non-materialized) view: its query, expanded at plan time.
 type ViewDef struct {
 	SQL  string   `json:"sql"`
@@ -124,6 +123,7 @@ func (c *Constraints) IsNotNull(col string) bool {
 	return false
 }
 
+// MVDef describes a materialized view.
 type MVDef struct {
 	SQL string `json:"sql"`
 	// Bases records the manifest key of each base table at refresh time;
@@ -167,6 +167,10 @@ type Manifest struct {
 	Seq         int64        `json:"seq"`
 	// ReadOnly is set on manifests resolved through a datashare.
 	ReadOnly bool `json:"-"`
+	// Virtual manifests are system tables and catalog views computed at
+	// query time; Rows holds their content.
+	Virtual bool            `json:"-"`
+	Rows    [][]types.Value `json:"-"`
 }
 
 // Clone returns a deep-enough copy for modification.

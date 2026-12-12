@@ -206,3 +206,26 @@ func isCorrErr(err error) bool {
 	_, ok := err.(*corrError)
 	return ok
 }
+
+// virtualNode serves a system table's rows (computed by the resolver)
+// from a Values leaf on the leader.
+func (b *builder) virtualNode(r *rel, cols []int) *Node {
+	n := &Node{Kind: KValues, EstRows: float64(len(r.m.Rows)), Dist: Dist{Kind: DistSingle}, Limit: -1}
+	for _, c := range cols {
+		n.Out = append(n.Out, types.Column{Name: r.m.Schema.Cols[c].Name, Type: r.m.Schema.Cols[c].Type})
+		n.OutIDs = append(n.OutIDs, r.ids[c])
+	}
+	n.Rows = make([][]types.Value, len(r.m.Rows))
+	for i, row := range r.m.Rows {
+		out := make([]types.Value, len(cols))
+		for j, c := range cols {
+			out[j] = row[c]
+		}
+		n.Rows[i] = out
+	}
+	if len(r.preds) == 0 {
+		return n
+	}
+	return &Node{Kind: KFilter, Inputs: []*Node{n}, Pred: expr.AndAll(r.preds), Out: n.Out, OutIDs: n.OutIDs,
+		EstRows: r.est, Limit: -1, Dist: n.Dist}
+}

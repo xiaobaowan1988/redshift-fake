@@ -265,6 +265,9 @@ func prelex(src string) (string, *rsMeta, error) {
 			depth--
 		}
 		switch {
+		case t.lower == "notnull" && j > 0 && (toks[j-1].text == "," || toks[j-1].text == "." || toks[j-1].lower == "select" || toks[j-1].text == "("):
+			// PG_TABLE_DEF.notnull: a column name, not the NOTNULL operator
+			repl[j] = `"notnull"`
 		case t.lower == "listagg" && sym(j+1, "(") && j+2 < len(toks) && toks[j+2].lower == "distinct":
 			// PostgreSQL rejects DISTINCT with WITHIN GROUP; Redshift allows it
 			repl[j] = listaggDistinctMarker

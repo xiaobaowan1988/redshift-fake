@@ -788,6 +788,24 @@ func (p *parser) copyStmt() (Stmt, error) {
 		case p.acceptKw("header"):
 			c.Header = true
 			continue
+		case p.acceptKw("maxerror"):
+			p.acceptKw("as")
+			n, err := strconv.Atoi(p.next().text)
+			if err != nil {
+				return nil, p.errf("MAXERROR expects a number")
+			}
+			c.MaxError = n
+			continue
+		case p.acceptKw("iam_role"), p.acceptKw("credentials"), p.acceptKw("region"):
+			p.next()
+			continue
+		case p.acceptKw("ignoreblanklines"), p.acceptKw("emptyasnull"), p.acceptKw("blanksasnull"), p.acceptKw("trimblanks"),
+			p.acceptKw("truncatecolumns"), p.acceptKw("acceptinvchars"), p.acceptKw("compupdate"), p.acceptKw("statupdate"),
+			p.acceptKw("removequotes"):
+			if p.isKw("on", "off", "true", "false") {
+				p.next()
+			}
+			continue
 		case p.acceptKw("delimiter"):
 			p.acceptKw("as")
 			d := p.next()

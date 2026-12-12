@@ -35,12 +35,13 @@ type Config struct {
 // state is in the catalog (metastore + object store), so any number of
 // coordinators can serve the same namespace.
 type Engine struct {
-	Cat     *catalog.Service
-	Runner  Runner
-	Config  Config
-	WLM     *WLM
-	Codegen exec.CodegenRunner
-	ident   identities
+	Cat      *catalog.Service
+	Runner   Runner
+	Config   Config
+	WLM      *WLM
+	Codegen  exec.CodegenRunner
+	ident    identities
+	loadErrs loadErrors
 
 	cache   *resultCache
 	queryID atomic.Int64
@@ -339,13 +340,15 @@ func (s *Session) set(st *sql.Set) (*types.Result, error) {
 // transaction view, or a fresh catalog snapshot.
 func (s *Session) resolver(ctx context.Context) (*txView, error) {
 	if s.tx != nil {
-		return s.tx.view(), nil
+		v := s.tx.view()
+		v.s = s
+		return v, nil
 	}
 	sn, err := s.e.Cat.Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &txView{snap: sn}, nil
+	return &txView{snap: sn, s: s}, nil
 }
 
 // query plans and runs a SELECT.
@@ -703,7 +706,13 @@ func (c *resultCache) put(k string, r *types.Result) {
 // manifest keys, so stale entries are never served.
 func cacheKey(ctx context.Context, res *txView, sel *sql.Select) (string, error) {
 	var parts []string
-	for _, f := range sel.From {
+	seen := map[string]bool{}
+	for _, name := range sel.Tables() {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		f := sql.FromItem{Table: name}
 		m, key, err := res.Table(ctx, f.Table)
 		if err != nil {
 			return "", err
@@ -711,8 +720,8 @@ func cacheKey(ctx context.Context, res *txView, sel *sql.Select) (string, error)
 		if m.External != nil {
 			return "", errors.New("external tables are not cached")
 		}
-		if m.View != nil {
-			return "", errors.New("queries over views are not cached")
+		if m.View != nil || m.Virtual {
+			return "", errors.New("queries over views and system tables are not cached")
 		}
 		parts = append(parts, f.Table+"@"+key)
 	}

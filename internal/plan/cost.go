@@ -12,6 +12,9 @@ import (
 
 // baseRows returns a relation's row count before predicates.
 func baseRows(m *catalog.Manifest) float64 {
+	if m.Virtual {
+		return math.Max(1, float64(len(m.Rows)))
+	}
 	if m.Stats != nil && m.Stats.Rows > 0 && (m.External != nil || len(m.Files) == 0) {
 		return float64(m.Stats.Rows)
 	}

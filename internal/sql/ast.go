@@ -423,6 +423,7 @@ type Copy struct {
 	Format    string
 	Header    bool
 	Delimiter string
+	MaxError  int // bad rows skipped (and logged to stl_load_errors) before failing
 }
 
 type Delete struct {
@@ -542,4 +543,49 @@ func UsingHidden(f FromItem) map[string]bool {
 		m[strings.ToLower(c)] = true
 	}
 	return m
+}
+
+// Tables lists every table name a query references: FROM items, derived
+// tables, subqueries in expressions and set operation branches.
+func (s *Select) Tables() []string {
+	var out []string
+	var visit func(*Select)
+	var node func(*Node)
+	node = func(n *Node) {
+		n.Walk(func(x *Node) {
+			if x.Sub != nil {
+				visit(x.Sub)
+			}
+		})
+	}
+	visit = func(s *Select) {
+		if s == nil {
+			return
+		}
+		if s.SetOp != nil {
+			visit(s.SetOp.Left)
+			visit(s.SetOp.Right)
+		}
+		for _, it := range s.Items {
+			node(it.Expr)
+		}
+		for _, f := range s.From {
+			if f.Sub != nil {
+				visit(f.Sub)
+			} else {
+				out = append(out, f.Table)
+			}
+			node(f.On)
+		}
+		node(s.Where)
+		node(s.Having)
+		for _, g := range s.GroupBy {
+			node(g)
+		}
+		for _, o := range s.OrderBy {
+			node(o.Expr)
+		}
+	}
+	visit(s)
+	return out
 }
