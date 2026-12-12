@@ -129,6 +129,25 @@ const (
 
 func tableOID(name string) int64 { return expr.RelOID(name) }
 
+// nsName and relName split a catalog name into schema and relation.
+func nsName(name string) string  { sc, _ := schemaOf(name); return sc }
+func relName(name string) string { _, r := schemaOf(name); return r }
+
+// nsOID is the pg_namespace OID of schema sc.
+func nsOID(sc string) int64 {
+	if sc == "public" {
+		return oidPublic
+	}
+	return 20000 + expr.RelOID(sc)%10000
+}
+
+// userSchemas lists the schemas made with CREATE SCHEMA, sorted.
+func (c *sysContext) userSchemas() []string {
+	out := c.res.schemaNames()
+	sort.Strings(out)
+	return out
+}
+
 func s(v string) types.Value { return types.StringValue(v) }
 func i(v int64) types.Value  { return types.IntValue(v) }
 func b(v bool) types.Value   { return types.BoolValue(v) }
@@ -217,11 +236,15 @@ func init() {
 		"pg_namespace": {
 			cols: []types.Column{col("oid", tInt), col("nspname", tStr), col("nspowner", tInt), col("nspacl", tStr)},
 			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
-				return [][]types.Value{
+				out := [][]types.Value{
 					{i(oidPgCatalog), s("pg_catalog"), i(1), null(tStr)},
 					{i(oidPublic), s("public"), i(1), null(tStr)},
 					{i(oidInfoSchema), s("information_schema"), i(1), null(tStr)},
-				}, nil
+				}
+				for _, n := range c.userSchemas() {
+					out = append(out, []types.Value{i(nsOID(n)), s(n), i(100), null(tStr)})
+				}
+				return out, nil
 			},
 		},
 		"pg_class": {
@@ -239,7 +262,7 @@ func init() {
 					if m.Temp {
 						pers = "t"
 					}
-					out = append(out, []types.Value{i(oid), s(m.Name), i(oidPublic), i(0), i(100), i(0), i(oid), i(0),
+					out = append(out, []types.Value{i(oid), s(relName(m.Name)), i(nsOID(nsName(m.Name))), i(0), i(100), i(0), i(oid), i(0),
 						i(int64(len(m.Files))), types.FloatValue(float64(m.LiveRows())), i(0), b(false), b(false), s(pers), s(relKind(m)),
 						i(int64(len(m.Schema.Cols))), i(0), b(m.View != nil), b(false), b(false), null(tStr), null(tStr),
 						b(false), i(0), b(false), b(false), b(false), s("d")})
@@ -350,7 +373,7 @@ func init() {
 				var out [][]types.Value
 				for _, m := range c.tables {
 					if relKind(m) == "r" {
-						out = append(out, []types.Value{s("public"), s(m.Name), s(expr.CurrentUser), null(tStr), b(false), b(false), b(false)})
+						out = append(out, []types.Value{s(nsName(m.Name)), s(relName(m.Name)), s(expr.CurrentUser), null(tStr), b(false), b(false), b(false)})
 					}
 				}
 				return out, nil
@@ -362,7 +385,7 @@ func init() {
 				var out [][]types.Value
 				for _, m := range c.tables {
 					if def := viewSQL(m); def != "" {
-						out = append(out, []types.Value{s("public"), s(m.Name), s(expr.CurrentUser), s(def)})
+						out = append(out, []types.Value{s(nsName(m.Name)), s(relName(m.Name)), s(expr.CurrentUser), s(def)})
 					}
 				}
 				return out, nil
@@ -429,7 +452,7 @@ func init() {
 			cols: []types.Column{col("catalog_name", tStr), col("schema_name", tStr), col("schema_owner", tStr)},
 			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
 				var out [][]types.Value
-				for _, n := range []string{"pg_catalog", "public", "information_schema"} {
+				for _, n := range append([]string{"pg_catalog", "public", "information_schema"}, c.userSchemas()...) {
 					out = append(out, []types.Value{s(expr.CurrentDatabase), s(n), s(expr.CurrentUser)})
 				}
 				return out, nil
@@ -444,7 +467,7 @@ func init() {
 					if tt == "EXTERNAL TABLE" {
 						tt = "BASE TABLE"
 					}
-					out = append(out, []types.Value{s(expr.CurrentDatabase), s("public"), s(m.Name), s(tt)})
+					out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(tt)})
 				}
 				return out, nil
 			},
@@ -479,7 +502,7 @@ func init() {
 						case types.Timestamp:
 							dtp = i(6)
 						}
-						out = append(out, []types.Value{s(expr.CurrentDatabase), s("public"), s(m.Name), s(cl.Name), i(int64(k + 1)), def,
+						out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), i(int64(k + 1)), def,
 							s(nullable), s(cl.Type.SQLName()), maxLen, prec, scale, dtp, s(expr.TypeNameByOID(expr.TypeOID(cl.Type)))})
 					}
 				}
@@ -492,7 +515,7 @@ func init() {
 				var out [][]types.Value
 				for _, m := range c.tables {
 					if def := viewSQL(m); def != "" {
-						out = append(out, []types.Value{s(expr.CurrentDatabase), s("public"), s(m.Name), s(def)})
+						out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(def)})
 					}
 				}
 				return out, nil
@@ -542,7 +565,7 @@ func init() {
 						if sortKeyOrd(m, cl.Name) == 1 {
 							enc = "none"
 						}
-						out = append(out, []types.Value{s("public"), s(m.Name), s(cl.Name), s(typeSQL(cl.Type)), s(enc),
+						out = append(out, []types.Value{s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), s(typeSQL(cl.Type)), s(enc),
 							b(m.DistKey == cl.Name), i(sortKeyOrd(m, cl.Name)), b(m.Constraints.IsNotNull(cl.Name))})
 					}
 				}
@@ -618,7 +641,7 @@ func init() {
 			rows: func(ctx context.Context, c *sysContext) ([][]types.Value, error) {
 				var out [][]types.Value
 				for _, m := range c.tables {
-					out = append(out, []types.Value{s(expr.CurrentDatabase), s("public"), s(m.Name), s(tableType(m)), null(tStr)})
+					out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(tableType(m)), null(tStr)})
 				}
 				return out, nil
 			},
@@ -638,7 +661,7 @@ func init() {
 						if m.Constraints.IsNotNull(cl.Name) {
 							nullable = "NO"
 						}
-						out = append(out, []types.Value{s(expr.CurrentDatabase), s("public"), s(m.Name), s(cl.Name), i(int64(k + 1)), def, s(nullable), s(cl.Type.SQLName())})
+						out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), i(int64(k + 1)), def, s(nullable), s(cl.Type.SQLName())})
 					}
 				}
 				return out, nil
@@ -650,7 +673,7 @@ func init() {
 				var out [][]types.Value
 				for _, m := range c.tables {
 					if m.External != nil {
-						out = append(out, []types.Value{s("public"), s(m.Name), s(m.External.Location), s(m.External.Format)})
+						out = append(out, []types.Value{s(nsName(m.Name)), s(relName(m.Name)), s(m.External.Location), s(m.External.Format)})
 					}
 				}
 				return out, nil

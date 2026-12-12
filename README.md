@@ -57,20 +57,38 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
 
 ## SQL 支持
 
-- 查询：`[WITH cte AS (…), …] SELECT [DISTINCT] … FROM … WHERE … GROUP BY … HAVING … ORDER BY … LIMIT n`；
-  连接：`[INNER] JOIN`、`LEFT / RIGHT / FULL [OUTER] JOIN`、`CROSS JOIN`、逗号连接；派生表 `(SELECT …) alias(cols)`。
-- 子查询：标量子查询、`[NOT] IN (SELECT …)`、`[NOT] EXISTS (…)`，可以出现在 SELECT / WHERE / HAVING 中，支持相关子查询
+- 查询：`[WITH [RECURSIVE] cte AS (…), …] SELECT [TOP n] [DISTINCT] … FROM … WHERE … GROUP BY … HAVING … QUALIFY … ORDER BY … LIMIT n OFFSET m`；
+  集合运算 `UNION [ALL] / INTERSECT / EXCEPT / MINUS`。
+- 连接：`[INNER] JOIN`、`LEFT / RIGHT / FULL [OUTER] JOIN`、`CROSS JOIN`、`NATURAL JOIN`、`JOIN … USING (…)`、逗号连接、
+  Oracle 风格的 `WHERE a.x = b.y(+)` 外连接；派生表 `(SELECT …) alias(cols)`；PartiQL 数组展开 `FROM t, t.doc.items AS it, it.lines AS l`。
+- 分组：`GROUP BY ROLLUP (…) / CUBE (…) / GROUPING SETS (…)` 与 `GROUPING(…)`；`PIVOT (agg(x) [AS a], … FOR col IN (v [AS a], …))`、
+  `UNPIVOT [INCLUDE|EXCLUDE NULLS] (val FOR name IN (c [AS label], …))`。
+- 子查询：标量子查询、`[NOT] IN (SELECT …)`、`[NOT] EXISTS (…)`，可以出现在 SELECT / WHERE / HAVING 以及 UPDATE / DELETE 中，支持相关子查询
   （去相关为分组聚合 + 左连接 / 半连接 / 反连接 / 标记连接，`NOT IN` 按 SQL 三值逻辑处理 NULL）；非相关标量子查询先执行一次再代入。
-- 窗口函数：`row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value last_value` 以及
-  `count/sum/avg/min/max … OVER (PARTITION BY … ORDER BY … [ROWS|RANGE BETWEEN … AND …])`。
-- 表达式：`+ - * / % ||`、比较、`AND/OR/NOT`、`IS [NOT] NULL`、`[NOT] IN`、`[NOT] LIKE`、`BETWEEN`、`CASE`、`CAST`/`::`、
-  `count/sum/avg/min/max`（均可带 `DISTINCT`）、`abs round floor ceil sqrt ln exp lower upper trim length substr concat regexp_like coalesce nvl`。
-- DDL：`CREATE TABLE … DISTSTYLE EVEN|KEY|ALL DISTKEY(c) SORTKEY(c, …)`、`CREATE TABLE … AS SELECT`、
-  `CREATE EXTERNAL TABLE … STORED AS PARQUET|CSV|ICEBERG LOCATION '…' [WITH HEADER]`、`CREATE / REFRESH / DROP MATERIALIZED VIEW`、`DROP TABLE`。
-- DML：`INSERT VALUES / SELECT`、`COPY t FROM 'path' [CSV|PARQUET] [IGNOREHEADER] [DELIMITER 'x']`、`DELETE`、`UPDATE`、`VACUUM [t]`、`ANALYZE [t]`。
-- 其它：`BEGIN/COMMIT/ROLLBACK`、`EXPLAIN [ANALYZE]`、`SHOW tables|queues|queries|workers|settings`、
-  `SET join_reorder|codegen|result_cache|mv_rewrite|wlm_queue|query_memory|threads = …`、
+- 窗口函数：`row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value last_value nth_value`（`IGNORE NULLS`、
+  `NTH_VALUE … FROM LAST`），`count/sum/avg/min/max` 以及 `median / listagg … WITHIN GROUP / percentile_cont / percentile_disc … OVER (PARTITION BY … ORDER BY … [ROWS|RANGE BETWEEN … AND …])`。
+- 表达式与函数：算术、`^ |/ ||/ @ & | # ~ << >>`、比较、`[NOT] LIKE / ILIKE [ESCAPE]`、`SIMILAR TO`、`~ ~* !~ !~*`、`BETWEEN`、`CASE`、`CAST`/`::`、
+  约 180 个 Redshift 函数（日期时间、字符串、正则、数学、哈希 `md5 sha1 sha2 crc32 fnv_hash`、位运算聚合 `bit_and bit_or`、SUPER / JSON、VARBYTE、系统信息）；
+  SQL 用户自定义函数（`CREATE [OR REPLACE] FUNCTION f(int, …) RETURNS … AS $$ SELECT … $$ LANGUAGE sql`，在绑定时内联）。
+- DDL：`CREATE [TEMP] TABLE … DISTSTYLE EVEN|KEY|ALL|AUTO DISTKEY(c) [COMPOUND|INTERLEAVED] SORTKEY(c, …)`、`CREATE TABLE … (LIKE t [INCLUDING DEFAULTS])`、
+  `CREATE TABLE … AS SELECT`、`CREATE / DROP SCHEMA [CASCADE]` 与 `search_path`、`ALTER TABLE`（增删改名列、改名表、`ALTER COLUMN … TYPE / SET|DROP DEFAULT / SET|DROP NOT NULL`、
+  `ADD / DROP CONSTRAINT`、`ALTER DISTSTYLE / DISTKEY / SORTKEY`（深拷贝重写）、`APPEND FROM … [IGNOREEXTRA|FILLTARGET]`）、`TRUNCATE`、`COMMENT ON TABLE|COLUMN`、
+  `CREATE [OR REPLACE] VIEW [WITH NO SCHEMA BINDING]`、`CREATE / REFRESH / DROP MATERIALIZED VIEW`、`CREATE EXTERNAL TABLE … STORED AS PARQUET|CSV|ICEBERG LOCATION '…'`、
+  `DROP TABLE|VIEW t1, t2, … [IF EXISTS] [CASCADE]`、`DROP FUNCTION`。
+- DML：`INSERT VALUES / SELECT / DEFAULT VALUES`、`UPDATE … [FROM …]`、`DELETE [FROM] … [USING …]`、
+  `MERGE INTO … USING … ON … WHEN MATCHED THEN UPDATE|DELETE WHEN NOT MATCHED THEN INSERT` 与 `MERGE … REMOVE DUPLICATES`、
+  `COPY t FROM 'path' [CSV|PARQUET] [IGNOREHEADER] [DELIMITER 'x']`、`UNLOAD`、`VACUUM [FULL|SORT ONLY|DELETE ONLY|REINDEX] [t] [TO n PERCENT]`、
+  `ANALYZE [t] [PREDICATE COLUMNS]`、`ANALYZE COMPRESSION`。
+- 其它：`BEGIN/COMMIT/ROLLBACK/ABORT`、`EXPLAIN [ANALYZE|VERBOSE]`、`PREPARE / EXECUTE / DEALLOCATE`、`SHOW …`、`SET / RESET …`（`query_group` 不匹配队列时走默认队列）、
+  `GRANT / REVOKE / CREATE USER|GROUP|ROLE / ALTER DEFAULT PRIVILEGES / LOCK`（接受并忽略）、
   `CREATE DATASHARE s`、`ALTER DATASHARE s ADD TABLE t`、`CREATE DATABASE d FROM DATASHARE s`（之后用 `d.t` 访问）。
+
+`internal/engine/redshift_syntax_test.go` 是一份约 160 条的 Redshift 语法清单（覆盖以上各类），逐条执行并要求全部成功；
+存储过程（`CREATE PROCEDURE` / `CALL`，PL/pgSQL）是唯一被明确拒绝的一类。
+
+改写方式：`UPDATE … FROM` / `DELETE … USING` / 带子查询的 DML 先用一条连接查询找出目标行，再按整行内容匹配（内容完全相同的行无法被任何谓词区分，
+因此结果与按行号匹配相同）；`MERGE` 在一个事务里依次计算待插入行、更新 / 删除匹配行、插入；`GROUPING SETS` 展开为 `UNION ALL`；
+`QUALIFY` 包装为对窗口结果的外层过滤；`WITH RECURSIVE` 迭代物化为会话内的临时虚拟表（最多 10000 轮）；数组展开连接到一个按最大数组长度生成的下标序列。
 
 ## 五层语法兼容流水线
 
@@ -122,3 +140,7 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 - 代码生成只覆盖以扫描表为探测侧的内连接；外连接、半 / 反连接，字符串上的 `min/max`、字符串 `CASE` 和 `LIKE` 等表达式，以及构建侧可能超出内存预算的连接仍走向量化解释器（结果一致）。
 - 外部表不支持 ARRAY / MAP（Parquet 的 repeated 字段）列和 ORC 格式。
 - 相关子查询：外层列不能出现在 RIGHT / FULL JOIN 的 ON 子句里；`JOIN … ON` 中不能写子查询。
+- 不支持存储过程（PL/pgSQL `CREATE PROCEDURE` / `CALL`）与 Python UDF；SQL UDF 只能是单个 `SELECT 表达式`。
+- `TIME / TIMETZ` 以文本保存，`VARBYTE` 以十六进制文本保存；`GEOMETRY / HLLSKETCH` 类型不支持。
+- `MERGE` 不支持 `WHEN … AND 条件`；PartiQL 展开不支持 `AT 下标` 写法；`WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中。
+- `ALTER COLUMN … TYPE` 只改 VARCHAR 长度（与 Redshift 一致）；`ANALYZE COMPRESSION` 返回的编码建议是启发式的。

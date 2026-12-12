@@ -347,6 +347,20 @@ type Select struct {
 	Text  string
 
 	qualify *Node // QUALIFY condition, until wrapQualify
+
+	// Recursive are the WITH RECURSIVE tables the statement uses; they
+	// are computed before the query and read like tables by name.
+	Recursive []RecursiveCTE
+}
+
+// RecursiveCTE is name(cols) AS (anchor UNION [ALL] step), where step
+// reads name: the rows produced by the previous iteration.
+type RecursiveCTE struct {
+	Name   string
+	Cols   []string
+	Anchor *Select
+	Step   *Select
+	All    bool
 }
 
 type ColDef struct {

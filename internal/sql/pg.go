@@ -141,6 +141,23 @@ func parseOne(src string) (Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(t.recursive) > 0 {
+		var q *Select
+		switch x := s.(type) {
+		case *Select:
+			q = x
+		case *Insert:
+			q = x.Query
+		case *CreateTable:
+			q = x.As
+		case *Explain:
+			q, _ = x.Stmt.(*Select)
+		}
+		if q == nil {
+			return nil, errUnsupported("WITH RECURSIVE in this statement")
+		}
+		q.Recursive = t.recursive
+	}
 	return s, nil
 }
 
@@ -179,6 +196,8 @@ type translator struct {
 	// grouping is set when the query being translated calls GROUPING().
 	grouping bool
 	meta     *rsMeta
+	// recursive are the WITH RECURSIVE tables of the statement.
+	recursive []RecursiveCTE
 }
 
 func errUnsupported(what string) error { return fmt.Errorf("%s is not supported", what) }
@@ -729,11 +748,17 @@ func (t *translator) pushWith(w *pg.WithClause) error {
 	if w == nil {
 		return nil
 	}
-	if w.Recursive {
-		return errUnsupported("WITH RECURSIVE")
-	}
 	for _, c := range w.Ctes {
 		cte := c.GetCommonTableExpr()
+		if w.Recursive {
+			if rc, ok, err := t.recursiveCTE(cte); ok || err != nil {
+				if err != nil {
+					return err
+				}
+				t.recursive = append(t.recursive, rc)
+				continue
+			}
+		}
 		scope := append([]pgCte(nil), t.ctes...)
 		t.ctes = append(t.ctes, pgCte{name: cte.Ctename, cols: strList(cte.Aliascolnames), q: cte.Ctequery, scope: scope})
 	}

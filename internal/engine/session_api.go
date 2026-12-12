@@ -37,7 +37,7 @@ func (s *Session) Run(ctx context.Context, st sql.Stmt) (*types.Result, error) {
 // (EXECUTE does when its prepared statement does).
 func ReturnsRows(st sql.Stmt) bool {
 	switch st.(type) {
-	case *sql.Select, *sql.Show, *sql.Explain, *sql.ExecutePrepared:
+	case *sql.Select, *sql.Show, *sql.Explain, *sql.ExecutePrepared, *sql.AnalyzeCompression:
 		return true
 	}
 	return false
@@ -46,6 +46,12 @@ func ReturnsRows(st sql.Stmt) bool {
 // DescribeSelect plans a SELECT without running it and returns its
 // output columns.
 func (s *Session) DescribeSelect(ctx context.Context, sel *sql.Select) ([]types.Column, error) {
+	if len(sel.Recursive) > 0 && s.cteTabs == nil {
+		defer func() { s.cteTabs = nil }()
+		if err := s.materializeRecursive(ctx, sel.Recursive); err != nil {
+			return nil, err
+		}
+	}
 	res, err := s.resolver(ctx)
 	if err != nil {
 		return nil, err

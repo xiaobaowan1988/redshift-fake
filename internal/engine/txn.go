@@ -210,6 +210,11 @@ type txView struct {
 }
 
 func (v *txView) Table(ctx context.Context, name string) (*catalog.Manifest, string, error) {
+	if v.s != nil && v.s.cteTabs != nil {
+		if m, ok := v.s.cteTabs[name]; ok {
+			return m, "", nil
+		}
+	}
 	if m, ok, err := v.systemTable(ctx, name); ok {
 		return m, "", err
 	}

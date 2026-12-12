@@ -447,12 +447,18 @@ insert into orders values (1, 'x', '2024-05-06');
 select id, note, d from orders;
 \dt
 \d orders
+create schema sales;
+create table sales.leads (k int);
+\dn
+\dt sales.*
+\d sales.leads
 `)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("psql: %v\n%s", err, out)
 	}
-	for _, want := range []string{"2024-05-06", "public | orders | table", `Table "public.orders"`, "not null | 'n/a'"} {
+	for _, want := range []string{"2024-05-06", "public | orders | table", `Table "public.orders"`, "not null | 'n/a'",
+		"sales  |", "sales  | leads | table", `Table "sales.leads"`} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("psql output lacks %q:\n%s", want, out)
 		}

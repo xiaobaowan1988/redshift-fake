@@ -199,8 +199,26 @@ func splitAnd(n *sql.Node) []*sql.Node {
 
 func (b *builder) resolveFrom(sel *sql.Select) error {
 	first := len(b.rels)
+	b.rewriteUnnest(sel)
 	for fi, f := range sel.From {
 		r := &rel{alias: f.Alias, table: f.Table, ids: map[int]int{}, join: f.Join, hidden: sql.UsingHidden(f)}
+		if f.Table == seriesTable && f.Sub != nil {
+			var n int64
+			if b.opts.Subquery != nil {
+				v, err := b.opts.Subquery(b.ctx, f.Sub)
+				if err != nil {
+					return err
+				}
+				if !v.Null {
+					n = v.I
+				}
+			}
+			r.m = seriesManifest(n)
+			r.cols = r.m.Schema.Cols
+			b.rels = append(b.rels, r)
+			b.sp.rels = append(b.sp.rels, r)
+			continue
+		}
 		if f.Sub == nil {
 			// a view expands into a derived table
 			m, _, err := b.res.Table(b.ctx, f.Table)

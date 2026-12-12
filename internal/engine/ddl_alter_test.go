@@ -303,3 +303,54 @@ func TestPivot(t *testing.T) {
 		t.Fatalf("pivot columns: %v", names)
 	}
 }
+
+func TestWithRecursive(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s, `create table emp (id int, mgr int, name varchar(10))`,
+		`insert into emp values (1, null, 'boss'), (2, 1, 'a'), (3, 1, 'b'), (4, 2, 'c'), (5, 4, 'd')`)
+	cases := []struct{ q, want string }{
+		{`with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) select sum(n) from r`, "15"},
+		{`with recursive chain(id, name, lvl) as (select id, name, 0 from emp where mgr is null union all select e.id, e.name, c.lvl + 1 from emp e join chain c on e.mgr = c.id) select name, lvl from chain order by lvl, name`, "boss,0;a,1;b,1;c,2;d,3"},
+		{`with recursive g(x) as (select 1 union select x % 3 + 1 from g) select x from g order by x`, "1;2;3"},
+		{`with base as (select 2 as s), recursive_t as (select 1) select 1`, "1"},
+	}
+	for _, c := range cases {
+		if got := rsRows(t, s, c.q); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+	rsExec(t, s, `create table tc as with recursive r(n) as (select 1 union all select n + 1 from r where n < 3) select n from r`)
+	if got := rsRows(t, s, `select count(*) from tc`); got != "3" {
+		t.Fatalf("ctas recursive: %s", got)
+	}
+	if _, err := s.Execute(context.Background(), `with recursive r(n) as (select 1 union all select n + 1 from r) select count(*) from r`); err == nil {
+		t.Fatal("unbounded recursion succeeded")
+	}
+}
+
+func TestPartiQLUnnest(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s, `create table j (id int, doc super)`,
+		`insert into j values (1, json_parse('{"tags":["a","b"],"orders":[{"n":1,"lines":[10,20]},{"n":2,"lines":[30]}]}')), (2, json_parse('{"tags":[]}')), (3, json_parse('{"tags":["c"]}'))`)
+	cases := []struct{ q, want string }{
+		{`select t.id, tag from j as t, t.doc.tags as tag order by 1, 2`, `1,"a";1,"b";3,"c"`},
+		{`select count(*) from j t, t.doc.orders o, o.lines l`, "3"},
+		{`select o.n, l from j t, t.doc.orders o, o.lines l order by l`, "1,10;1,20;2,30"},
+		{`select id, tag from j, j.doc.tags tag where tag = 'c'`, `3,"c"`},
+	}
+	for _, c := range cases {
+		if got := rsRows(t, s, c.q); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+}

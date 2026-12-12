@@ -146,6 +146,8 @@ type Session struct {
 	prepared map[string]*sql.Prepare
 	// OnResult, if set, is called after each statement of a script.
 	OnResult func(r *types.Result, elapsed time.Duration)
+	// cteTabs are the WITH RECURSIVE tables of the running statement.
+	cteTabs map[string]*catalog.Manifest
 }
 
 // NewSession opens a session with default settings.
@@ -384,6 +386,12 @@ func (s *Session) resolver(ctx context.Context) (*txView, error) {
 
 // query plans and runs a SELECT.
 func (s *Session) query(ctx context.Context, sel *sql.Select, explainOnly bool) (*types.Result, *QueryInfo, error) {
+	if len(sel.Recursive) > 0 && s.cteTabs == nil {
+		defer func() { s.cteTabs = nil }()
+		if err := s.materializeRecursive(ctx, sel.Recursive); err != nil {
+			return nil, nil, err
+		}
+	}
 	start := time.Now()
 	qi := &QueryInfo{ID: s.e.newQueryID(), SQL: sel.Text, Started: start}
 	defer func() {
