@@ -256,6 +256,17 @@ func init() {
 			}
 			panic(RuntimeError("unrecognized configuration parameter \"" + a[1].String() + "\""))
 		}},
+		// rsf_conform(value, declared type): an explicit CAST to a type with
+		// a range, precision or length (smallint, numeric(p,s),
+		// varchar(n), ...); strings are truncated, numbers checked.
+		"rsf_conform": {min: 2, max: 2, typ: func(a []*Expr) (types.Type, error) { return a[0].T, nil },
+			eval: func(_ *Expr, a []types.Value) types.Value {
+				v, err := types.ParseDecl(a[1].String()).Conform(a[0], true)
+				if err != nil {
+					panic(RuntimeError(err.Error()))
+				}
+				return v
+			}},
 		"current_aws_account": {max: 0, typ: fixed(types.String), eval: strFn(func([]types.Value) string { return AWSAccount })},
 	}
 	for k, v := range more {

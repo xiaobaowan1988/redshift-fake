@@ -28,10 +28,10 @@ func TestSystemCatalog(t *testing.T) {
 		FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
 		JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid JOIN pg_catalog.pg_type t ON a.atttypid = t.oid
 		WHERE n.nspname = 'public' AND c.relname = 'fact' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`,
-		"1 id int8 false bigint true\n2 dim_id int8 false bigint false\n3 amount float8 false double precision false\n4 at timestamp false timestamp without time zone false")
+		"1 id int8 false bigint true\n2 dim_id int4 false integer false\n3 amount float8 false double precision false\n4 at timestamp false timestamp without time zone false")
 	f.checkRows(`SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns
 		WHERE table_schema = 'public' AND table_name = 'dim' ORDER BY ordinal_position`,
-		"id bigint NO NULL\nname character varying YES 'x'")
+		"id integer NO NULL\nname character varying YES 'x'")
 	f.checkRows(`SELECT table_name, table_type FROM information_schema.tables WHERE table_name LIKE '%fact%' ORDER BY 1`,
 		"fact BASE TABLE\nv_fact VIEW")
 	f.checkRows(`SELECT tc.constraint_type, kcu.column_name FROM information_schema.table_constraints tc
@@ -41,7 +41,7 @@ func TestSystemCatalog(t *testing.T) {
 	f.checkRows(`SELECT viewname, definition LIKE '%sum(amount)%' FROM pg_views WHERE schemaname = 'public'`, "v_fact true")
 	// Redshift views
 	f.checkRows(`SELECT "column", type, distkey, sortkey, notnull FROM pg_table_def WHERE tablename = 'fact' ORDER BY "column"`,
-		"amount double precision false 0 false\nat timestamp without time zone false 1 false\ndim_id bigint true 0 false\nid bigint false 2 false")
+		"amount double precision false 0 false\nat timestamp without time zone false 1 false\ndim_id integer true 0 false\nid bigint false 2 false")
 	f.checkRows(`SELECT "table", diststyle, sortkey1, sortkey_num, tbl_rows, skew_rows >= 1 FROM svv_table_info WHERE "table" IN ('orders', 'regions', 'fact') ORDER BY 1`,
 		"fact KEY(dim_id) at 2 0 true\norders KEY(o_cust) o_day 1 12000 true\nregions ALL NULL 0 5 true")
 	f.checkRows(`SELECT count(*) FROM svv_columns WHERE table_name = 'orders'`, "6")

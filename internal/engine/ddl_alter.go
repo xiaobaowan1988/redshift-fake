@@ -172,7 +172,7 @@ func (s *Session) alterOne(ctx context.Context, tx *txState, t *txTable, op sql.
 			return "", fmt.Errorf("column %q of relation %q already exists", op.Col.Name, t.name)
 		}
 		nm := m.Clone()
-		nm.Schema.Cols = append(nm.Schema.Cols, types.Column{Name: op.Col.Name, Type: op.Col.Type})
+		nm.Schema.Cols = append(nm.Schema.Cols, types.Column{Name: op.Col.Name, Type: op.Col.Type, Decl: op.Col.Decl})
 		c := copyConstraints(m.Constraints)
 		def := "NULL"
 		if op.Default != nil {
@@ -262,11 +262,23 @@ func (s *Session) alterOne(ctx context.Context, tx *txState, t *txTable, op sql.
 		if err := needCol(); err != nil {
 			return "", err
 		}
-		if cols[idx].Type == op.Col.Type {
-			return t.name, nil // e.g. VARCHAR(n) -> VARCHAR(m): lengths are not enforced
-		}
-		if cols[idx].Type != types.String || op.Col.Type != types.String {
+		from, to := types.ParseDecl(cols[idx].SQLType()), types.ParseDecl(op.Col.Decl)
+		if cols[idx].Type != types.String || op.Col.Type != types.String || to.Kind != "varchar" ||
+			(from.Kind != "varchar" && cols[idx].Decl != "") {
 			return "", errors.New("ALTER COLUMN TYPE only changes the length of a VARCHAR column")
+		}
+		nm := m.Clone()
+		nm.Schema.Cols[idx].Decl = op.Col.Decl
+		if cols[idx].Decl == "" || to.Len >= from.Len {
+			return t.name, tx.set(t, nm)
+		}
+		// a shorter length: the data must fit
+		var items []string
+		for _, cl := range cols {
+			items = append(items, castItem(cl, cl.Type, cl.Name))
+		}
+		if err := s.rewrite(ctx, tx, t, nm, items); err != nil {
+			return "", fmt.Errorf("target column size should be greater or equal to current maximum column size: %w", err)
 		}
 		return t.name, nil
 
@@ -486,7 +498,7 @@ func (s *Session) createTableLike(ctx context.Context, tx *txState, st *sql.Crea
 	}
 	cols := make([]sql.ColDef, 0, len(src.Schema.Cols)+len(st.Cols))
 	for _, c := range src.Schema.Cols {
-		cols = append(cols, sql.ColDef{Name: c.Name, Type: c.Type})
+		cols = append(cols, sql.ColDef{Name: c.Name, Type: c.Type, Decl: c.Decl})
 	}
 	st.Cols = append(cols, st.Cols...)
 	if st.DistStyle == "" {

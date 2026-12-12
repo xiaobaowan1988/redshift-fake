@@ -30,7 +30,7 @@ func uniqueNames(cols []types.Column) []types.Column {
 		if t == types.Unknown {
 			t = types.String
 		}
-		out[i] = types.Column{Name: name, Type: t}
+		out[i] = types.Column{Name: name, Type: t, Decl: c.Decl}
 	}
 	return out
 }

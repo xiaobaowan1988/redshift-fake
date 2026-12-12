@@ -368,6 +368,7 @@ type RecursiveCTE struct {
 type ColDef struct {
 	Name string
 	Type types.Type
+	Decl string // declared type (types.DeclType)
 }
 
 type CreateTable struct {

@@ -117,6 +117,9 @@ func ParseType(s string) (Type, error) {
 type Column struct {
 	Name string `json:"name"`
 	Type Type   `json:"type"`
+	// Decl is the declared type of a table column (see DeclType); empty
+	// for computed columns.
+	Decl string `json:"decl,omitempty"`
 }
 
 // Schema is an ordered list of columns.

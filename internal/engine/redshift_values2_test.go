@@ -55,7 +55,7 @@ func TestRedshiftValues2(t *testing.T) {
 	shows := []struct{ q, want string }{
 		{`show tables from schema dev.s2`, "dev,s2,vv,VIEW,NULL,NULL"},
 		{`show tables from schema dev.public like 'v%' limit 1`, "dev,public,v2,TABLE,NULL,NULL"},
-		{`show columns from table dev.public.v2 like 'q%'`, "dev,public,v2,qty,3,NULL,YES,bigint,NULL,64,0,NULL"},
+		{`show columns from table dev.public.v2 like 'q%'`, "dev,public,v2,qty,3,NULL,YES,integer,NULL,32,0,NULL"},
 		{`show databases`, "dev,100,local,NULL,NULL,Snapshot Isolation"},
 	}
 	for _, c := range shows {
@@ -64,7 +64,7 @@ func TestRedshiftValues2(t *testing.T) {
 		}
 	}
 	ddl := rsRows(t, s, `show table v2`)
-	for _, want := range []string{"CREATE TABLE public.v2 (", "id bigint NOT NULL", "name character varying(256) DEFAULT 'x'", "PRIMARY KEY (id)", "DISTKEY (id)", "SORTKEY (id)"} {
+	for _, want := range []string{"CREATE TABLE public.v2 (", "id integer NOT NULL", "name character varying(20) DEFAULT 'x'", "PRIMARY KEY (id)", "DISTKEY (id)", "SORTKEY (id)"} {
 		if !strings.Contains(ddl, want) {
 			t.Errorf("SHOW TABLE: missing %q in\n%s", want, ddl)
 		}

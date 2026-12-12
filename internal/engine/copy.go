@@ -212,6 +212,33 @@ func decompressing(open func() (io.ReadCloser, error), kind string) func() (io.R
 	}
 }
 
+// conformCopy checks a loaded value against its column's declared type;
+// TRUNCATECOLUMNS cuts strings to the declared length.
+func conformCopy(st *sql.Copy, c types.Column, v types.Value) (types.Value, error) {
+	if c.Decl == "" {
+		return v, nil
+	}
+	d := types.ParseDecl(c.Decl)
+	if !d.Active() {
+		return v, nil
+	}
+	out, err := d.Conform(v, st.TruncateColumns)
+	if err != nil && (d.Kind == "varchar" || d.Kind == "char") {
+		return v, fmt.Errorf("String length exceeds DDL length")
+	}
+	return out, err
+}
+
+// copyErrCode is the STL_LOAD_ERRORS code of a value its column cannot
+// hold.
+func copyErrCode(c types.Column) int {
+	switch types.ParseDecl(c.Decl).Kind {
+	case "varchar", "char", "varbyte":
+		return 1204
+	}
+	return 1216
+}
+
 // fieldValue converts one input field per COPY's NULL rules.
 func fieldValue(st *sql.Copy, t types.Type, f string) (types.Value, error) {
 	if st.Format == "fixedwidth" && t != types.String {
@@ -400,9 +427,17 @@ func copyDelimited(open func() (io.ReadCloser, error), name string, m *catalog.M
 		row := make([]types.Value, len(pos))
 		ok := true
 		for i, f := range rec {
-			v, err := fieldValue(st, m.Schema.Cols[pos[i]].Type, f)
+			c := m.Schema.Cols[pos[i]]
+			v, err := fieldValue(st, c.Type, f)
 			if err != nil {
-				if err := bad(i, f, "Invalid digit, Value '"+f+"', Pos 0, Type: "+m.Schema.Cols[pos[i]].Type.SQLName(), 1207); err != nil {
+				if err := bad(i, f, "Invalid digit, Value '"+f+"', Pos 0, Type: "+c.SQLType(), 1207); err != nil {
+					return err
+				}
+				ok = false
+				break
+			}
+			if v, err = conformCopy(st, c, v); err != nil {
+				if err := bad(i, f, err.Error(), copyErrCode(c)); err != nil {
 					return err
 				}
 				ok = false
@@ -556,6 +591,9 @@ func copyJSON(open func() (io.ReadCloser, error), name string, m *catalog.Manife
 					}
 				}
 				val, err := jsonToValue(v, found, c.Type)
+				if err == nil {
+					val, err = conformCopy(st, c, val)
+				}
 				if err != nil {
 					if lerr := errs.add(LoadError{File: name, Line: rec, Code: 1207, Reason: err.Error(), Column: c.Name, Type: c.Type.SQLName(), Position: i + 1}); lerr != nil {
 						return lerr

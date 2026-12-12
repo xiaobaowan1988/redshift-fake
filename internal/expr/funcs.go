@@ -727,8 +727,14 @@ func init() {
 				return types.NullValue(types.String)
 			}
 			name := TypeNameByOID(a[0].I)
-			if len(a) == 2 && !a[1].Null && a[1].I > 4 && (a[0].I == 1043 || a[0].I == 1042) {
-				name += "(" + strconv.FormatInt(a[1].I-4, 10) + ")"
+			if len(a) == 2 && !a[1].Null && a[1].I > 4 {
+				switch a[0].I {
+				case 1043, 1042, 6551:
+					name += "(" + strconv.FormatInt(a[1].I-4, 10) + ")"
+				case 1700:
+					m := a[1].I - 4
+					name += "(" + strconv.FormatInt(m>>16, 10) + "," + strconv.FormatInt(m&0xffff, 10) + ")"
+				}
 			}
 			return types.StringValue(name)
 		}},
@@ -1481,8 +1487,18 @@ func TypeNameByOID(oid int64) string {
 		return "timestamp with time zone"
 	case 1700:
 		return "numeric"
+	case 1083:
+		return "time without time zone"
+	case 1266:
+		return "time with time zone"
 	case 4000:
 		return "super"
+	case 6551:
+		return "varbyte"
+	case 3000:
+		return "geometry"
+	case 2935:
+		return "hllsketch"
 	}
 	return "unknown"
 }

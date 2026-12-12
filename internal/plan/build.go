@@ -147,6 +147,23 @@ func (b *builder) newID(name string, t types.Type, rel, col int) int {
 	return len(b.sp.cols) - 1
 }
 
+// declOf is the declared type of a column reference to a table column
+// ("" for anything computed).
+func (b *builder) declOf(e *expr.Expr) string {
+	if e == nil || e.Kind != expr.KCol || e.Col < 0 || e.Col >= len(b.sp.cols) {
+		return ""
+	}
+	c := b.sp.cols[e.Col]
+	if c.rel < 0 || c.owner == nil || c.rel >= len(c.owner.rels) {
+		return ""
+	}
+	r := c.owner.rels[c.rel]
+	if c.col < 0 || c.col >= len(r.cols) || r.cols[c.col].Type != e.T {
+		return ""
+	}
+	return r.cols[c.col].Decl
+}
+
 func (b *builder) col(id int) *expr.Expr {
 	c := b.sp.cols[id]
 	return expr.Col(id, c.t, c.name)
@@ -708,7 +725,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 	add := func(name string, e *expr.Expr) int {
 		id := b.newID(name, e.T, -1, -1)
 		proj.Exprs = append(proj.Exprs, e)
-		proj.Out = append(proj.Out, types.Column{Name: name, Type: e.T})
+		proj.Out = append(proj.Out, types.Column{Name: name, Type: e.T, Decl: b.declOf(e)})
 		proj.OutIDs = append(proj.OutIDs, id)
 		return id
 	}
@@ -1358,7 +1375,7 @@ func (b *builder) scanNode(ri int) *Node {
 			n.OutIDs = append(n.OutIDs, r.ids[c])
 			continue
 		}
-		n.Out = append(n.Out, types.Column{Name: r.m.Schema.Cols[c].Name, Type: r.m.Schema.Cols[c].Type})
+		n.Out = append(n.Out, r.m.Schema.Cols[c])
 		n.OutIDs = append(n.OutIDs, r.ids[c])
 	}
 	n.Filter = expr.AndAll(r.preds)

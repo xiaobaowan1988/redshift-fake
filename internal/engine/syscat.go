@@ -290,12 +290,9 @@ func init() {
 								}
 							}
 						}
-						typmod := int64(-1)
-						if cl.Type == types.String {
-							typmod = 256 + 4
-						}
-						out = append(out, []types.Value{i(oid), s(cl.Name), i(expr.TypeOID(cl.Type)), i(-1), i(typeLen(cl.Type)),
-							i(int64(k + 1)), i(0), i(typmod), b(typeLen(cl.Type) > 0), b(m.Constraints.IsNotNull(cl.Name)),
+						ct := describeCol(cl)
+						out = append(out, []types.Value{i(oid), s(cl.Name), i(ct.oid), i(-1), i(ct.typlen),
+							i(int64(k + 1)), i(0), i(ct.typmod), b(ct.typlen > 0), b(m.Constraints.IsNotNull(cl.Name)),
 							b(hasDef), b(false), b(true), i(0), s(ident), b(m.DistKey == cl.Name), i(sortKeyOrd(m, cl.Name)), i(0),
 							i(0), s("")})
 					}
@@ -323,6 +320,8 @@ func init() {
 					{1043, "varchar", -1, "S", 0, 1015}, {1082, "date", 4, "D", 0, 1182}, {1083, "time", 8, "D", 0, 1183},
 					{1114, "timestamp", 8, "D", 0, 1115}, {1184, "timestamptz", 8, "D", 0, 1185}, {1700, "numeric", -1, "N", 0, 1231},
 					{4000, "super", -1, "U", 0, 0}, {1016, "_int8", -1, "A", 20, 0}, {1009, "_text", -1, "A", 25, 0},
+					{1266, "timetz", 12, "D", 0, 1270}, {6551, "varbyte", -1, "U", 0, 0}, {3000, "geometry", -1, "U", 0, 0},
+					{2935, "hllsketch", -1, "U", 0, 0},
 				} {
 					out = append(out, []types.Value{i(t.oid), s(t.name), i(oidPgCatalog), i(1), i(t.len), b(t.len > 0 && t.len <= 8),
 						s("b"), s(t.cat), b(true), s(","), i(0), i(t.elem), i(t.ar), b(false), i(0), i(-1), i(0), i(0)})
@@ -489,21 +488,9 @@ func init() {
 						if m.Constraints.IsNotNull(cl.Name) {
 							nullable = "NO"
 						}
-						maxLen, prec, scale, dtp := null(tInt), null(tInt), null(tInt), null(tInt)
-						switch cl.Type {
-						case types.String:
-							maxLen = i(256)
-						case types.Int64:
-							prec, scale = i(64), i(0)
-						case types.Float64:
-							prec = i(53)
-						case types.Date:
-							dtp = i(0)
-						case types.Timestamp:
-							dtp = i(6)
-						}
+						ct := describeCol(cl)
 						out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), i(int64(k + 1)), def,
-							s(nullable), s(cl.Type.SQLName()), maxLen, prec, scale, dtp, s(expr.TypeNameByOID(expr.TypeOID(cl.Type)))})
+							s(nullable), s(ct.base), ct.maxLen, ct.prec, ct.scale, ct.dtp, s(udtName(ct.oid))})
 					}
 				}
 				return out, nil
@@ -565,7 +552,7 @@ func init() {
 						if sortKeyOrd(m, cl.Name) == 1 {
 							enc = "none"
 						}
-						out = append(out, []types.Value{s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), s(typeSQL(cl.Type)), s(enc),
+						out = append(out, []types.Value{s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), s(describeCol(cl).full), s(enc),
 							b(m.DistKey == cl.Name), i(sortKeyOrd(m, cl.Name)), b(m.Constraints.IsNotNull(cl.Name))})
 					}
 				}
@@ -661,7 +648,7 @@ func init() {
 						if m.Constraints.IsNotNull(cl.Name) {
 							nullable = "NO"
 						}
-						out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), i(int64(k + 1)), def, s(nullable), s(cl.Type.SQLName())})
+						out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name), i(int64(k + 1)), def, s(nullable), s(describeCol(cl).base)})
 					}
 				}
 				return out, nil

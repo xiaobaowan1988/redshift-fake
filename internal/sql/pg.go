@@ -637,11 +637,11 @@ func (t *translator) createTable(c *pg.CreateStmt, m *rsMeta) (Stmt, error) {
 		switch e := el.Node.(type) {
 		case *pg.Node_ColumnDef:
 			cd := e.ColumnDef
-			typ, err := typeOf(cd.TypeName)
+			typ, decl, err := declOf(cd.TypeName)
 			if err != nil {
 				return nil, fmt.Errorf("column %s: %w", cd.Colname, err)
 			}
-			ct.Cols = append(ct.Cols, ColDef{Name: cd.Colname, Type: typ})
+			ct.Cols = append(ct.Cols, ColDef{Name: cd.Colname, Type: typ, Decl: decl})
 			if cd.IsNotNull {
 				ct.NotNull = append(ct.NotNull, cd.Colname)
 			}
@@ -743,6 +743,60 @@ func typeOf(tn *pg.TypeName) (types.Type, error) {
 		return types.Unknown, errUnsupported("ARRAY columns")
 	}
 	return types.ParseType(typeName(tn))
+}
+
+// castDecl is the declared type an explicit CAST conforms its value to:
+// smallint, integer and real always, numeric / varchar / char when the
+// cast gives a precision or length ("" otherwise).
+func castDecl(tn *pg.TypeName) string {
+	_, decl, err := declOf(tn)
+	if err != nil || decl == "" {
+		return ""
+	}
+	d := types.ParseDecl(decl)
+	switch d.Kind {
+	case "smallint", "integer", "real":
+		return decl
+	case "numeric", "varchar", "char":
+		if len(tn.Typmods) > 0 {
+			return decl
+		}
+	}
+	return ""
+}
+
+// declOf resolves a column's type: the storage type and the declared type
+// with its length / precision.
+func declOf(tn *pg.TypeName) (types.Type, string, error) {
+	if len(tn.ArrayBounds) > 0 {
+		return types.Unknown, "", errUnsupported("ARRAY columns")
+	}
+	names := strList(tn.Names)
+	if len(names) == 0 {
+		return types.Unknown, "", fmt.Errorf("missing type name")
+	}
+	var mods []int
+	for _, m := range tn.Typmods {
+		if c := m.GetAConst(); c != nil {
+			if iv, ok := c.Val.(*pg.A_Const_Ival); ok {
+				mods = append(mods, int(iv.Ival.Ival))
+				continue
+			}
+		}
+		return types.Unknown, "", fmt.Errorf("invalid type modifier")
+	}
+	name := names[len(names)-1]
+	if name == "timestamptz" || name == "timetz" {
+		mods = nil // fractional-second precision
+	}
+	if (name == "timestamp" || name == "time") && len(mods) > 0 {
+		mods = nil
+	}
+	t, decl, err := types.DeclType(name, mods)
+	if err != nil {
+		return types.Unknown, "", err
+	}
+	return t, decl, nil
 }
 
 // constText renders a constant (SET values, DefElem arguments).
@@ -1272,7 +1326,11 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 			// object identifier types: name <-> OID conversions
 			return &Node{Kind: NFunc, Name: "rsf_" + tn, Args: []*Node{a}}, nil
 		}
-		return &Node{Kind: NCast, TypeName: tn, Args: []*Node{a}}, nil
+		cast := &Node{Kind: NCast, TypeName: tn, Args: []*Node{a}}
+		if decl := castDecl(x.TypeCast.TypeName); decl != "" {
+			return &Node{Kind: NFunc, Name: "rsf_conform", Args: []*Node{cast, lit(types.StringValue(decl))}}, nil
+		}
+		return cast, nil
 	case *pg.Node_CollateClause:
 		return t.expr(x.CollateClause.Arg)
 	case *pg.Node_BoolExpr:

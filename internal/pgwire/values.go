@@ -307,3 +307,138 @@ func appendBinary(b []byte, v types.Value) []byte {
 	}
 	return append(b, v.S...)
 }
+
+// wireCol is how a result column goes over the wire: the declared type of
+// a table column (int2, int4, float4, numeric(p,s), bpchar(n),
+// timestamptz, ...) or else its storage type.
+type wireCol struct {
+	oid    uint32
+	size   int16
+	typmod int32
+	kind   byte // 0: by storage type; h int2, i int4, f float4, n numeric, c bpchar, z timestamptz
+	scale  int
+	length int
+}
+
+func wireOf(c types.Column) wireCol {
+	w := wireCol{oid: colOID(c.Type), size: typeLen(c.Type), typmod: -1}
+	if c.Decl == "" {
+		return w
+	}
+	d := types.ParseDecl(c.Decl)
+	switch {
+	case d.Kind == "smallint" && c.Type == types.Int64:
+		w.oid, w.size, w.kind = oidInt2, 2, 'h'
+	case d.Kind == "integer" && c.Type == types.Int64:
+		w.oid, w.size, w.kind = oidInt4, 4, 'i'
+	case d.Kind == "real" && c.Type == types.Float64:
+		w.oid, w.size, w.kind = oidFloat4, 4, 'f'
+	case d.Kind == "numeric" && c.Type == types.Float64:
+		w.oid, w.size, w.kind, w.scale = oidNumeric, -1, 'n', d.Scale
+		w.typmod = int32(d.Prec<<16|d.Scale) + 4
+	case d.Kind == "varchar" && c.Type == types.String:
+		w.typmod = int32(d.Len) + 4
+	case d.Kind == "char" && c.Type == types.String:
+		w.oid, w.kind, w.length, w.typmod = oidBPChar, 'c', d.Len, int32(d.Len)+4
+	case c.Decl == "timestamp with time zone" && c.Type == types.Timestamp:
+		w.oid, w.kind = oidTimestampTZ, 'z'
+	}
+	return w
+}
+
+// appendTextAs encodes v in text format as column w.
+func appendTextAs(b []byte, v types.Value, w wireCol) []byte {
+	switch w.kind {
+	case 'f':
+		return append(b, textFloat32(float32(v.F))...)
+	case 'n':
+		return strconv.AppendFloat(b, v.F, 'f', w.scale, 64)
+	case 'c':
+		b = append(b, v.S...)
+		for n := len(v.S); n < w.length; n++ {
+			b = append(b, ' ')
+		}
+		return b
+	case 'z':
+		return append(append(b, types.FormatTimestamp(v.I)...), "+00"...)
+	}
+	return appendText(b, v)
+}
+
+// appendBinaryAs encodes v in binary format as column w.
+func appendBinaryAs(b []byte, v types.Value, w wireCol) []byte {
+	switch w.kind {
+	case 'h':
+		return binary.BigEndian.AppendUint16(b, uint16(int16(v.I)))
+	case 'i':
+		return binary.BigEndian.AppendUint32(b, uint32(int32(v.I)))
+	case 'f':
+		return binary.BigEndian.AppendUint32(b, math.Float32bits(float32(v.F)))
+	case 'n':
+		return appendNumeric(b, strconv.FormatFloat(v.F, 'f', w.scale, 64), w.scale)
+	case 'c':
+		return appendTextAs(b, v, w)
+	}
+	return appendBinary(b, v)
+}
+
+func textFloat32(f float32) string {
+	switch {
+	case math.IsNaN(float64(f)):
+		return "NaN"
+	case math.IsInf(float64(f), 1):
+		return "Infinity"
+	case math.IsInf(float64(f), -1):
+		return "-Infinity"
+	}
+	return strconv.FormatFloat(float64(f), 'g', -1, 32)
+}
+
+// appendNumeric encodes a decimal string ("-123.4500") in PostgreSQL's
+// binary NUMERIC format: ndigits, weight, sign, dscale and base-10000
+// digits.
+func appendNumeric(b []byte, s string, dscale int) []byte {
+	sign := uint16(0)
+	if strings.HasPrefix(s, "-") {
+		sign, s = 0x4000, s[1:]
+	}
+	intPart, frac, _ := strings.Cut(s, ".")
+	intPart = strings.TrimLeft(intPart, "0")
+	// pad the integer part to a multiple of 4 on the left, the fraction on
+	// the right
+	if r := len(intPart) % 4; r != 0 {
+		intPart = strings.Repeat("0", 4-r) + intPart
+	}
+	if r := len(frac) % 4; r != 0 {
+		frac += strings.Repeat("0", 4-r)
+	}
+	var digits []uint16
+	for i := 0; i < len(intPart); i += 4 {
+		n, _ := strconv.Atoi(intPart[i : i+4])
+		digits = append(digits, uint16(n))
+	}
+	weight := len(digits) - 1
+	for i := 0; i < len(frac); i += 4 {
+		n, _ := strconv.Atoi(frac[i : i+4])
+		digits = append(digits, uint16(n))
+	}
+	// strip leading and trailing zero groups
+	for len(digits) > 0 && digits[0] == 0 {
+		digits = digits[1:]
+		weight--
+	}
+	for len(digits) > 0 && digits[len(digits)-1] == 0 {
+		digits = digits[:len(digits)-1]
+	}
+	if len(digits) == 0 {
+		weight, sign = 0, 0
+	}
+	b = binary.BigEndian.AppendUint16(b, uint16(len(digits)))
+	b = binary.BigEndian.AppendUint16(b, uint16(int16(weight)))
+	b = binary.BigEndian.AppendUint16(b, sign)
+	b = binary.BigEndian.AppendUint16(b, uint16(dscale))
+	for _, d := range digits {
+		b = binary.BigEndian.AppendUint16(b, d)
+	}
+	return b
+}

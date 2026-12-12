@@ -149,7 +149,7 @@ func tableDDL(qual string, m *catalog.Manifest) string {
 	}
 	var lines []string
 	for _, c := range m.Schema.Cols {
-		l := "    " + quoteIdentIfNeeded(c.Name) + " " + typeSQL(c.Type)
+		l := "    " + quoteIdentIfNeeded(c.Name) + " " + describeCol(c).full
 		if m.External == nil {
 			if d, ok := defaultOf(m, c.Name); ok {
 				l += " DEFAULT " + d

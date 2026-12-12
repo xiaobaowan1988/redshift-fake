@@ -41,7 +41,7 @@ func (s *Session) createView(ctx context.Context, st *sql.CreateView) (*types.Re
 		}
 		cols := make([]types.Column, len(root.Out))
 		for i, c := range root.Out {
-			cols[i] = types.Column{Name: c.Name, Type: c.Type}
+			cols[i] = types.Column{Name: c.Name, Type: c.Type, Decl: c.Decl}
 			if i < len(st.Cols) {
 				cols[i].Name = st.Cols[i]
 			}

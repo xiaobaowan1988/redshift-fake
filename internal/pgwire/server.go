@@ -148,6 +148,9 @@ type conn struct {
 	portals    map[string]*portal
 	skipToSync bool
 	reported   map[string]string
+
+	wcols   []wireCol
+	wcolsOf *types.Column
 }
 
 // reportedParams are sent as ParameterStatus at startup and whenever SET
@@ -428,13 +431,13 @@ func (c *conn) rowDescription(cols []types.Column, formats []int16) {
 	c.w.start('T')
 	c.w.int16(int16(len(cols)))
 	for i, col := range cols {
-		t := col.Type
+		w := wireOf(col)
 		c.w.string(col.Name)
 		c.w.int32(0)
 		c.w.int16(0)
-		c.w.int32(int32(colOID(t)))
-		c.w.int16(typeLen(t))
-		c.w.int32(-1)
+		c.w.int32(int32(w.oid))
+		c.w.int16(w.size)
+		c.w.int32(w.typmod)
 		c.w.int16(formatFor(formats, i))
 	}
 	c.w.end()
@@ -453,7 +456,24 @@ func formatFor(formats []int16, i int) int16 {
 	return 0
 }
 
+// wireCols returns the wire description of cols, cached for the rows of
+// one result.
+func (c *conn) wireCols(cols []types.Column) []wireCol {
+	if len(cols) > 0 && len(c.wcols) == len(cols) && c.wcolsOf == &cols[0] {
+		return c.wcols
+	}
+	c.wcols = c.wcols[:0]
+	for _, col := range cols {
+		c.wcols = append(c.wcols, wireOf(col))
+	}
+	if len(cols) > 0 {
+		c.wcolsOf = &cols[0]
+	}
+	return c.wcols
+}
+
 func (c *conn) dataRow(cols []types.Column, row []types.Value, formats []int16) {
+	ws := c.wireCols(cols)
 	c.w.start('D')
 	c.w.int16(int16(len(row)))
 	for i, v := range row {
@@ -463,10 +483,14 @@ func (c *conn) dataRow(cols []types.Column, row []types.Value, formats []int16) 
 		}
 		at := len(c.w.msg)
 		c.w.int32(0)
+		var w wireCol
+		if i < len(ws) {
+			w = ws[i]
+		}
 		if formatFor(formats, i) == 1 {
-			c.w.msg = appendBinary(c.w.msg, v)
+			c.w.msg = appendBinaryAs(c.w.msg, v, w)
 		} else {
-			c.w.msg = appendText(c.w.msg, v)
+			c.w.msg = appendTextAs(c.w.msg, v, w)
 		}
 		binary.BigEndian.PutUint32(c.w.msg[at:], uint32(len(c.w.msg)-at-4))
 	}

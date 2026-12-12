@@ -80,15 +80,9 @@ func columnRows(c *sysContext, includeExternal bool) [][]types.Value {
 			if m.Constraints.IsNotNull(cl.Name) {
 				nullable = "NO"
 			}
-			prec, scale := null(tInt), null(tInt)
-			switch cl.Type {
-			case types.Int64:
-				prec, scale = i(64), i(0)
-			case types.Float64:
-				prec = i(53)
-			}
+			ct := describeCol(cl)
 			out = append(out, []types.Value{s(expr.CurrentDatabase), s(nsName(m.Name)), s(relName(m.Name)), s(cl.Name),
-				i(int64(k + 1)), def, s(nullable), s(cl.Type.SQLName()), null(tInt), prec, scale, null(tStr)})
+				i(int64(k + 1)), def, s(nullable), s(ct.full), ct.maxLen, ct.prec, ct.scale, null(tStr)})
 		}
 	}
 	return out

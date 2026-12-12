@@ -482,20 +482,49 @@ func (p *parser) colType(name string) ([]ColDef, error) {
 	case "array", "map":
 		return nil, p.errf("%s columns are not supported", strings.ToUpper(tt.text))
 	}
-	t, err := types.ParseType(tt.text)
-	if err != nil {
-		return nil, err
+	tname := strings.ToLower(tt.text)
+	switch {
+	case p.acceptKw("precision"): // DOUBLE PRECISION
+		tname += " precision"
+	case p.acceptKw("varying"): // CHARACTER VARYING
+		tname += " varying"
 	}
-	p.acceptKw("precision") // DOUBLE PRECISION
-	p.acceptKw("varying")   // CHARACTER VARYING
-	if p.acceptSym("(") {   // varchar(20), decimal(10,2)
+	if tname == "timestamp" || tname == "time" {
+		if p.isKw("with", "without") {
+			w := strings.ToLower(p.next().text)
+			if !p.acceptKw("time") || !p.acceptKw("zone") {
+				return nil, p.errf("expected TIME ZONE")
+			}
+			tname += " " + w + " time zone"
+		}
+	}
+	var mods []int
+	if p.acceptSym("(") { // varchar(20), decimal(10,2), varchar(max)
 		for !p.acceptSym(")") {
-			if p.next().kind == tEOF {
+			t := p.next()
+			switch {
+			case t.kind == tEOF:
 				return nil, p.errf("unterminated type")
+			case t.kind == tNumber:
+				n, err := strconv.Atoi(t.text)
+				if err != nil {
+					return nil, p.errf("invalid type modifier %s", t.text)
+				}
+				mods = append(mods, n)
+			case strings.EqualFold(t.text, "max"):
+				if strings.HasPrefix(tname, "varb") {
+					mods = append(mods, types.MaxVarbyteLen)
+				} else {
+					mods = append(mods, types.MaxVarchar)
+				}
 			}
 		}
 	}
-	return []ColDef{{Name: name, Type: t}}, nil
+	t, decl, err := types.DeclType(tname, mods)
+	if err != nil {
+		return nil, err
+	}
+	return []ColDef{{Name: name, Type: t, Decl: decl}}, nil
 }
 
 // alterTableRS parses the Redshift-only ALTER TABLE forms.

@@ -65,7 +65,7 @@ func (s *Session) DescribeSelect(ctx context.Context, sel *sql.Select) ([]types.
 	}
 	cols := make([]types.Column, len(root.Out))
 	for i, c := range root.Out {
-		cols[i] = types.Column{Name: c.Name, Type: c.Type}
+		cols[i] = types.Column{Name: c.Name, Type: c.Type, Decl: c.Decl}
 	}
 	return cols, nil
 }

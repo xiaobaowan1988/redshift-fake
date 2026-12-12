@@ -130,11 +130,11 @@ func (t *translator) alterTable(a *pg.AlterTableStmt) (Stmt, error) {
 		switch cmd.Subtype {
 		case pg.AlterTableType_AT_AddColumn:
 			cd := cmd.Def.GetColumnDef()
-			typ, err := typeOf(cd.TypeName)
+			typ, decl, err := declOf(cd.TypeName)
 			if err != nil {
 				return nil, fmt.Errorf("column %s: %w", cd.Colname, err)
 			}
-			op.Kind, op.Col, op.NotNull = AlterAddColumn, ColDef{Name: cd.Colname, Type: typ}, cd.IsNotNull
+			op.Kind, op.Col, op.NotNull = AlterAddColumn, ColDef{Name: cd.Colname, Type: typ, Decl: decl}, cd.IsNotNull
 			for _, k := range cd.Constraints {
 				kc := k.GetConstraint()
 				switch kc.Contype {
@@ -152,11 +152,11 @@ func (t *translator) alterTable(a *pg.AlterTableStmt) (Stmt, error) {
 			op.Kind = AlterDropColumn
 		case pg.AlterTableType_AT_AlterColumnType:
 			cd := cmd.Def.GetColumnDef()
-			typ, err := typeOf(cd.TypeName)
+			typ, decl, err := declOf(cd.TypeName)
 			if err != nil {
 				return nil, err
 			}
-			op.Kind, op.Col = AlterColumnType, ColDef{Name: cmd.Name, Type: typ}
+			op.Kind, op.Col = AlterColumnType, ColDef{Name: cmd.Name, Type: typ, Decl: decl}
 		case pg.AlterTableType_AT_ColumnDefault:
 			op.Kind = AlterColumnDefault
 			if cmd.Def != nil {

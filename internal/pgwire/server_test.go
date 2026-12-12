@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/engine"
 )
@@ -352,7 +353,7 @@ func TestRawProtocol(t *testing.T) {
 				t.Errorf("ParameterDescription %v", m.ParameterOIDs)
 			}
 		case *pgproto3.RowDescription:
-			if len(m.Fields) != 4 || m.Fields[0].DataTypeOID != oidInt8 || m.Fields[1].DataTypeOID != oidVarchar ||
+			if len(m.Fields) != 4 || m.Fields[0].DataTypeOID != oidInt4 || m.Fields[1].DataTypeOID != oidVarchar ||
 				m.Fields[2].DataTypeOID != oidFloat8 || m.Fields[3].DataTypeOID != oidBool || string(m.Fields[2].Name) != "f" {
 				t.Errorf("RowDescription %+v", m.Fields)
 			}
@@ -365,8 +366,9 @@ func TestRawProtocol(t *testing.T) {
 		t.Errorf("message flow:\n got %s\nwant %s", strings.Join(kinds, " "), want)
 	}
 	if len(rows) == 3 {
-		// binary int8 1, text 'a', binary float8 1.5, binary bool false
-		if fmt.Sprint(rows[0][0]) != "[0 0 0 0 0 0 0 1]" || string(rows[0][1]) != "a" ||
+		// binary int4 1 (an INT column), text 'a', binary float8 1.5,
+		// binary bool false
+		if fmt.Sprint(rows[0][0]) != "[0 0 0 1]" || string(rows[0][1]) != "a" ||
 			fmt.Sprint(rows[0][2]) != "[63 248 0 0 0 0 0 0]" || fmt.Sprint(rows[0][3]) != "[0]" {
 			t.Errorf("binary row %v", rows)
 		}
@@ -567,4 +569,51 @@ func TestCatalogUserLogin(t *testing.T) {
 func md5hex(s string) string {
 	h := md5.Sum([]byte(s))
 	return hex.EncodeToString(h[:])
+}
+
+// TestDeclaredTypesOnWire: table columns go out with their declared types.
+func TestDeclaredTypesOnWire(t *testing.T) {
+	_, addr := startServer(t, AuthTrust, nil)
+	ctx := context.Background()
+	setup := connect(t, addr, pgx.QueryExecModeSimpleProtocol)
+	for _, q := range []string{
+		`create table wt (s smallint, i integer, r real, n numeric(8,3), c char(4), v varchar(10), ts timestamptz)`,
+		`insert into wt values (-7, 123456, 1.25, -12.5, 'ab', 'vv', '2024-03-04 05:06:07')`,
+	} {
+		if _, err := setup.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeCacheStatement, pgx.QueryExecModeExec} {
+		c := connect(t, addr, mode)
+		rows, err := c.Query(ctx, `select s, i, r, n, c, v, ts from wt`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var oids []uint32
+		for _, fd := range rows.FieldDescriptions() {
+			oids = append(oids, fd.DataTypeOID)
+		}
+		if fmt.Sprint(oids) != "[21 23 700 1700 1042 1043 1184]" {
+			t.Errorf("mode %v: OIDs %v", mode, oids)
+		}
+		if !rows.Next() {
+			t.Fatalf("mode %v: no row: %v", mode, rows.Err())
+		}
+		vals, err := rows.Values()
+		if err != nil {
+			t.Fatalf("mode %v: %v", mode, err)
+		}
+		rows.Close()
+		n := vals[3].(pgtype.Numeric)
+		f, _ := n.Float64Value()
+		ts := vals[6].(time.Time)
+		got := fmt.Sprintf("%v %v %v %v %q %q %s", vals[0], vals[1], vals[2], f.Float64, vals[4], vals[5], ts.UTC().Format(time.RFC3339))
+		if got != `-7 123456 1.25 -12.5 "ab  " "vv" 2024-03-04T05:06:07Z` {
+			t.Errorf("mode %v: %s", mode, got)
+		}
+		if _, ok := vals[0].(int16); !ok {
+			t.Errorf("mode %v: smallint decoded as %T", mode, vals[0])
+		}
+	}
 }

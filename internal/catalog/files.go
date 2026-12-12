@@ -48,6 +48,10 @@ func BucketOf(m *Manifest, b *vector.Batch, start int) []int {
 // uploads one new immutable `.col` object per bucket, in parallel. The
 // returned files are not visible to anyone until committed.
 func (s *Service) WriteFiles(m *Manifest, batches []*vector.Batch, opts WriteOptions) ([]DataFile, error) {
+	batches, err := conform(m, batches)
+	if err != nil {
+		return nil, err
+	}
 	parts := make([][]*vector.Batch, Buckets)
 	start := int(NewIDInt())
 	for _, b := range batches {
@@ -230,4 +234,101 @@ func ValidateRow(s *types.Schema, row []types.Value) error {
 		return fmt.Errorf("expected %d values, got %d", len(s.Cols), len(row))
 	}
 	return nil
+}
+
+// conform checks and conforms the values of batches to the declared types
+// of m's columns (integer ranges, numeric precision and scale, REAL
+// precision, character lengths). Batches whose columns need no change are
+// returned as they are.
+func conform(m *Manifest, batches []*vector.Batch) ([]*vector.Batch, error) {
+	decls := make([]types.Decl, len(m.Schema.Cols))
+	active := false
+	for i, c := range m.Schema.Cols {
+		if c.Decl != "" {
+			decls[i] = types.ParseDecl(c.Decl)
+			active = active || decls[i].Active()
+		}
+	}
+	if !active {
+		return batches, nil
+	}
+	out := make([]*vector.Batch, len(batches))
+	for bi, b := range batches {
+		nb := &vector.Batch{Vecs: append([]*vector.Vector(nil), b.Vecs...), N: b.N, Sel: b.Sel}
+		for c, d := range decls {
+			if c >= len(b.Vecs) || !d.Active() {
+				continue
+			}
+			v := b.Vecs[c]
+			var bld *vector.Builder // set once a value changes
+			n := b.Count()
+			for k := 0; k < n; k++ {
+				row := b.Row(k)
+				if v.IsNull(row) {
+					if bld != nil {
+						bld.AppendNull()
+					}
+					continue
+				}
+				fits := false
+				switch d.Kind {
+				case "varchar":
+					fits = len(v.StrBytes(row)) <= d.Len
+				case "smallint":
+					fits = v.I64[row] >= -32768 && v.I64[row] <= 32767
+				case "integer":
+					fits = v.I64[row] >= -1<<31 && v.I64[row] <= 1<<31-1
+				}
+				if fits {
+					if bld != nil {
+						bld.AppendFrom(v, row)
+					}
+					continue
+				}
+				val := v.Value(row)
+				cv, err := d.Conform(val, false)
+				if err != nil {
+					return nil, err
+				}
+				if bld == nil && !sameValue(cv, val) {
+					// rebuild the column over the batch's selected rows
+					bld = vector.NewBuilder(v.Type, n)
+					for j := 0; j < k; j++ {
+						bld.AppendFrom(v, b.Row(j))
+					}
+				}
+				if bld != nil {
+					bld.Append(cv)
+				}
+			}
+			if bld != nil {
+				// the rebuilt column is dense: select all its rows
+				nb = densify(nb, c, bld.Build())
+			}
+		}
+		out[bi] = nb
+	}
+	return out, nil
+}
+
+func sameValue(a, b types.Value) bool {
+	return a.Null == b.Null && a.I == b.I && a.S == b.S && (a.F == b.F || (a.F != a.F && b.F != b.F))
+}
+
+// densify returns b with column c replaced by vec, which holds b's selected
+// rows densely: the other columns are gathered to match.
+func densify(b *vector.Batch, c int, vec *vector.Vector) *vector.Batch {
+	if b.Sel == nil {
+		b.Vecs[c] = vec
+		return b
+	}
+	nb := &vector.Batch{Vecs: make([]*vector.Vector, len(b.Vecs)), N: len(b.Sel)}
+	for i, v := range b.Vecs {
+		if i == c {
+			nb.Vecs[i] = vec
+		} else {
+			nb.Vecs[i] = v.Gather(b.Sel)
+		}
+	}
+	return nb
 }

@@ -70,7 +70,7 @@ func (s *Session) createTable(ctx context.Context, st *sql.CreateTable) (*types.
 		}
 		cols := make([]types.Column, len(st.Cols))
 		for i, c := range st.Cols {
-			cols[i] = types.Column{Name: c.Name, Type: c.Type}
+			cols[i] = types.Column{Name: c.Name, Type: c.Type, Decl: c.Decl}
 		}
 		if st.As != nil {
 			if _, _, err := tx.view().Table(ctx, st.Name); err == nil {
@@ -89,7 +89,10 @@ func (s *Session) createTable(ctx context.Context, st *sql.CreateTable) (*types.
 				if t == types.Unknown {
 					t = types.String
 				}
-				cols[i] = types.Column{Name: c.Name, Type: t}
+				cols[i] = types.Column{Name: c.Name, Type: t, Decl: c.Decl}
+				if t != c.Type {
+					cols[i].Decl = ""
+				}
 			}
 			m, err := manifestFromDDL(st, cols)
 			if err != nil {
@@ -139,7 +142,7 @@ func (e *Engine) writeOpts() catalog.WriteOptions {
 func (s *Session) createExternal(ctx context.Context, st *sql.CreateExternalTable) (*types.Result, error) {
 	cols := make([]types.Column, len(st.Cols))
 	for i, c := range st.Cols {
-		cols[i] = types.Column{Name: c.Name, Type: c.Type}
+		cols[i] = types.Column{Name: c.Name, Type: c.Type, Decl: c.Decl}
 	}
 	fm := strings.ToLower(st.Format)
 	schema := &types.Schema{Cols: cols}

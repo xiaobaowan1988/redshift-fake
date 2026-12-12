@@ -319,6 +319,9 @@ func prelex(src string) (string, *rsMeta, error) {
 			(toks[j-2].lower == "varchar" || toks[j-2].lower == "char" || toks[j-2].lower == "nvarchar" || toks[j-2].lower == "varying" ||
 				toks[j-2].lower == "character" || toks[j-2].lower == "varbyte" || toks[j-2].lower == "varbinary" || toks[j-2].lower == "bpchar"):
 			repl[j] = "65535"
+			if l := toks[j-2].lower; l == "varbyte" || l == "varbinary" {
+				repl[j] = "1024000"
+			}
 		case t.lower == "array" && sym(j+1, "(") && j+2 < len(toks) && toks[j+2].lower != "select" && toks[j+2].lower != "with" && toks[j+2].lower != "values":
 			// Redshift's ARRAY(a, b, ...) constructor (PostgreSQL reads
 			// ARRAY(...) as an array subquery)

@@ -29,6 +29,10 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
 ./rsf serve -dir data -auth scram-sha-256 -users admin:secret   # 也支持 password（明文）、md5
 ```
 
+登录用户：`-users` 列出的用户和内置的 `admin` 是超级用户；其余用户须先用 `CREATE USER name PASSWORD '…'` 建立
+（密码至少 8 位，含大小写字母和数字，也可给 `md5…` 哈希或 `PASSWORD DISABLE`），按所选认证方式校验密码，并遵守
+`VALID UNTIL`、`CONNECTION LIMIT` 与 `ALTER USER … SET`。未知用户即使在 trust 模式下也会被拒绝（`28000`）。
+
 多进程集群：
 
 ```bash
@@ -94,18 +98,36 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
   `MERGE INTO … USING … ON … WHEN [NOT] MATCHED [AND 条件] THEN UPDATE|DELETE|INSERT|DO NOTHING …`（多个 WHEN 子句按顺序取第一个成立的，
   另支持 `WHEN NOT MATCHED BY SOURCE`）与 `MERGE … REMOVE DUPLICATES`、
   `UPDATE … SET (a, b) = (x, y)`、`INSERT / UPDATE … DEFAULT`、
-  `COPY t [(cols)] FROM 's3://…' [FORMAT] [CSV [QUOTE 'q'] | JSON 'auto'|'auto ignorecase'|'s3://jsonpaths' | PARQUET] [DELIMITER 'x'] [GZIP|BZIP2|ZSTD] [IGNOREHEADER n]
-  [NULL AS 'x'] [EMPTYASNULL] [BLANKSASNULL] [TRIMBLANKS] [REMOVEQUOTES] [ESCAPE] [FILLRECORD] [IGNOREBLANKLINES] …`（默认格式与 Redshift 相同：以 `|` 分隔的文本）、
-  `UNLOAD ('select …') TO 's3://prefix' [CSV | JSON | PARQUET] [DELIMITER] [HEADER] [GZIP|ZSTD] [PARTITION BY (c)] [PARALLEL OFF] [NULL AS] [ADDQUOTES] [ESCAPE]`
-  （文件按 Redshift 的规则命名：`<prefix>0000_part_00[.gz|.zst|.parquet]`，`PARALLEL OFF` 时为 `<prefix>000`，分区目录为 `c=v/`）、`VACUUM [FULL|SORT ONLY|DELETE ONLY|REINDEX] [t] [TO n PERCENT]`、
+  `COPY t [(cols)] FROM 's3://…' [FORMAT] [CSV [QUOTE 'q'] | JSON|AVRO 'auto'|'auto ignorecase'|'s3://jsonpaths' | PARQUET | ORC | FIXEDWIDTH 'label:宽度,…'] [DELIMITER 'x'] [GZIP|BZIP2|LZOP|ZSTD] [IGNOREHEADER n]
+  [NULL AS 'x'] [EMPTYASNULL] [BLANKSASNULL] [TRIMBLANKS] [REMOVEQUOTES] [ESCAPE] [FILLRECORD] [IGNOREBLANKLINES] [TRUNCATECOLUMNS] …`
+  （默认格式与 Redshift 相同：以 `|` 分隔的文本；路径与 S3 一样按前缀匹配，本地路径也是；压缩格式也按 `.gz / .bz2 / .lzo / .zst` 后缀识别）、
+  `UNLOAD ('select …') TO 's3://prefix' [CSV | JSON | PARQUET | FIXEDWIDTH 'label:宽度,…'] [DELIMITER] [HEADER] [GZIP|BZIP2|ZSTD] [PARTITION BY (c)] [PARALLEL OFF] [NULL AS] [ADDQUOTES] [ESCAPE]`
+  （文件按 Redshift 的规则命名：`<prefix>0000_part_00[.gz|.bz2|.zst|.parquet]`，`PARALLEL OFF` 时为 `<prefix>000`，分区目录为 `c=v/`）、`VACUUM [FULL|SORT ONLY|DELETE ONLY|REINDEX] [t] [TO n PERCENT]`、
   `ANALYZE [t] [PREDICATE COLUMNS]`、`ANALYZE COMPRESSION`。
 - 查询补充：`SELECT * EXCLUDE (c, …)`、`GROUP BY ALL`、`x op ANY|ALL (SELECT …)` 与 `(a, b) IN (SELECT …)`、
   `generate_series(a, b[, step])`（FROM 子句或选择列表）、`pg_get_cols(…)` / `pg_get_late_binding_view_cols()`、`#列名`、`timestamp 'epoch' + n * interval '1 second'`。
 - 元数据：`SHOW TABLES FROM SCHEMA db.s`、`SHOW COLUMNS FROM TABLE db.s.t`、`SHOW SCHEMAS FROM DATABASE db`、`SHOW DATABASES`、`SHOW FUNCTIONS FROM SCHEMA db.s`
-  （均支持 `LIKE 'p'` 与 `LIMIT n`），`SHOW TABLE t` / `SHOW VIEW v` / `SHOW EXTERNAL TABLE t` / `SHOW PROCEDURE p` 输出 DDL，`SHOW GRANTS …`（权限不记录，返回空表）；
+  （均支持 `LIKE 'p'` 与 `LIMIT n`），`SHOW TABLE t` / `SHOW VIEW v` / `SHOW EXTERNAL TABLE t` / `SHOW PROCEDURE p` 输出 DDL，`SHOW GRANTS ON … | FOR user`；
   `CREATE EXTERNAL SCHEMA … FROM DATA CATALOG|HIVE METASTORE|POSTGRES|REDSHIFT …`、`ALTER SCHEMA s RENAME TO s2`、`ALTER TABLE|VIEW t SET SCHEMA s`、`CREATE / DROP DATABASE`（接受并忽略）。
+- 用户与权限：`CREATE / ALTER / DROP USER | GROUP | ROLE`（含 `RENAME`、`SET / RESET` 参数、`CREATEDB / CREATEUSER`、`SYSLOG ACCESS`、
+  `ADD / DROP USER`），`GRANT / REVOKE` 表（含列级）、视图、`ALL TABLES IN SCHEMA`、schema、database、函数 / 存储过程、语言、角色和系统权限
+  （`WITH GRANT OPTION`、`GRANT OPTION FOR`、`CASCADE`），`ALTER DEFAULT PRIVILEGES [FOR USER u] [IN SCHEMA s]`，
+  `ALTER TABLE|VIEW|SCHEMA|FUNCTION|PROCEDURE … OWNER TO`，`SET SESSION AUTHORIZATION`。非超级用户的每条语句都检查权限
+  （`permission denied for relation t`）；视图按视图所有者的权限读取底表，`SECURITY DEFINER` 存储过程以所有者身份运行。
+  `HAS_TABLE|COLUMN|SCHEMA|DATABASE|FUNCTION|LANGUAGE_PRIVILEGE`、`PG_GET_USERBYID`，系统视图 `PG_USER`、`PG_USER_INFO`、`PG_GROUP`、`PG_ROLES`、
+  `SVL_USER_INFO`、`SVV_ROLES`、`SVV_USER_GRANTS`、`SVV_ROLE_GRANTS`、`SVV_RELATION|COLUMN|SCHEMA|DATABASE|FUNCTION|LANGUAGE_PRIVILEGES`、
+  `SVV_DEFAULT_PRIVILEGES`、`SVV_SYSTEM_PRIVILEGES`，以及 `pg_class.relacl / relowner`、`pg_tables.tableowner` 等所有者与 ACL 列；
+  普通用户在 `STL_QUERY` 中只看到自己的查询（`SYSLOG ACCESS UNRESTRICTED` 除外）。
+- 会话：`CURRENT_SETTING(name [, missing_ok])` 读当前会话参数，`SET_CONFIG(name, value, is_local)` 在语句成功后修改会话（`is_local` 到事务结束为止）；
+  `CURRENT_USER / SESSION_USER / CURRENT_USER_ID / CURRENT_SCHEMA / CURRENT_SCHEMAS(bool)` 反映会话；`SLICE_NUM()` 返回存放该行的 slice
+  （与 `STV_TBL_PERM` 一致）；`CURRENT_AWS_ACCOUNT()` 取环境变量 `RSF_AWS_ACCOUNT`。
+- 列类型：保存声明的类型（`SMALLINT / INTEGER / BIGINT / REAL / DOUBLE PRECISION / NUMERIC(p,s)`（缺省 (18,0)）/ `VARCHAR(n)`（缺省 256）/ `CHAR(n)` / `TIMESTAMPTZ` …），
+  写入时检查整数范围、按 `NUMERIC` 的精度和小数位舍入并检查溢出、`REAL` 按单精度保存、按字节检查字符长度（`value too long for type character varying(5)`；
+  COPY 记为 `String length exceeds DDL length` 的加载错误，`TRUNCATECOLUMNS` 时截断）；显式 `CAST` 同样遵守这些类型。
+  `PG_TABLE_DEF`、`information_schema.columns`、`pg_attribute`（`format_type`）、`SVV_COLUMNS`、`SHOW TABLE` 报告声明的类型，
+  PG 协议按声明类型返回列（int2 / int4 / float4 / numeric / bpchar / timestamptz，文本与二进制格式）；CTAS、视图与物化视图保留直接引用列的类型。
 - 其它：`BEGIN/COMMIT/ROLLBACK/ABORT`、`EXPLAIN [ANALYZE|VERBOSE]`、`PREPARE / EXECUTE / DEALLOCATE`、`SHOW …`、`SET / RESET …`（`query_group` 不匹配队列时走默认队列）、
-  `GRANT / REVOKE / CREATE USER|GROUP|ROLE / ALTER DEFAULT PRIVILEGES / LOCK`（接受并忽略）、
+  `LOCK`（接受并忽略）、
   `CREATE DATASHARE s`、`ALTER DATASHARE s ADD TABLE t`、`CREATE DATABASE d FROM DATASHARE s`（之后用 `d.t` 访问）。
 
 `internal/engine/redshift_syntax_test.go` 是一份约 175 条的 Redshift 语法清单（覆盖以上各类，包括存储过程、Python UDF、HLLSKETCH、GEOMETRY），
@@ -165,7 +187,7 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
   未声明类型的参数在 ParameterDescription 中报告为 OID 0（驱动按值类型编码），numeric 的二进制参数格式不支持。
 
 - 代码生成只覆盖以扫描表为探测侧的内连接；外连接、半 / 反连接，字符串上的 `min/max`、字符串 `CASE` 和 `LIKE` 等表达式，以及构建侧可能超出内存预算的连接仍走向量化解释器（结果一致）。
-- 外部表不支持 ARRAY / MAP（Parquet 的 repeated 字段）列和 ORC 格式。
+- 外部表不支持 ARRAY / MAP（Parquet 的 repeated 字段）列；ORC 的嵌套 list / map 以 JSON 文本读入。
 - 相关子查询：外层列不能出现在 RIGHT / FULL JOIN 的 ON 子句里；`JOIN … ON` 中不能写子查询。
 - SQL UDF 只能是单个 `SELECT 表达式`。存储过程不支持游标（`OPEN / FETCH / CLOSE`、refcursor）与 `GET DIAGNOSTICS` 中 `ROW_COUNT` 以外的项；
   非原子与原子模式的执行方式相同（`COMMIT` 时提交，结束时提交，出错时回滚）。
@@ -174,8 +196,9 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 - `TIME / TIMETZ` 以文本保存，`VARBYTE` 以十六进制文本保存，`HLLSKETCH` 以 JSON 文本保存，`GEOMETRY / GEOGRAPHY` 以十六进制 EWKB 文本保存
   （系统目录里显示为 varchar；`'POINT(1 2)'::geometry` 保留原文本，各 ST_ 函数都能读入）。HLL 的哈希函数 Redshift 未公开，因此同一数据得到的草图与 Redshift 不逐位相同（基数估计的精度相同），
   Redshift 导出的草图之间可以照常合并和求基数，但不要与本引擎生成的草图混合合并；草图总以稀疏 JSON 输出，不转换为 dense 形式（其二进制布局同样未公开）。
-- `CURRENT_SETTING` 返回固定的默认值，`SET_CONFIG` 只返回新值而不改变会话（会话参数请用 `SET`）；`SLICE_NUM()` 总是 0；`CURRENT_AWS_ACCOUNT()` 返回占位账号。
-  `GRANT / REVOKE` 不记录权限，`SHOW GRANTS` 因此为空。COPY 读取 GZIP / BZIP2 / ZSTD（也按 `.gz / .bz2 / .zst` 后缀识别），UNLOAD 写出 GZIP / ZSTD，不支持 UNLOAD 的 BZIP2、LZOP、固定宽度（`FIXEDWIDTH`）以及 ORC / Avro 的 COPY 输入。
+- `NUMERIC` 以双精度浮点保存：按声明的小数位舍入，但超过约 15 位有效数字时会损失精度（Redshift 用 64 / 128 位定点数）；
+  不带精度的 `::numeric / ::varchar` 转换不做舍入或截断（带精度的转换会）。`HAS_*_PRIVILEGE` 的参数是表的列（如 `pg_class.oid`）而非常量时总返回 true。
+  `SET_CONFIG` 的名称和值须为常量。
 - GEOMETRY 只支持二维平面几何；GEOGRAPHY 的球面度量只有 `ST_DistanceSphere`。
 - `WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中。
 - `ALTER COLUMN … TYPE` 只改 VARCHAR 长度（与 Redshift 一致）；`ANALYZE COMPRESSION` 返回的编码建议是启发式的。
