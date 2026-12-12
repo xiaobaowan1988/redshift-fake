@@ -121,12 +121,15 @@ func decodeStat(b []byte, phys pqformat.Type, t types.Type) (types.Value, bool) 
 		}
 		v = types.FloatValue(math.Float64frombits(binary.LittleEndian.Uint64(b)))
 	case pqformat.ByteArray:
-		if t != types.String {
+		if t.Phys() != types.String {
 			return v, false
 		}
-		v = types.StringValue(string(b))
+		v = types.Value{Type: t, S: string(b)}
 	default:
 		return v, false
+	}
+	if t.IsTemporal() && v.Type == types.Int64 {
+		v.Type = t
 	}
 	c, err := types.Cast(v, t)
 	return c, err == nil
@@ -221,6 +224,10 @@ func appendParquet(b *vector.Builder, v parquet.Value, t types.Type) error {
 	default:
 		return fmt.Errorf("unsupported parquet kind %v", v.Kind())
 	}
+	if t.IsTemporal() && x.Type == types.Int64 {
+		// DATE columns hold days, TIMESTAMP columns microseconds
+		x.Type = t
+	}
 	c, err := types.Cast(x, t)
 	if err != nil {
 		return err
@@ -248,8 +255,16 @@ func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]type
 	for ci, c := range schema.Cols {
 		var node parquet.Node
 		switch c.Type {
+		case types.Date:
+			node = parquet.Date()
+		case types.Timestamp:
+			node = parquet.Timestamp(parquet.Microsecond)
+		}
+		switch c.Type.Phys() {
 		case types.Int64:
-			node = parquet.Int(64)
+			if node == nil {
+				node = parquet.Int(64)
+			}
 		case types.Float64:
 			node = parquet.Leaf(parquet.DoubleType)
 		case types.Bool:
@@ -308,7 +323,9 @@ func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]type
 				switch {
 				case v.Null:
 					pv = parquet.NullValue().Level(0, def[i]-1, idx[i])
-				case v.Type == types.Int64:
+				case v.Type == types.Date:
+					pv = parquet.Int32Value(int32(v.I)).Level(0, def[i], idx[i])
+				case v.Type == types.Int64 || v.Type == types.Timestamp:
 					pv = parquet.Int64Value(v.I).Level(0, def[i], idx[i])
 				case v.Type == types.Float64:
 					pv = parquet.DoubleValue(v.F).Level(0, def[i], idx[i])

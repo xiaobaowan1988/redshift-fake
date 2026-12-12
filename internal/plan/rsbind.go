@@ -1,0 +1,208 @@
+package plan
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
+	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
+	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+)
+
+// Redshift-specific binding: INTERVAL arithmetic, SUPER path navigation
+// through dotted names and collecting aggregates.
+
+func isIntervalLit(n *sql.Node) bool {
+	return n != nil && n.Kind == sql.NCast && n.TypeName == "interval"
+}
+
+// bindIntervalArith binds x ± INTERVAL 'literal' (and INTERVAL + x) as
+// rsf_add_interval(x, months, micros).
+func (b *builder) bindIntervalArith(n *sql.Node, post *postAgg) (*expr.Expr, error) {
+	l, r := n.Args[0], n.Args[1]
+	if isIntervalLit(l) && !isIntervalLit(r) && n.Op == "+" {
+		l, r = r, l
+	}
+	if isIntervalLit(l) || (n.Op != "+" && n.Op != "-") {
+		return nil, fmt.Errorf("unsupported INTERVAL expression %s", n)
+	}
+	iv := r.Args[0]
+	if iv.Kind != sql.NLit || iv.Val.Null {
+		return nil, fmt.Errorf("INTERVAL must be a literal")
+	}
+	months, micros, err := expr.ParseInterval(iv.Val.String())
+	if err != nil {
+		return nil, err
+	}
+	if n.Op == "-" {
+		months, micros = -months, -micros
+	}
+	x, err := b.bind(l, post)
+	if err != nil {
+		return nil, err
+	}
+	if x.T == types.String || x.T == types.Unknown {
+		x = expr.Cast(x, types.Timestamp)
+	}
+	if !x.T.IsTemporal() {
+		return nil, fmt.Errorf("operator %s is not defined for %s and interval", n.Op, x.T.SQLName())
+	}
+	return &expr.Expr{Kind: expr.KFunc, Name: "rsf_add_interval", T: types.Timestamp,
+		Args: []*expr.Expr{x, expr.Const(types.IntValue(months)), expr.Const(types.IntValue(micros))}}, nil
+}
+
+// superPath resolves a dotted reference whose prefix is a SUPER column
+// (doc.items, t.doc.items.price) into rsf_nav navigation.
+func (b *builder) superPath(n *sql.Node) *expr.Expr {
+	parts := []string{}
+	if n.Table != "" {
+		parts = append(parts, n.Table)
+	}
+	parts = append(parts, strings.Split(n.Name, ".")...)
+	for split := 1; split <= 2 && split < len(parts); split++ {
+		qual, col := "", parts[0]
+		if split == 2 {
+			qual, col = parts[0], parts[1]
+		}
+		id, err := b.lookup(qual, col, false)
+		if err != nil {
+			continue
+		}
+		t := types.Unknown
+		if id >= 0 {
+			t = b.sp.cols[id].t
+		} else if c := b.colType(qual, col); c != types.Unknown {
+			t = c
+		}
+		if t != types.Super {
+			continue
+		}
+		if id < 0 {
+			if id, err = b.lookup(qual, col, true); err != nil {
+				return nil
+			}
+		}
+		args := []*expr.Expr{b.col(id)}
+		for _, p := range parts[split:] {
+			args = append(args, expr.Const(types.StringValue(p)))
+		}
+		return &expr.Expr{Kind: expr.KFunc, Name: "rsf_nav", T: types.Super, Args: args}
+	}
+	return nil
+}
+
+// colType returns the declared type of an unallocated column.
+func (b *builder) colType(qual, name string) types.Type {
+	for _, r := range b.rels {
+		if r.domain || (qual != "" && r.alias != qual) {
+			continue
+		}
+		for _, c := range r.cols {
+			if strings.EqualFold(c.Name, name) {
+				return c.Type
+			}
+		}
+	}
+	return types.Unknown
+}
+
+// collectAgg binds LISTAGG, MEDIAN and PERCENTILE_CONT / PERCENTILE_DISC.
+func (b *builder) collectAgg(n *sql.Node, call *AggCall) error {
+	return BindCollect(n, call, func(x *sql.Node) (*expr.Expr, error) { return b.bind(x, nil) })
+}
+
+// BindCollect fills call for a collecting aggregate, binding argument and
+// WITHIN GROUP expressions with bind.
+func BindCollect(n *sql.Node, call *AggCall, bind func(*sql.Node) (*expr.Expr, error)) error {
+	call.Func = n.Name
+	bindKey := func(o sql.OrderItem) (SortKey, error) {
+		e, err := bind(o.Expr)
+		if err != nil {
+			return SortKey{}, err
+		}
+		return SortKey{Expr: e, Desc: o.Desc, NullsFirst: o.NullsFirst()}, nil
+	}
+	if n.Star {
+		return fmt.Errorf("%s(*) is not supported", n.Name)
+	}
+	switch n.Name {
+	case "listagg":
+		if len(n.Args) < 1 || len(n.Args) > 2 {
+			return fmt.Errorf("LISTAGG expects 1 or 2 arguments")
+		}
+		arg, err := bind(n.Args[0])
+		if err != nil {
+			return err
+		}
+		call.Arg, call.InT, call.T = expr.Cast(arg, types.String), types.String, types.String
+		if len(n.Args) == 2 {
+			d := n.Args[1]
+			if d.Kind != sql.NLit || d.Val.Null {
+				return fmt.Errorf("LISTAGG delimiter must be a string literal")
+			}
+			call.Delim = d.Val.String()
+		}
+		for _, o := range n.Order {
+			k, err := bindKey(o)
+			if err != nil {
+				return err
+			}
+			call.Order = append(call.Order, k)
+		}
+		call.Dedup, call.Distinct = n.Distinct, false
+	case "median":
+		if len(n.Args) != 1 {
+			return fmt.Errorf("MEDIAN expects one argument")
+		}
+		arg, err := bind(n.Args[0])
+		if err != nil {
+			return err
+		}
+		if !arg.T.IsNumeric() {
+			return fmt.Errorf("MEDIAN requires a numeric argument")
+		}
+		call.Arg, call.InT, call.T, call.Frac = arg, arg.T, types.Float64, 0.5
+		call.Order = []SortKey{{Expr: arg}}
+		call.Distinct = false
+	default: // percentile_cont, percentile_disc
+		if len(n.Args) != 1 || n.Args[0].Kind != sql.NLit || !n.Args[0].Val.Type.IsNumeric() {
+			return fmt.Errorf("%s expects a constant fraction", strings.ToUpper(n.Name))
+		}
+		frac := n.Args[0].Val.AsFloat()
+		if frac < 0 || frac > 1 {
+			return fmt.Errorf("percentile value %g is not between 0 and 1", frac)
+		}
+		if len(n.Order) != 1 {
+			return fmt.Errorf("%s requires WITHIN GROUP (ORDER BY expr)", strings.ToUpper(n.Name))
+		}
+		k, err := bindKey(n.Order[0])
+		if err != nil {
+			return err
+		}
+		if n.Name == "percentile_cont" && !k.Expr.T.IsNumeric() {
+			return fmt.Errorf("PERCENTILE_CONT requires a numeric ORDER BY expression")
+		}
+		call.Arg, call.InT, call.Frac, call.Order = k.Expr, k.Expr.T, frac, []SortKey{k}
+		call.T = k.Expr.T
+		if n.Name == "percentile_cont" {
+			call.T = types.Float64
+		}
+		call.Distinct = false
+	}
+	return nil
+}
+
+// collectKey distinguishes collecting aggregates with the same argument.
+func collectKey(a AggCall) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "|%q|%g|%v", a.Delim, a.Frac, a.Dedup)
+	for _, k := range a.Order {
+		fmt.Fprintf(&sb, "|%s %v %v", exprKey(k.Expr), k.Desc, k.NullsFirst)
+	}
+	return sb.String()
+}
+
+func isCorrErr(err error) bool {
+	_, ok := err.(*corrError)
+	return ok
+}

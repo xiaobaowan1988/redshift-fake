@@ -33,6 +33,8 @@ type rsMeta struct {
 
 const approxCountMarker = "rsf_approximate_count"
 
+const listaggDistinctMarker = "rsf_listagg_distinct"
+
 type ptok struct {
 	start, end int
 	tok        pg.Token
@@ -263,6 +265,10 @@ func prelex(src string) (string, *rsMeta, error) {
 			depth--
 		}
 		switch {
+		case t.lower == "listagg" && sym(j+1, "(") && j+2 < len(toks) && toks[j+2].lower == "distinct":
+			// PostgreSQL rejects DISTINCT with WITHIN GROUP; Redshift allows it
+			repl[j] = listaggDistinctMarker
+			drop[j+2] = true
 		case t.lower == "approximate" && j+1 < len(toks) && toks[j+1].lower == "count":
 			drop[j] = true
 			repl[j+1] = approxCountMarker

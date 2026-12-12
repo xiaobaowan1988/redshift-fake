@@ -17,12 +17,37 @@ type aggState struct {
 	s    []string                 // string min/max
 	cnt  []int64                  // inputs seen (non-NULL); also "has value" for min/max
 	dset []map[string]types.Value // DISTINCT aggregates: distinct values per group
+	coll [][][]types.Value        // collecting aggregates: [value, order keys...] per group
 }
 
 func (a *aggState) grow() {
 	a.i, a.f, a.s, a.cnt = append(a.i, 0), append(a.f, 0), append(a.s, ""), append(a.cnt, 0)
 	if a.call.Distinct {
 		a.dset = append(a.dset, nil)
+	}
+	if a.call.IsCollect() {
+		a.coll = append(a.coll, nil)
+	}
+}
+
+// addCollect appends the live rows' values and order keys.
+func (t *aggTable) addCollect(a *aggState, b *vector.Batch, gids []int32) {
+	v := expr.EvalVec(a.call.Arg, b)
+	keys := make([]*vector.Vector, len(a.call.Order))
+	for i, k := range a.call.Order {
+		keys[i] = expr.EvalVec(k.Expr, b)
+	}
+	for k := 0; k < v.Len; k++ {
+		if v.IsNull(k) {
+			continue
+		}
+		item := make([]types.Value, 1+len(keys))
+		item[0] = v.Value(k)
+		for i, kv := range keys {
+			item[i+1] = kv.Value(k)
+		}
+		a.coll[gids[k]] = append(a.coll[gids[k]], item)
+		t.size += 48 + int64(len(item))*40
 	}
 }
 
@@ -123,6 +148,10 @@ func (t *aggTable) addRaw(b *vector.Batch) {
 			}
 			continue
 		}
+		if a.call.IsCollect() {
+			t.addCollect(a, b, gids)
+			continue
+		}
 		v := expr.EvalVec(a.call.Arg, b)
 		if a.call.Distinct {
 			t.addDistinct(a, v, gids)
@@ -193,6 +222,10 @@ func (t *aggTable) mergeGroups(o *aggTable) {
 		g := t.group(o.keys[og], o.groupVals[og])
 		for ai := range t.states {
 			a, oa := &t.states[ai], &o.states[ai]
+			if a.call.IsCollect() {
+				a.coll[g] = append(a.coll[g], oa.coll[og]...)
+				continue
+			}
 			if a.call.Distinct {
 				for k, v := range oa.dset[og] {
 					if a.dset[g] == nil {
@@ -283,7 +316,7 @@ func updateRaw(a *aggState, v *vector.Vector, gids []int32, noGroup bool) {
 			}
 		case "min", "max":
 			less := fn == "min"
-			switch v.Type {
+			switch v.Type.Phys() {
 			case types.Float64:
 				if x := v.F64[k]; first || better(x, a.f[g], less) {
 					a.f[g] = x
@@ -332,6 +365,16 @@ func (t *aggTable) addStates(b *vector.Batch) {
 			s1 = b.Vecs[col+1]
 		}
 		col += len(st)
+		if a.call.IsCollect() {
+			for k := 0; k < n; k++ {
+				if !s0.IsNull(k) {
+					items := plan.DecodeItems(s0.Str(k))
+					a.coll[gids[k]] = append(a.coll[gids[k]], items...)
+					t.size += int64(s0.Offsets[k+1]-s0.Offsets[k]) * 2
+				}
+			}
+			continue
+		}
 		if a.call.Distinct {
 			t.addDistinct(a, s0, gids)
 			continue
@@ -358,7 +401,7 @@ func (t *aggTable) addStates(b *vector.Batch) {
 				first := a.cnt[gi] == 0
 				a.cnt[gi]++
 				less := a.call.Func == "min"
-				switch s0.Type {
+				switch s0.Type.Phys() {
 				case types.Float64:
 					if x := s0.F64[k]; first || better(x, a.f[gi], less) {
 						a.f[gi] = x
@@ -452,6 +495,12 @@ func (t *aggTable) stateBatch() *vector.Batch {
 			}
 			g := r
 			switch {
+			case a.call.IsCollect():
+				if len(a.coll[g]) == 0 {
+					b0.AppendNull()
+				} else {
+					b0.Append(types.StringValue(plan.EncodeItems(a.coll[g])))
+				}
 			case a.call.Distinct:
 				b0.AppendNull()
 			case a.call.Func == "count":
@@ -478,11 +527,11 @@ func (t *aggTable) stateBatch() *vector.Batch {
 }
 
 func (a *aggState) value(g int32, t types.Type) types.Value {
-	switch t {
+	switch t.Phys() {
 	case types.Float64:
 		return types.FloatValue(a.f[g])
 	case types.String:
-		return types.StringValue(a.s[g])
+		return types.Value{Type: t, S: a.s[g]}
 	default:
 		return types.Value{Type: t, I: a.i[g]}
 	}
@@ -504,6 +553,8 @@ func (t *aggTable) finalBatch() *vector.Batch {
 		bl := vector.NewBuilder(a.call.T, ng)
 		for g := int32(0); g < int32(ng); g++ {
 			switch {
+			case a.call.IsCollect():
+				bl.Append(a.call.CollectValue(a.coll[g]))
 			case a.call.Distinct:
 				bl.Append(a.distinctValue(g))
 			case a.call.Func == "count":

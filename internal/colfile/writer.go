@@ -37,7 +37,7 @@ type colBuf struct {
 
 func (c *colBuf) append(v types.Value) {
 	c.nulls = append(c.nulls, v.Null)
-	switch c.typ {
+	switch c.typ.Phys() {
 	case types.Int64, types.Bool:
 		c.i64 = append(c.i64, v.I)
 	case types.Float64:
@@ -62,7 +62,7 @@ func (c *colBuf) compare(i, j int) int {
 	case nj:
 		return 1
 	}
-	switch c.typ {
+	switch c.typ.Phys() {
 	case types.Int64, types.Bool:
 		return cmpOrdered(c.i64[i], c.i64[j])
 	case types.Float64:
@@ -166,7 +166,7 @@ func (w *Writer) AppendBatch(b *vector.Batch) error {
 			r := b.Row(k)
 			null := v.IsNull(r)
 			buf.nulls = append(buf.nulls, null)
-			switch buf.typ {
+			switch buf.typ.Phys() {
 			case types.Int64, types.Bool:
 				buf.i64 = append(buf.i64, v.I64[r])
 			case types.Float64:
@@ -263,7 +263,7 @@ func encodeChunk(b []byte, c *colBuf, rows []int) ([]byte, ChunkMeta) {
 		}
 		b = append(b, bm...)
 	}
-	switch c.typ {
+	switch c.typ.Phys() {
 	case types.Int64, types.Bool:
 		var lo, hi int64 = math.MaxInt64, math.MinInt64
 		for _, r := range rows {
@@ -315,7 +315,7 @@ func encodeChunk(b []byte, c *colBuf, rows []int) ([]byte, ChunkMeta) {
 			}
 		}
 		if seen {
-			meta.HasStats, meta.Min, meta.Max = true, types.StringValue(lo), types.StringValue(hi)
+			meta.HasStats, meta.Min, meta.Max = true, types.Value{Type: c.typ, S: lo}, types.Value{Type: c.typ, S: hi}
 		}
 	}
 	return b, meta

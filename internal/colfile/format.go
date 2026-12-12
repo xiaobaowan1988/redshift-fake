@@ -79,7 +79,7 @@ func (e *enc) u32(v uint32) { e.b = binary.LittleEndian.AppendUint32(e.b, v) }
 func (e *enc) u64(v uint64) { e.b = binary.LittleEndian.AppendUint64(e.b, v) }
 func (e *enc) str(s string) { e.u32(uint32(len(s))); e.b = append(e.b, s...) }
 func (e *enc) value(t types.Type, v types.Value) {
-	switch t {
+	switch t.Phys() {
 	case types.Int64, types.Bool:
 		e.u64(uint64(v.I))
 	case types.Float64:
@@ -143,13 +143,13 @@ func (d *dec) u32() uint32 { return binary.LittleEndian.Uint32(d.take(4)) }
 func (d *dec) u64() uint64 { return binary.LittleEndian.Uint64(d.take(8)) }
 func (d *dec) str() string { return string(d.take(int(d.u32()))) }
 func (d *dec) value(t types.Type) types.Value {
-	switch t {
+	switch t.Phys() {
 	case types.Int64, types.Bool:
 		return types.Value{Type: t, I: int64(d.u64())}
 	case types.Float64:
 		return types.FloatValue(math.Float64frombits(d.u64()))
 	default:
-		return types.StringValue(d.str())
+		return types.Value{Type: t, S: d.str()}
 	}
 }
 
@@ -163,7 +163,7 @@ func decodeFooter(b []byte) (*Footer, error) {
 	for i := 0; i < ncols && d.err == nil; i++ {
 		name := d.str()
 		t := types.Type(d.u8())
-		if t < types.Int64 || t > types.Bool {
+		if t < types.Int64 || t > types.Super {
 			return nil, fmt.Errorf("colfile: bad column type %d", t)
 		}
 		f.Schema.Cols = append(f.Schema.Cols, types.Column{Name: name, Type: t})

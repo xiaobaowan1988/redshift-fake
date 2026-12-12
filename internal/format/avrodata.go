@@ -177,7 +177,7 @@ func WriteAvroData(fields []AvroField, rows [][]types.Value, deflate bool) ([]by
 	var parts []string
 	for _, f := range fields {
 		t := "string"
-		switch f.Type {
+		switch f.Type.Phys() {
 		case types.Int64:
 			t = "long"
 		case types.Float64:

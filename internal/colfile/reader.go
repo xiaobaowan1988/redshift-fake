@@ -140,7 +140,7 @@ func decodeChunk(buf []byte, t types.Type, n int, nullCount uint32) (*vector.Vec
 		}
 		c.Nulls, buf = buf[:bm], buf[bm:]
 	}
-	switch t {
+	switch t.Phys() {
 	case types.Int64, types.Bool, types.Float64:
 		if len(buf) != 8*n {
 			return nil, fmt.Errorf("colfile: chunk size %d, want %d", len(buf), 8*n)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
 	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
+	"github.com/xiaobaowan1988/redshift-fake/internal/plan"
 	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
@@ -23,6 +24,7 @@ type aggSpec struct {
 	distinct bool
 	arg      *expr.Expr
 	t        types.Type
+	coll     *plan.AggCall // collecting aggregate (LISTAGG, MEDIAN, ...)
 }
 
 // aggregateRows groups rows and computes every aggregate referenced by the
@@ -91,6 +93,30 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 					}
 				}
 			}
+		}
+		if n.IsAgg() && plan.CollectFuncs[n.Name] {
+			call := &plan.AggCall{}
+			err := plan.BindCollect(n, call, func(x *sql.Node) (*expr.Expr, error) {
+				q, err := qualify(x)
+				if err != nil {
+					return nil, err
+				}
+				return bindOn(m, q)
+			})
+			if err != nil {
+				return nil, err
+			}
+			key := fmt.Sprintf("collect:%s:%s:%q:%g:%v", n.Name, call.Arg, call.Delim, call.Frac, call.Dedup)
+			for _, k := range call.Order {
+				key += fmt.Sprintf(":%s %v %v", k.Expr, k.Desc, k.NullsFirst)
+			}
+			i, ok := aggIdx[key]
+			if !ok {
+				i = len(aggs)
+				aggIdx[key] = i
+				aggs = append(aggs, aggSpec{fn: n.Name, arg: call.Arg, t: call.T, coll: call})
+			}
+			return &sql.Node{Kind: sql.NCol, Name: fmt.Sprintf("#a%d", i)}, nil
 		}
 		if n.IsAgg() {
 			spec := aggSpec{fn: n.Name, star: n.Star, distinct: n.Distinct && !n.Star}
@@ -171,6 +197,7 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 		sumI  []int64
 		sumF  []float64
 		ext   []types.Value
+		items [][][]types.Value
 		sets  []map[string]bool
 		order int
 	}
@@ -200,6 +227,17 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 			}
 			v := a.arg.Eval(row)
 			if v.Null {
+				continue
+			}
+			if a.coll != nil {
+				if st.items == nil {
+					st.items = make([][][]types.Value, len(aggs))
+				}
+				item := []types.Value{v}
+				for _, k := range a.coll.Order {
+					item = append(item, k.Expr.Eval(row))
+				}
+				st.items[i] = append(st.items[i], item)
 				continue
 			}
 			if a.distinct {
@@ -242,6 +280,12 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 		for i, a := range aggs {
 			var v types.Value
 			switch {
+			case a.coll != nil:
+				var items [][]types.Value
+				if st.items != nil {
+					items = st.items[i]
+				}
+				v = a.coll.CollectValue(items)
 			case a.fn == "count":
 				v = types.IntValue(st.cnt[i])
 			case st.cnt[i] == 0:

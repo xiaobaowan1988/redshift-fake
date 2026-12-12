@@ -1,0 +1,78 @@
+package plan
+
+import (
+	"encoding/json"
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+)
+
+// CollectFuncs are the aggregates computed from the full list of their
+// inputs.
+var CollectFuncs = map[string]bool{"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true}
+
+// IsCollect reports whether a is a collecting aggregate.
+func (a AggCall) IsCollect() bool { return CollectFuncs[a.Func] }
+
+// EncodeItems serializes collected items ([value, order keys...]) as a
+// partial aggregate state.
+func EncodeItems(items [][]types.Value) string {
+	b, _ := json.Marshal(items)
+	return string(b)
+}
+
+// DecodeItems parses a partial state written by EncodeItems.
+func DecodeItems(s string) [][]types.Value {
+	var items [][]types.Value
+	_ = json.Unmarshal([]byte(s), &items)
+	return items
+}
+
+// CollectValue computes a collecting aggregate's result from its items.
+func (a AggCall) CollectValue(items [][]types.Value) types.Value {
+	if len(items) == 0 {
+		return types.NullValue(a.T)
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		for k, key := range a.Order {
+			if c := types.OrderCompare(items[i][k+1], items[j][k+1], key.Desc, key.NullsFirst); c != 0 {
+				return c < 0
+			}
+		}
+		return false
+	})
+	switch a.Func {
+	case "listagg":
+		var sb strings.Builder
+		seen := map[string]bool{}
+		n := 0
+		for _, it := range items {
+			s := it[0].String()
+			if a.Dedup {
+				if seen[s] {
+					continue
+				}
+				seen[s] = true
+			}
+			if n > 0 {
+				sb.WriteString(a.Delim)
+			}
+			sb.WriteString(s)
+			n++
+		}
+		return types.StringValue(sb.String())
+	case "percentile_disc":
+		n := len(items)
+		i := int(math.Ceil(a.Frac*float64(n))) - 1
+		i = max(0, min(i, n-1))
+		return items[i][0]
+	default: // median, percentile_cont: linear interpolation
+		n := len(items)
+		pos := a.Frac * float64(n-1)
+		lo, hi := int(math.Floor(pos)), int(math.Ceil(pos))
+		x, y := items[lo][0].AsFloat(), items[hi][0].AsFloat()
+		return types.FloatValue(x + (y-x)*(pos-float64(lo)))
+	}
+}

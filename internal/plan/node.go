@@ -72,6 +72,12 @@ type AggCall struct {
 	T        types.Type `json:"t"`    // final type
 	InT      types.Type `json:"in_t"` // argument type
 	Distinct bool       `json:"distinct,omitempty"`
+	// Collecting aggregates (LISTAGG, MEDIAN, PERCENTILE_CONT/DISC) keep
+	// every input value with its WITHIN GROUP order keys.
+	Order []SortKey `json:"order,omitempty"`
+	Delim string    `json:"delim,omitempty"`
+	Frac  float64   `json:"frac,omitempty"`
+	Dedup bool      `json:"dedup,omitempty"` // LISTAGG(DISTINCT ...)
 }
 
 // WinCall is one window function evaluated by a Window node.
@@ -92,6 +98,9 @@ type WinCall struct {
 
 // StateTypes returns the partial-state column types of an aggregate.
 func (a AggCall) StateTypes() []types.Type {
+	if a.IsCollect() {
+		return []types.Type{types.String} // encoded item list
+	}
 	if a.Distinct {
 		// one distinct value per state row (compiled kernels' output)
 		return []types.Type{a.InT}

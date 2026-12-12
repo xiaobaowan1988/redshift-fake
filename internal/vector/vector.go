@@ -52,13 +52,13 @@ func (v *Vector) Value(i int) types.Value {
 	if v.IsNull(i) {
 		return types.NullValue(v.Type)
 	}
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Int64, types.Bool:
 		return types.Value{Type: v.Type, I: v.I64[i]}
 	case types.Float64:
 		return types.FloatValue(v.F64[i])
 	default:
-		return types.StringValue(string(v.StrBytes(i)))
+		return types.Value{Type: v.Type, S: string(v.StrBytes(i))}
 	}
 }
 
@@ -72,7 +72,7 @@ func (v *Vector) Window(start, n int) *Vector {
 		}
 		w.Nulls = v.Nulls[start/8 : (start+n+7)/8]
 	}
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Int64, types.Bool:
 		w.I64 = v.I64[start : start+n]
 	case types.Float64:
@@ -108,7 +108,7 @@ func (v *Vector) Gather(idx []int32) *Vector {
 		}
 		out.Nulls = nb
 	}
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Int64, types.Bool:
 		out.I64 = make([]int64, n)
 		src := v.I64
@@ -168,7 +168,7 @@ func (v *Vector) Hash(h []uint64, first bool) {
 			k = types.HashNull
 		case v.Type == types.Float64:
 			k = types.HashFloat(v.F64[i])
-		case v.Type == types.String:
+		case v.Type.Phys() == types.String:
 			k = types.HashBytes(v.StrBytes(i))
 		default:
 			k = types.HashInt(v.I64[i])
@@ -199,7 +199,7 @@ func (v *Vector) AppendKey(b []byte, i int) []byte {
 		return append(b, 0)
 	}
 	b = append(b, 1)
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Float64:
 		f := v.F64[i]
 		if f == 0 {
@@ -223,7 +223,7 @@ func EqualAt(v *Vector, i int, w *Vector, j int) bool {
 	if v.IsNull(i) || w.IsNull(j) {
 		return false
 	}
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Float64:
 		return v.F64[i] == w.F64[j]
 	case types.String:
@@ -244,7 +244,7 @@ func CompareAt(v *Vector, i int, w *Vector, j int) int {
 	case nj:
 		return 1
 	}
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Float64:
 		return types.CmpFloat(v.F64[i], w.F64[j])
 	case types.String:
@@ -266,7 +266,7 @@ type Builder struct {
 // NewBuilder returns a builder for type t with capacity hint n.
 func NewBuilder(t types.Type, n int) *Builder {
 	b := &Builder{v: Vector{Type: t}}
-	switch t {
+	switch t.Phys() {
 	case types.Int64, types.Bool:
 		b.v.I64 = make([]int64, 0, n)
 	case types.Float64:
@@ -285,7 +285,7 @@ func (b *Builder) Len() int { return b.v.Len }
 func (b *Builder) Append(val types.Value) {
 	b.nulls = append(b.nulls, val.Null)
 	b.any = b.any || val.Null
-	switch b.v.Type {
+	switch b.v.Type.Phys() {
 	case types.Int64, types.Bool:
 		b.v.I64 = append(b.v.I64, val.I)
 	case types.Float64:
@@ -308,7 +308,7 @@ func (b *Builder) AppendFrom(v *Vector, i int) {
 	null := v.IsNull(i)
 	b.nulls = append(b.nulls, null)
 	b.any = b.any || null
-	switch b.v.Type {
+	switch b.v.Type.Phys() {
 	case types.Int64, types.Bool:
 		b.v.I64 = append(b.v.I64, v.I64[i])
 	case types.Float64:

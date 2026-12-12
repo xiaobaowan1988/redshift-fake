@@ -297,7 +297,7 @@ func (g *gen) emit(format string, args ...any) {
 }
 
 func lit(v types.Value) (string, error) {
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Int64, types.Bool:
 		return fmt.Sprintf("((int64_t)%dLL)", v.I), nil
 	case types.Float64:
@@ -521,7 +521,7 @@ func (g *gen) expr(e *expr.Expr) (val, error) {
 
 // hashOf generates the engine's (Go-compatible) hash of a non-NULL value.
 func hashOf(x val) string {
-	switch x.t {
+	switch x.t.Phys() {
 	case types.Float64:
 		return "rsf_hfloat(" + x.v + ")"
 	case types.String:
@@ -570,6 +570,16 @@ func Generate(agg *plan.Node) (*Generated, error) {
 	for _, e := range agg.Groups {
 		if !supported(e.T) {
 			return nil, fmt.Errorf("GROUP BY key type %s", e.T)
+		}
+	}
+	for _, a := range agg.Aggs {
+		switch a.Func {
+		case "count", "sum", "avg", "min", "max":
+		default:
+			return nil, fmt.Errorf("aggregate %s", a.Func)
+		}
+		if a.Arg != nil && !supported(a.Arg.T) {
+			return nil, fmt.Errorf("aggregate argument type %s", a.Arg.T)
 		}
 	}
 	chain, scan, err := Chain(agg)
@@ -669,7 +679,7 @@ func Generate(agg *plan.Node) (*Generated, error) {
 			return nil, err
 		}
 		out.GroupT = append(out.GroupT, e.T)
-		switch e.T {
+		switch e.T.Phys() {
 		case types.String:
 			g.emit("k[%d] = %s ? 0 : %s; kp[%d] = %s; kn[%d] = %s;", i, x.n, x.l, i, x.v, i, x.n)
 			kstr = append(kstr, "1")
@@ -700,7 +710,7 @@ func Generate(agg *plan.Node) (*Generated, error) {
 		}
 		t := a.Arg.T
 		if a.Distinct {
-			switch t {
+			switch t.Phys() {
 			case types.String:
 				g.emit("if (!%s) rsf_dadd(res, g, %d, %s, %s);", x.n, j, x.l, x.v)
 			case types.Float64:
@@ -998,7 +1008,7 @@ func (m *cmem) cols(vs []*vector.Vector) *C.rsf_col {
 			continue
 		}
 		var data, bytes unsafe.Pointer
-		switch v.Type {
+		switch v.Type.Phys() {
 		case types.Float64:
 			if len(v.F64) > 0 {
 				data = unsafe.Pointer(&v.F64[0])

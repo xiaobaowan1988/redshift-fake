@@ -330,7 +330,7 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 			continue
 		}
 		cnt[i+1]++
-		switch a.Type {
+		switch a.Type.Phys() {
 		case types.Float64:
 			sumF[i+1] += a.F64[r]
 		case types.Int64:

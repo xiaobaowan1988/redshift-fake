@@ -32,7 +32,7 @@ func EncodeBatch(dst []byte, b *Batch) []byte {
 		} else {
 			dst = append(dst, 0)
 		}
-		switch v.Type {
+		switch v.Type.Phys() {
 		case types.Int64, types.Bool:
 			for _, x := range v.I64[:v.Len] {
 				dst = binary.LittleEndian.AppendUint64(dst, uint64(x))
@@ -70,7 +70,7 @@ func DecodeBatch(buf []byte) (*Batch, error) {
 		if d.u8() == 1 {
 			v.Nulls = d.take((n + 7) / 8)
 		}
-		switch v.Type {
+		switch v.Type.Phys() {
 		case types.Int64, types.Bool:
 			raw := d.take(8 * n)
 			if d.err == nil {

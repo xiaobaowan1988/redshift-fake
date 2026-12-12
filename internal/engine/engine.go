@@ -368,7 +368,7 @@ func (s *Session) query(ctx context.Context, sel *sql.Select, explainOnly bool) 
 			sel, qi.MVRewrite = rw, name
 		}
 	}
-	cacheable := s.Settings.ResultCache && !explainOnly && (s.tx == nil || len(s.tx.tables) == 0)
+	cacheable := s.Settings.ResultCache && !explainOnly && (s.tx == nil || len(s.tx.tables) == 0) && !volatileSQL(sel.Text)
 	var key string
 	if cacheable {
 		if key, err = cacheKey(ctx, res, sel); err == nil {
@@ -401,6 +401,18 @@ func (s *Session) query(ctx context.Context, sel *sql.Select, explainOnly bool) 
 	}
 	qi.Error = lastErr.Error()
 	return nil, qi, lastErr
+}
+
+// volatileSQL reports whether a query calls a function whose result
+// changes between executions (its result must not be cached).
+func volatileSQL(text string) bool {
+	t := strings.ToLower(text)
+	for _, f := range []string{"getdate", "sysdate", "now(", "current_date", "current_timestamp", "localtimestamp", "random(", "timeofday"} {
+		if strings.Contains(t, f) {
+			return true
+		}
+	}
+	return false
 }
 
 // isWorkerFailure is overridden by the cluster runner to recognize

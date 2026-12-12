@@ -154,7 +154,7 @@ func (b *builder) domainLimit(root *Node, keys []SortKey, limit, offset int) *No
 // nullSafe turns a join key into a pair that matches NULL with NULL.
 func nullSafe(e *expr.Expr) []*expr.Expr {
 	var zero types.Value
-	switch e.T {
+	switch e.T.Phys() {
 	case types.Float64:
 		zero = types.FloatValue(0)
 	case types.String:

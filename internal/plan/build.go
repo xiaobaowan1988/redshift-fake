@@ -579,6 +579,11 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 			if err := check(a.Arg); err != nil {
 				return nil, err
 			}
+			for _, k := range a.Order {
+				if err := check(k.Expr); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	// A correlated aggregate without GROUP BY yields one row even when no
@@ -939,6 +944,14 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		return nil, fmt.Errorf("aggregate function %s is not allowed here", n.Name)
 	}
 	switch n.Kind {
+	case sql.NBin:
+		if isIntervalLit(n.Args[0]) || isIntervalLit(n.Args[1]) {
+			return b.bindIntervalArith(n, post)
+		}
+	case sql.NCast:
+		if n.TypeName == "interval" {
+			return nil, fmt.Errorf("INTERVAL values are only supported added to or subtracted from a date or timestamp")
+		}
 	case sql.NSubquery:
 		return b.scalarSubquery(n.Sub, post)
 	case sql.NExists:
@@ -963,6 +976,11 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	case sql.NCol:
 		id, err := b.lookup(n.Table, n.Name, true)
 		if err != nil {
+			if (n.Table != "" || strings.Contains(n.Name, ".")) && !isCorrErr(err) {
+				if e := b.superPath(n); e != nil {
+					return e, nil
+				}
+			}
 			return nil, err
 		}
 		return b.col(id), nil
@@ -994,6 +1012,12 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		}
 		if strings.HasPrefix(n.Name, "__") {
 			return nil, fmt.Errorf("unknown function %s", n.Name)
+		}
+		if a, ok := expr.FuncAlias[n.Name]; ok {
+			n.Name = a
+		}
+		if n.Name == "rsf_nav" && len(args) > 0 && args[0].T != types.Super {
+			args[0] = expr.Cast(args[0], types.Super)
 		}
 		t, err := expr.FuncType(n.Name, args)
 		if err != nil {
@@ -1031,6 +1055,9 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	case sql.NCast:
 		t, err := types.ParseType(n.TypeName)
 		if err != nil {
+			return nil, err
+		}
+		if err := expr.CheckConstCast(args[0], t); err != nil {
 			return nil, err
 		}
 		return expr.Cast(args[0], t), nil
@@ -1113,6 +1140,10 @@ func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
 		}
 		call.T = types.Int64
 		call.Distinct = false
+	} else if CollectFuncs[n.Name] {
+		if err := b.collectAgg(n, &call); err != nil {
+			return nil, err
+		}
 	} else {
 		if len(n.Args) != 1 {
 			return nil, fmt.Errorf("%s expects one argument", n.Name)
@@ -1126,6 +1157,9 @@ func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
 		arg, err := b.bind(n.Args[0], nil)
 		if err != nil {
 			return nil, err
+		}
+		if arg.T == types.Super && (n.Name == "sum" || n.Name == "avg") {
+			arg = expr.Cast(arg, types.Float64)
 		}
 		call.Arg, call.InT = arg, arg.T
 		switch n.Name {
@@ -1152,6 +1186,9 @@ func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
 	}
 	if call.Distinct {
 		key += ":distinct"
+	}
+	if call.IsCollect() {
+		key += collectKey(call)
 	}
 	i, ok := b.aggKey[key]
 	if !ok {

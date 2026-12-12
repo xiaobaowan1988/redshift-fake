@@ -200,7 +200,7 @@ func binVecConst(op Op, t types.Type, l *vector.Vector, c types.Value, constLeft
 	if op.IsCompare() {
 		out.Type = types.Bool
 		out.I64 = make([]int64, n)
-		switch l.Type {
+		switch l.Type.Phys() {
 		case types.Float64:
 			x := c.AsFloat()
 			for i, v := range l.F64[:n] {
@@ -369,7 +369,11 @@ func castVec(v *vector.Vector, t types.Type) *vector.Vector {
 	}
 	b := vector.NewBuilder(t, n)
 	for i := 0; i < n; i++ {
-		b.Append(castOrNull(v.Value(i), t))
+		c, err := types.Cast(v.Value(i), t)
+		if err != nil {
+			panic(RuntimeError(err.Error()))
+		}
+		b.Append(c)
 	}
 	return b.Build()
 }
@@ -483,7 +487,7 @@ func cmpSel(v *vector.Vector, op Op, x types.Value, sel []int32, n int) []int32 
 		out = sel[:len(sel)] // in place: writes never overtake reads
 	}
 	k := 0
-	switch v.Type {
+	switch v.Type.Phys() {
 	case types.Int64, types.Bool:
 		k = cmpKernel(v.I64, sel, op, x.I, out)
 	case types.Float64:

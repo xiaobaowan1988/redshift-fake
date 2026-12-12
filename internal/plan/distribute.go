@@ -462,8 +462,21 @@ func finalizeNode(n *Node) error {
 			aggs[i] = a
 			if n.AggMode == AggFinal || n.AggMode == AggMerge {
 				aggs[i].Arg = nil
+				if len(a.Order) > 0 {
+					// only the directions are needed to finish
+					aggs[i].Order = make([]SortKey, len(a.Order))
+					for k, o := range a.Order {
+						aggs[i].Order[k] = SortKey{Desc: o.Desc, NullsFirst: o.NullsFirst}
+					}
+				}
 			} else {
 				aggs[i].Arg = remap(a.Arg, m, &err)
+				if len(a.Order) > 0 {
+					aggs[i].Order = make([]SortKey, len(a.Order))
+					for k, o := range a.Order {
+						aggs[i].Order[k] = SortKey{Expr: remap(o.Expr, m, &err), Desc: o.Desc, NullsFirst: o.NullsFirst}
+					}
+				}
 			}
 		}
 		n.Aggs = aggs

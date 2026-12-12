@@ -21,7 +21,28 @@ const (
 	Float64
 	String
 	Bool // stored as int64 0/1
+	// Date is days since 1970-01-01, Timestamp microseconds since the
+	// epoch (UTC); both are stored like Int64. Super is a semi-structured
+	// value stored as its JSON text, like String.
+	Date
+	Timestamp
+	Super
 )
+
+// Phys returns the physical representation of t: Date and Timestamp are
+// Int64, Super is String.
+func (t Type) Phys() Type {
+	switch t {
+	case Date, Timestamp:
+		return Int64
+	case Super:
+		return String
+	}
+	return t
+}
+
+// IsTemporal reports whether t is Date or Timestamp.
+func (t Type) IsTemporal() bool { return t == Date || t == Timestamp }
 
 func (t Type) String() string {
 	switch t {
@@ -33,6 +54,33 @@ func (t Type) String() string {
 		return "string"
 	case Bool:
 		return "bool"
+	case Date:
+		return "date"
+	case Timestamp:
+		return "timestamp"
+	case Super:
+		return "super"
+	}
+	return "unknown"
+}
+
+// SQLName is the PostgreSQL/Redshift name of t.
+func (t Type) SQLName() string {
+	switch t {
+	case Int64:
+		return "bigint"
+	case Float64:
+		return "double precision"
+	case String:
+		return "character varying"
+	case Bool:
+		return "boolean"
+	case Date:
+		return "date"
+	case Timestamp:
+		return "timestamp without time zone"
+	case Super:
+		return "super"
 	}
 	return "unknown"
 }
@@ -51,6 +99,12 @@ func ParseType(s string) (Type, error) {
 		return String, nil
 	case "bool", "boolean":
 		return Bool, nil
+	case "date":
+		return Date, nil
+	case "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone", "datetime":
+		return Timestamp, nil
+	case "super", "json", "jsonb":
+		return Super, nil
 	}
 	return Unknown, fmt.Errorf("unknown type %q", s)
 }
@@ -89,6 +143,11 @@ func NullValue(t Type) Value     { return Value{Type: t, Null: true} }
 func IntValue(i int64) Value     { return Value{Type: Int64, I: i} }
 func FloatValue(f float64) Value { return Value{Type: Float64, F: f} }
 func StringValue(s string) Value { return Value{Type: String, S: s} }
+func DateValue(d int64) Value    { return Value{Type: Date, I: d} }
+func TimestampValue(us int64) Value {
+	return Value{Type: Timestamp, I: us}
+}
+func SuperValue(js string) Value { return Value{Type: Super, S: js} }
 func BoolValue(b bool) Value {
 	if b {
 		return Value{Type: Bool, I: 1}
@@ -116,13 +175,17 @@ func (v Value) String() string {
 		return strconv.FormatInt(v.I, 10)
 	case Float64:
 		return strconv.FormatFloat(v.F, 'f', -1, 64)
-	case String:
+	case String, Super:
 		return v.S
 	case Bool:
 		if v.I != 0 {
 			return "true"
 		}
 		return "false"
+	case Date:
+		return FormatDate(v.I)
+	case Timestamp:
+		return FormatTimestamp(v.I)
 	}
 	return "?"
 }
@@ -132,8 +195,11 @@ func (v Value) SQL() string {
 	if v.Null {
 		return "NULL"
 	}
-	if v.Type == String {
+	switch v.Type {
+	case String:
 		return "'" + strings.ReplaceAll(v.S, "'", "''") + "'"
+	case Date, Timestamp, Super:
+		return v.Type.String() + " '" + strings.ReplaceAll(v.String(), "'", "''") + "'"
 	}
 	if v.Type == Float64 && v.F == math.Trunc(v.F) && math.Abs(v.F) < 1e15 {
 		return strconv.FormatFloat(v.F, 'f', 1, 64)
@@ -166,6 +232,20 @@ func ParseValue(t Type, s string) (Value, error) {
 			return BoolValue(false), nil
 		}
 		return Value{}, fmt.Errorf("bad boolean %q", s)
+	case Date:
+		d, err := ParseDate(s)
+		if err != nil {
+			return Value{}, err
+		}
+		return DateValue(d), nil
+	case Timestamp:
+		us, err := ParseTimestamp(s)
+		if err != nil {
+			return Value{}, err
+		}
+		return TimestampValue(us), nil
+	case Super:
+		return SuperValue(s), nil
 	}
 	return Value{}, fmt.Errorf("cannot parse type %v", t)
 }
@@ -177,6 +257,10 @@ func Cast(v Value, t Type) (Value, error) {
 	}
 	if v.Null {
 		return NullValue(t), nil
+	}
+	if v.Type == Super && t != Super {
+		// a scalar SUPER value converts through its JSON scalar
+		return CastSuper(v, t)
 	}
 	switch t {
 	case Float64:
@@ -196,6 +280,16 @@ func Cast(v Value, t Type) (Value, error) {
 		if v.Type == Int64 {
 			return BoolValue(v.I != 0), nil
 		}
+	case Date:
+		if v.Type == Timestamp {
+			return DateValue(floorDiv(v.I, MicrosPerDay)), nil
+		}
+	case Timestamp:
+		if v.Type == Date {
+			return TimestampValue(v.I * MicrosPerDay), nil
+		}
+	case Super:
+		return SuperValue(SuperText(v)), nil
 	}
 	if v.Type == String {
 		return ParseValue(t, v.S)
@@ -216,7 +310,7 @@ func Compare(a, b Value) int {
 			return 1
 		}
 	}
-	if a.Type == String || b.Type == String {
+	if a.Type.Phys() == String || b.Type.Phys() == String {
 		return strings.Compare(a.S, b.S)
 	}
 	if a.Type == Float64 || b.Type == Float64 {
@@ -309,7 +403,7 @@ func HashValue(v Value) uint64 {
 	if v.Null {
 		return HashNull
 	}
-	switch v.Type {
+	switch v.Type.Phys() {
 	case Float64:
 		return HashFloat(v.F)
 	case String:
@@ -331,7 +425,7 @@ func AppendKey(b []byte, v Value) []byte {
 		return append(b, 0)
 	}
 	b = append(b, 1)
-	switch v.Type {
+	switch v.Type.Phys() {
 	case Float64:
 		f := v.F
 		if f == 0 {

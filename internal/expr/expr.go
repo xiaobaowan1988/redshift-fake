@@ -239,6 +239,17 @@ func Cast(e *Expr, t types.Type) *Expr {
 	return &Expr{Kind: KCast, T: t, Args: []*Expr{e}}
 }
 
+// CheckConstCast reports an error when a constant cannot be cast to t
+// (invalid input is an error, not NULL).
+func CheckConstCast(e *Expr, t types.Type) error {
+	if e.Kind == KConst {
+		if _, err := types.Cast(e.Val, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CommonType returns the type two operands are coerced to.
 func CommonType(a, b types.Type) (types.Type, error) {
 	switch {
@@ -252,8 +263,49 @@ func CommonType(a, b types.Type) (types.Type, error) {
 		return types.Float64, nil
 	case (a == types.Bool && b == types.Int64) || (a == types.Int64 && b == types.Bool):
 		return types.Int64, nil
+	case a.IsTemporal() && b.IsTemporal():
+		return types.Timestamp, nil
+	case a.IsTemporal() && b == types.String:
+		return a, nil
+	case b.IsTemporal() && a == types.String:
+		return b, nil
+	case a == types.Super && b == types.String, a == types.String && b == types.Super:
+		return types.Super, nil
 	}
 	return types.Unknown, fmt.Errorf("type mismatch: %v vs %v", a, b)
+}
+
+// CompareType returns the type two comparison operands are coerced to.
+// Beyond CommonType it applies Redshift's implicit casts: a string
+// compared with a number is cast to the number's type, and a SUPER value
+// is compared as the other operand's type.
+func CompareType(a, b types.Type) (types.Type, error) {
+	if t, err := CommonType(a, b); err == nil {
+		if t == types.Super {
+			return types.String, nil
+		}
+		return t, nil
+	}
+	switch {
+	case a == types.String && (b.IsNumeric() || b == types.Bool):
+		return b, nil
+	case b == types.String && (a.IsNumeric() || a == types.Bool):
+		return a, nil
+	case a == types.Super:
+		return b, nil
+	case b == types.Super:
+		return a, nil
+	}
+	return types.Unknown, fmt.Errorf("operator does not exist: %s = %s", a.SQLName(), b.SQLName())
+}
+
+// CompareSuper reports whether comparing a SUPER operand with another
+// type (it is compared through its scalar value).
+func superScalarCast(e *Expr, t types.Type) *Expr {
+	if e.T == types.Super && t != types.Super {
+		return &Expr{Kind: KCast, T: t, Args: []*Expr{e}}
+	}
+	return Cast(e, t)
 }
 
 // NewBin builds a typed binary expression, inserting casts.
@@ -265,15 +317,23 @@ func NewBin(op Op, l, r *Expr) (*Expr, error) {
 		}
 		return &Expr{Kind: KBin, Op: op, T: types.Bool, Args: []*Expr{Cast(l, types.Bool), Cast(r, types.Bool)}}, nil
 	case op.IsCompare():
-		ct, err := CommonType(l.T, r.T)
+		ct, err := CompareType(l.T, r.T)
 		if err != nil {
 			return nil, err
 		}
 		if ct == types.Unknown {
 			ct = types.Int64
 		}
-		return &Expr{Kind: KBin, Op: op, T: types.Bool, Args: []*Expr{Cast(l, ct), Cast(r, ct)}}, nil
+		return &Expr{Kind: KBin, Op: op, T: types.Bool, Args: []*Expr{superScalarCast(l, ct), superScalarCast(r, ct)}}, nil
+	case (op == Add || op == Sub) && (l.T.IsTemporal() || r.T.IsTemporal()):
+		return temporalArith(op, l, r)
 	default:
+		if l.T == types.Super {
+			l = superScalarCast(l, types.Float64)
+		}
+		if r.T == types.Super {
+			r = superScalarCast(r, types.Float64)
+		}
 		if !(l.T.IsNumeric() || l.T == types.Unknown) || !(r.T.IsNumeric() || r.T == types.Unknown) {
 			return nil, fmt.Errorf("operator %s requires numeric operands", op)
 		}
@@ -300,7 +360,7 @@ func (e *Expr) Eval(row []types.Value) types.Value {
 	case KCast:
 		v, err := types.Cast(e.Args[0].Eval(row), e.T)
 		if err != nil {
-			return types.NullValue(e.T)
+			panic(RuntimeError(err.Error()))
 		}
 		return v
 	case KBin:
@@ -467,6 +527,18 @@ func FuncType(name string, args []*Expr) (types.Type, error) {
 		}
 		return nil
 	}
+	if a, ok := FuncAlias[name]; ok {
+		name = a
+	}
+	if d, ok := funcs[name]; ok {
+		if len(args) < d.min || (d.max >= 0 && len(args) > d.max) {
+			if d.min == d.max {
+				return 0, fmt.Errorf("function %s expects %d arguments", name, d.min)
+			}
+			return 0, fmt.Errorf("wrong number of arguments to function %s", name)
+		}
+		return d.typ(args)
+	}
 	switch name {
 	case "abs":
 		if err := need(1); err != nil {
@@ -481,9 +553,14 @@ func FuncType(name string, args []*Expr) (types.Type, error) {
 			return 0, fmt.Errorf("bad arguments to %s", name)
 		}
 		return types.Float64, nil
-	case "lower", "upper", "trim":
+	case "lower", "upper":
 		if err := need(1); err != nil {
 			return 0, err
+		}
+		return types.String, nil
+	case "trim":
+		if len(args) != 1 && len(args) != 2 {
+			return 0, fmt.Errorf("trim expects 1 or 2 arguments")
 		}
 		return types.String, nil
 	case "length":
@@ -574,6 +651,16 @@ func LikeToRegexp(p string) string {
 func (e *Expr) likeRegexp() *regexp.Regexp { return cachedRegexp(LikeToRegexp(e.Val.S)) }
 
 func (e *Expr) callFunc(a []types.Value) types.Value {
+	if d, ok := funcs[e.Name]; ok {
+		if !d.nullOK {
+			for _, v := range a {
+				if v.Null {
+					return types.NullValue(e.T)
+				}
+			}
+		}
+		return d.eval(e, a)
+	}
 	if e.Name == "__single" {
 		if !a[0].Null && a[0].I > 1 {
 			panic(RuntimeError("more than one row returned by a subquery used as an expression"))
@@ -634,9 +721,13 @@ func (e *Expr) callFunc(a []types.Value) types.Value {
 	case "upper":
 		return types.StringValue(strings.ToUpper(a[0].String()))
 	case "trim":
-		return types.StringValue(strings.TrimSpace(a[0].String()))
+		if len(a) == 2 {
+			return types.StringValue(strings.Trim(a[0].String(), a[1].String()))
+		}
+		return types.StringValue(strings.Trim(a[0].String(), " "))
 	case "length":
-		return types.IntValue(int64(len([]rune(a[0].String()))))
+		// Redshift LEN ignores trailing blanks
+		return types.IntValue(int64(len([]rune(strings.TrimRight(a[0].String(), " ")))))
 	case "substr", "substring":
 		r := []rune(a[0].String())
 		start := int(a[1].AsFloat()) - 1
@@ -653,4 +744,28 @@ func (e *Expr) callFunc(a []types.Value) types.Value {
 		return types.BoolValue(cachedRegexp(a[1].S).MatchString(a[0].String()))
 	}
 	return types.NullValue(e.T)
+}
+
+// temporalArith types date/timestamp addition and subtraction:
+// date ± integer days, date - date (days), timestamp - timestamp
+// (an interval, rendered as text).
+func temporalArith(op Op, l, r *Expr) (*Expr, error) {
+	fn := func(name string, t types.Type, args ...*Expr) (*Expr, error) {
+		return &Expr{Kind: KFunc, Name: name, T: t, Args: args}, nil
+	}
+	isInt := func(t types.Type) bool { return t == types.Int64 || t == types.Unknown }
+	switch {
+	case l.T == types.Date && isInt(r.T):
+		if op == Sub {
+			r = &Expr{Kind: KUnary, Op: Neg, T: types.Int64, Args: []*Expr{Cast(r, types.Int64)}}
+		}
+		return fn("rsf_date_add_days", types.Date, l, Cast(r, types.Int64))
+	case op == Add && isInt(l.T) && r.T == types.Date:
+		return fn("rsf_date_add_days", types.Date, r, Cast(l, types.Int64))
+	case op == Sub && l.T == types.Date && r.T == types.Date:
+		return fn("rsf_date_diff_days", types.Int64, l, r)
+	case op == Sub && l.T.IsTemporal() && (r.T.IsTemporal() || r.T == types.String):
+		return fn("rsf_ts_diff", types.String, l, Cast(r, types.Timestamp))
+	}
+	return nil, fmt.Errorf("operator %s is not defined for %s and %s (use DATEADD or an INTERVAL)", op, l.T.SQLName(), r.T.SQLName())
 }

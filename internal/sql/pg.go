@@ -1091,6 +1091,15 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 			return fn("current_schema"), nil
 		}
 		return nil, errUnsupported(x.SqlvalueFunction.Op.String())
+	case *pg.Node_JsonSerializeExpr:
+		if x.JsonSerializeExpr.Expr == nil {
+			return nil, errUnsupported("JSON_SERIALIZE")
+		}
+		a, err := t.expr(x.JsonSerializeExpr.Expr.RawExpr)
+		if err != nil {
+			return nil, err
+		}
+		return fn("json_serialize", a), nil
 	case *pg.Node_SubLink:
 		return t.subLink(x.SubLink)
 	case *pg.Node_AIndirection:
@@ -1284,6 +1293,9 @@ func (t *translator) funcCall(f *pg.FuncCall) (*Node, error) {
 		name = m
 	}
 	nd := &Node{Kind: NFunc, Name: name, Star: f.AggStar, Distinct: f.AggDistinct}
+	if name == listaggDistinctMarker {
+		nd.Name, nd.Distinct = "listagg", true
+	}
 	if name == approxCountMarker {
 		nd.Name = "count"
 		if !f.AggDistinct {
@@ -1342,6 +1354,75 @@ func (t *translator) funcCall(f *pg.FuncCall) (*Node, error) {
 			return nil, err
 		}
 		nd.Over = w
+	}
+	return rewriteFunc(nd)
+}
+
+// rewriteFunc expresses Redshift functions in terms of the engine's
+// built-ins: NVL2 and DECODE become CASE, the variance family and
+// BOOL_AND / BOOL_OR become SUM / COUNT / MIN / MAX arithmetic.
+func rewriteFunc(nd *Node) (*Node, error) {
+	agg := func(name string, distinct bool, arg *Node) *Node {
+		return &Node{Kind: NFunc, Name: name, Distinct: distinct, Args: []*Node{arg}, Over: nd.Over}
+	}
+	isNull := func(n *Node) *Node { return &Node{Kind: NUnary, Op: "IS NULL", Args: []*Node{n}} }
+	switch nd.Name {
+	case "nvl2":
+		if len(nd.Args) != 3 {
+			return nil, fmt.Errorf("NVL2 expects 3 arguments")
+		}
+		return caseWhen(&Node{Kind: NUnary, Op: "IS NOT NULL", Args: []*Node{nd.Args[0]}}, nd.Args[1], nd.Args[2]), nil
+	case "decode":
+		if len(nd.Args) < 3 {
+			return nil, fmt.Errorf("DECODE expects at least 3 arguments")
+		}
+		e := nd.Args[0]
+		c := &Node{Kind: NCase}
+		rest := nd.Args[1:]
+		for len(rest) >= 2 {
+			match := bin("OR", bin("=", e, rest[0]), bin("AND", isNull(e), isNull(rest[0])))
+			c.Args = append(c.Args, match, rest[1])
+			rest = rest[2:]
+		}
+		if len(rest) == 1 {
+			c.Args, c.HasElse = append(c.Args, rest[0]), true
+		}
+		return c, nil
+	case "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop":
+		if len(nd.Args) != 1 || nd.Star {
+			return nil, fmt.Errorf("%s expects one argument", strings.ToUpper(nd.Name))
+		}
+		if nd.Distinct {
+			return nil, errUnsupported(strings.ToUpper(nd.Name) + "(DISTINCT ...)")
+		}
+		x := &Node{Kind: NCast, TypeName: "double", Args: []*Node{nd.Args[0]}}
+		n, s, q := agg("count", false, x), agg("sum", false, x), agg("sum", false, bin("*", x, x))
+		pop := strings.HasSuffix(nd.Name, "_pop")
+		den, minN := bin("-", n, lit(types.IntValue(1))), int64(1)
+		if pop {
+			den, minN = n, 0
+		}
+		v := bin("/", bin("-", q, bin("/", bin("*", s, s), n)), den)
+		v = fn("greatest", v, lit(types.FloatValue(0)))
+		if strings.HasPrefix(nd.Name, "stddev") {
+			v = fn("sqrt", v)
+		}
+		return caseWhen(bin(">", n, lit(types.IntValue(minN))), v, lit(types.NullValue(types.Unknown))), nil
+	case "bool_and", "bool_or":
+		if len(nd.Args) != 1 {
+			return nil, fmt.Errorf("%s expects one argument", strings.ToUpper(nd.Name))
+		}
+		a := nd.Args[0]
+		as01 := &Node{Kind: NCase, Args: []*Node{a, lit(types.IntValue(1)), not(a), lit(types.IntValue(0))}}
+		m := "min"
+		if nd.Name == "bool_or" {
+			m = "max"
+		}
+		return bin("=", agg(m, false, as01), lit(types.IntValue(1))), nil
+	case "median":
+		if nd.Over != nil {
+			return nil, errUnsupported("MEDIAN as a window function")
+		}
 	}
 	return nd, nil
 }
