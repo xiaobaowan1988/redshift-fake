@@ -386,24 +386,26 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 			if strings.HasPrefix(n.Name, "#") {
 				return &c, nil
 			}
+			name := n.Name
 			if n.Table != "" {
 				c.Name, c.Table = n.Table+"."+n.Name, ""
-				if m.Schema.Index(c.Name) < 0 {
-					return nil, fmt.Errorf("column %s does not exist", n)
+				if m.Schema.Index(c.Name) >= 0 {
+					return &c, nil
 				}
-				return &c, nil
+				// a.b may be field b of struct column a
+				name = n.Table + "." + n.Name
 			}
 			found := ""
 			for _, r := range rels {
-				if r.t.Schema.Index(n.Name) >= 0 {
+				if r.t.Schema.Index(name) >= 0 {
 					if found != "" {
-						return nil, fmt.Errorf("column reference %q is ambiguous", n.Name)
+						return nil, fmt.Errorf("column reference %q is ambiguous", name)
 					}
-					found = r.alias + "." + n.Name
+					found = r.alias + "." + name
 				}
 			}
 			if found == "" {
-				return nil, fmt.Errorf("column %q does not exist", n.Name)
+				return nil, fmt.Errorf("column %q does not exist", n)
 			}
 			c.Name = found
 			return &c, nil

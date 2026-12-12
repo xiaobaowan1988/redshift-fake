@@ -376,3 +376,82 @@ func TestIcebergDeletesAndEvolution(t *testing.T) {
 	f.exec(`ANALYZE evo`)
 	f.check(`SELECT count(*) FROM evo e JOIN customers ON e.ev_cust = c_id`)
 }
+
+// TestNestedExternalColumns reads struct fields of Parquet and Avro files
+// as flattened dotted columns.
+func TestNestedExternalColumns(t *testing.T) {
+	f := newFixture(t, 2)
+	rng := rand.New(rand.NewSource(5))
+	schema := types.Schema{Cols: []types.Column{
+		{Name: "id", Type: types.Int64},
+		{Name: "addr.city", Type: types.String},
+		{Name: "addr.geo.lat", Type: types.Float64},
+		{Name: "addr.geo.lon", Type: types.Float64},
+		{Name: "cust", Type: types.Int64},
+	}}
+	cities := []string{"oslo", "lima", "pune", "kyiv"}
+	var all [][]types.Value
+	for part := 0; part < 3; part++ {
+		var rows [][]types.Value
+		for i := 0; i < 2000; i++ {
+			city := types.StringValue(cities[rng.Intn(len(cities))])
+			if i%13 == 0 {
+				city = types.NullValue(types.String)
+			}
+			rows = append(rows, []types.Value{types.IntValue(int64(part*2000 + i)), city,
+				types.FloatValue(float64(rng.Intn(18000))/100 - 90), types.FloatValue(float64(rng.Intn(36000))/100 - 180),
+				types.IntValue(int64(rng.Intn(500)))})
+		}
+		all = append(all, rows...)
+		key := fmt.Sprintf("lake/nested/p%d.parquet", part)
+		var buf bytes.Buffer
+		if err := format.WriteParquet(&buf, &schema, rows, 500); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.PutBytes(f.l.Objects, key, buf.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.exec(`CREATE EXTERNAL TABLE places (id BIGINT, addr STRUCT<city: VARCHAR, geo: STRUCT<lat: DOUBLE, lon DOUBLE>>, cust BIGINT) STORED AS PARQUET LOCATION 'lake/nested/'`)
+	f.tables["places"] = &rowstore.Table{Schema: schema, Rows: all}
+	for _, q := range []string{
+		`SELECT addr.city, count(*), avg(addr.geo.lat) FROM places GROUP BY addr.city`,
+		`SELECT p.id, p.addr.city, p.addr.geo.lon FROM places p WHERE p.addr.geo.lat > 85 ORDER BY p.id`,
+		`SELECT count(*) FROM places WHERE addr.city IS NULL`,
+		`SELECT c_region, count(*) FROM places JOIN customers ON cust = c_id WHERE addr.city = 'lima' GROUP BY c_region`,
+		`SELECT * FROM places WHERE id % 500 = 7 ORDER BY id`,
+	} {
+		f.check(q)
+	}
+	// Avro data files with nested records (Iceberg-style).
+	avroSchema := `{"type":"record","name":"row","fields":[{"name":"id","type":"long"},
+		{"name":"addr","type":["null",{"type":"record","name":"addr","fields":[{"name":"city","type":["null","string"]},
+		{"name":"geo","type":{"type":"record","name":"geo","fields":[{"name":"lat","type":"double"},{"name":"lon","type":"double"}]}}]}]},
+		{"name":"cust","type":"long"}]}`
+	var recs []any
+	for _, r := range all[:1000] {
+		var city any
+		if !r[1].Null {
+			city = r[1].S
+		}
+		recs = append(recs, map[string]any{"id": r[0].I, "cust": r[4].I,
+			"addr": map[string]any{"city": city, "geo": map[string]any{"lat": r[2].F, "lon": r[3].F}}})
+	}
+	ab, err := format.WriteAvroFile(avroSchema, recs, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.PutBytes(f.l.Objects, "lake/nested_ice/data/a.avro", ab); err != nil {
+		t.Fatal(err)
+	}
+	if err := format.WriteIcebergTable(f.l.Objects, "lake/nested_ice", "s3://x/nested_ice", []format.IcebergField{{ID: 1, Name: "id", Type: types.Int64}},
+		[]format.IcebergSnapshot{{Files: []format.IcebergDataFile{{Path: "s3://x/nested_ice/data/a.avro", Format: "AVRO", Rows: 1000, Bytes: int64(len(ab))}}}}, false); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`CREATE EXTERNAL TABLE places_ice (id BIGINT, addr STRUCT<city VARCHAR, geo STRUCT<lat DOUBLE, lon DOUBLE>>, cust BIGINT) STORED AS ICEBERG LOCATION 'lake/nested_ice/'`)
+	f.tables["places_ice"] = &rowstore.Table{Schema: schema, Rows: all[:1000]}
+	f.check(`SELECT addr.city, count(*), sum(addr.geo.lon), max(addr.geo.lat) FROM places_ice GROUP BY addr.city`)
+	if _, err := f.s.Query(context.Background(), `CREATE EXTERNAL TABLE bad (a ARRAY<INT>) STORED AS PARQUET LOCATION 'lake/nested/'`); err == nil || !strings.Contains(err.Error(), "ARRAY") {
+		t.Fatalf("expected ARRAY error, got %v", err)
+	}
+}

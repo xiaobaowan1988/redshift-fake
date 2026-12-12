@@ -761,6 +761,10 @@ func (b *builder) isColumn(n *sql.Node) bool {
 // Names not found in this query's FROM resolve against the enclosing query
 // (a correlated reference).
 func (b *builder) lookup(qual, name string, alloc bool) (int, error) {
+	if qual != "" && !b.hasAlias(qual) && b.hasColumn(qual+"."+name) {
+		// a.b naming field b of struct column a (flattened to "a.b")
+		qual, name = "", qual+"."+name
+	}
 	found := -1
 	var fr, fc int
 	for ri, r := range b.rels {
@@ -1204,6 +1208,29 @@ func (b *builder) isOuter(id int) bool {
 	for x := b.outer; x != nil; x = x.outer {
 		if o == x {
 			return true
+		}
+	}
+	return false
+}
+
+func (b *builder) hasAlias(a string) bool {
+	for _, r := range b.rels {
+		if !r.domain && r.alias == a {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *builder) hasColumn(name string) bool {
+	for _, r := range b.rels {
+		if r.domain {
+			continue
+		}
+		for _, c := range r.cols {
+			if strings.EqualFold(c.Name, name) {
+				return true
+			}
 		}
 	}
 	return false

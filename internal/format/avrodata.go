@@ -51,16 +51,38 @@ func openAvro(obj storage.Object, schema *types.Schema, opts Options) (FileReade
 	for _, f := range s.Fields {
 		hasIDs = hasIDs || f.FieldID > 0
 	}
-	field := make([]string, len(schema.Cols)) // table column -> record field ("" = missing)
+	// table column -> path of record fields (nil = missing); a dotted
+	// column name is a path into nested records (struct fields)
+	paths := make([][]string, len(schema.Cols))
 	for i, c := range schema.Cols {
 		for _, f := range s.Fields {
 			// files written without field ids are matched by name
-			byID := hasIDs && i < len(opts.FieldIDs) && opts.FieldIDs[i] > 0
-			if (byID && f.FieldID == opts.FieldIDs[i]) || (!byID && strings.EqualFold(f.Name, c.Name)) {
-				field[i] = f.Name
-				break
+			if hasIDs && i < len(opts.FieldIDs) && opts.FieldIDs[i] > 0 {
+				if f.FieldID == opts.FieldIDs[i] {
+					paths[i] = []string{f.Name}
+				}
+			} else if strings.EqualFold(f.Name, c.Name) {
+				paths[i] = []string{f.Name}
 			}
 		}
+		if paths[i] == nil && strings.Contains(c.Name, ".") && !(hasIDs && i < len(opts.FieldIDs) && opts.FieldIDs[i] > 0) {
+			paths[i] = strings.Split(c.Name, ".")
+		}
+	}
+	get := func(rec any, path []string) any {
+		for _, p := range path {
+			m, ok := rec.(map[string]any)
+			if !ok {
+				return nil
+			}
+			rec = nil
+			for k, v := range m {
+				if strings.EqualFold(k, p) {
+					rec = v
+				}
+			}
+		}
+		return rec
 	}
 	r := &avroReader{obj: obj, bytes: int64(len(b))}
 	for start := 0; start < len(recs) || start == 0; start += avroGroupRows {
@@ -71,8 +93,11 @@ func openAvro(obj storage.Object, schema *types.Schema, opts Options) (FileReade
 			bld := vector.NewBuilder(c.Type, end-start)
 			var cs colStat
 			for _, rec := range recs[start:end] {
-				m, _ := rec.(map[string]any)
-				v := avroValue(m[field[i]], c.Type)
+				var x any
+				if paths[i] != nil {
+					x = get(rec, paths[i])
+				}
+				v := avroValue(x, c.Type)
 				bld.Append(v)
 				switch {
 				case v.Null:

@@ -71,8 +71,13 @@ func openParquet(obj storage.Object, schema *types.Schema, opts Options) (FileRe
 				idx = l
 			}
 		} else {
-			for _, path := range [][]string{{c.Name}, {strings.ToLower(c.Name)}} {
+			// a dotted name is a path into nested groups (struct fields)
+			for _, path := range [][]string{{c.Name}, {strings.ToLower(c.Name)},
+				strings.Split(c.Name, "."), strings.Split(strings.ToLower(c.Name), ".")} {
 				if l, ok := f.Schema().Lookup(path...); ok {
+					if l.MaxRepetitionLevel > 0 {
+						return nil, fmt.Errorf("column %s: repeated (LIST/MAP) Parquet fields are not supported", c.Name)
+					}
 					idx = l.ColumnIndex
 					break
 				}
@@ -234,7 +239,12 @@ func WriteParquet(w io.Writer, schema *types.Schema, rows [][]types.Value, rowGr
 // WriteParquetIDs is WriteParquet with a field id per column (Iceberg
 // data files); ids may be nil.
 func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]types.Value, rowGroupRows int) error {
-	g := parquet.Group{}
+	// Dotted column names become nested optional groups (struct fields).
+	type tree struct {
+		leaf  parquet.Node
+		group map[string]*tree
+	}
+	top := &tree{group: map[string]*tree{}}
 	for ci, c := range schema.Cols {
 		var node parquet.Node
 		switch c.Type {
@@ -251,13 +261,38 @@ func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]type
 		if ci < len(ids) && ids[ci] > 0 {
 			node = parquet.FieldID(node, ids[ci])
 		}
-		g[c.Name] = node
+		parts := strings.Split(c.Name, ".")
+		t := top
+		for _, p := range parts[:len(parts)-1] {
+			if t.group[p] == nil {
+				t.group[p] = &tree{group: map[string]*tree{}}
+			}
+			t = t.group[p]
+		}
+		t.group[parts[len(parts)-1]] = &tree{leaf: node}
 	}
-	ps := parquet.NewSchema("table", g)
+	var build func(t *tree) parquet.Group
+	build = func(t *tree) parquet.Group {
+		g := parquet.Group{}
+		for k, ch := range t.group {
+			if ch.leaf != nil {
+				g[k] = ch.leaf
+			} else {
+				g[k] = parquet.Optional(build(ch))
+			}
+		}
+		return g
+	}
+	ps := parquet.NewSchema("table", build(top))
 	idx := make([]int, len(schema.Cols))
+	def := make([]int, len(schema.Cols)) // definition level of a present value
 	for i, c := range schema.Cols {
-		l, _ := ps.Lookup(c.Name)
-		idx[i] = l.ColumnIndex
+		parts := strings.Split(c.Name, ".")
+		l, ok := ps.Lookup(parts...)
+		if !ok {
+			return fmt.Errorf("parquet: duplicate or conflicting column %s", c.Name)
+		}
+		idx[i], def[i] = l.ColumnIndex, len(parts)
 	}
 	pw := parquet.NewWriter(w, ps, parquet.PageBufferSize(1<<20))
 	if rowGroupRows <= 0 {
@@ -272,15 +307,15 @@ func WriteParquetIDs(w io.Writer, schema *types.Schema, ids []int, rows [][]type
 				var pv parquet.Value
 				switch {
 				case v.Null:
-					pv = parquet.NullValue().Level(0, 0, idx[i])
+					pv = parquet.NullValue().Level(0, def[i]-1, idx[i])
 				case v.Type == types.Int64:
-					pv = parquet.Int64Value(v.I).Level(0, 1, idx[i])
+					pv = parquet.Int64Value(v.I).Level(0, def[i], idx[i])
 				case v.Type == types.Float64:
-					pv = parquet.DoubleValue(v.F).Level(0, 1, idx[i])
+					pv = parquet.DoubleValue(v.F).Level(0, def[i], idx[i])
 				case v.Type == types.Bool:
-					pv = parquet.BooleanValue(v.I != 0).Level(0, 1, idx[i])
+					pv = parquet.BooleanValue(v.I != 0).Level(0, def[i], idx[i])
 				default:
-					pv = parquet.ByteArrayValue([]byte(v.S)).Level(0, 1, idx[i])
+					pv = parquet.ByteArrayValue([]byte(v.S)).Level(0, def[i], idx[i])
 				}
 				pr[idx[i]] = pv
 			}

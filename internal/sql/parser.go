@@ -90,7 +90,7 @@ func lex(src string) ([]token, error) {
 					continue
 				}
 			}
-			if strings.IndexByte("(),*=<>;-+/%.", c) >= 0 {
+			if strings.IndexByte("(),*=<>;-+/%.:", c) >= 0 {
 				toks = append(toks, token{tSymbol, string(c), i})
 				i++
 				continue
@@ -423,34 +423,70 @@ func (p *parser) colDefs() ([]ColDef, error) {
 		if err != nil {
 			return nil, err
 		}
-		tt := p.next()
-		if tt.kind != tIdent {
-			return nil, p.errf("expected type")
-		}
-		t, err := types.ParseType(tt.text)
+		cs, err := p.colType(name)
 		if err != nil {
 			return nil, err
-		}
-		p.acceptKw("precision") // DOUBLE PRECISION
-		p.acceptKw("varying")   // CHARACTER VARYING
-		if p.acceptSym("(") {   // varchar(20), decimal(10,2)
-			for !p.acceptSym(")") {
-				if p.next().kind == tEOF {
-					return nil, p.errf("unterminated type")
-				}
-			}
 		}
 		if p.acceptKw("not") {
 			if err := p.expectKw("null"); err != nil {
 				return nil, err
 			}
 		}
-		cols = append(cols, ColDef{Name: name, Type: t})
+		cols = append(cols, cs...)
 		if !p.acceptSym(",") {
 			break
 		}
 	}
 	return cols, p.expectSym(")")
+}
+
+// colType parses a column type. STRUCT<f type, ...> (Spectrum also writes
+// f:type) is flattened into one column per leaf field, named by its dotted
+// path, e.g. addr.city.
+func (p *parser) colType(name string) ([]ColDef, error) {
+	tt := p.next()
+	if tt.kind != tIdent {
+		return nil, p.errf("expected type")
+	}
+	switch strings.ToLower(tt.text) {
+	case "struct":
+		if err := p.expectSym("<"); err != nil {
+			return nil, err
+		}
+		var cols []ColDef
+		for {
+			f, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			p.acceptSym(":")
+			cs, err := p.colType(name + "." + f)
+			if err != nil {
+				return nil, err
+			}
+			cols = append(cols, cs...)
+			if !p.acceptSym(",") {
+				break
+			}
+		}
+		return cols, p.expectSym(">")
+	case "array", "map":
+		return nil, p.errf("%s columns are not supported", strings.ToUpper(tt.text))
+	}
+	t, err := types.ParseType(tt.text)
+	if err != nil {
+		return nil, err
+	}
+	p.acceptKw("precision") // DOUBLE PRECISION
+	p.acceptKw("varying")   // CHARACTER VARYING
+	if p.acceptSym("(") {   // varchar(20), decimal(10,2)
+		for !p.acceptSym(")") {
+			if p.next().kind == tEOF {
+				return nil, p.errf("unterminated type")
+			}
+		}
+	}
+	return []ColDef{{Name: name, Type: t}}, nil
 }
 
 func (p *parser) create() (Stmt, error) {
@@ -1418,6 +1454,16 @@ func (p *parser) columnRef() (*Node, error) {
 		col, err := p.ident()
 		if err != nil {
 			return nil, err
+		}
+		// t.a.b: nested field a.b of t (a.b alone may also name field b of
+		// struct column a; resolution decides)
+		for p.isSym(".") && (p.peekN(1).kind == tIdent || p.peekN(1).kind == tQuoted) {
+			p.p++
+			f, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			col += "." + f
 		}
 		return &Node{Kind: NCol, Table: name, Name: col}, nil
 	}

@@ -160,11 +160,7 @@ func icebergTable(objs storage.ObjectStore, location string, schema *types.Schem
 	if schema != nil {
 		ids = make([]int, len(schema.Cols))
 		for i, c := range schema.Cols {
-			for _, f := range cur.Fields {
-				if strings.EqualFold(f.Name, c.Name) {
-					ids[i] = f.ID
-				}
-			}
+			ids[i] = fieldIDByPath(cur.Fields, c.Name)
 		}
 	}
 	if md.CurrentSnapshotID == nil || *md.CurrentSnapshotID == -1 {
@@ -647,4 +643,31 @@ func WriteIcebergTable(objs storage.ObjectStore, root, tableLoc string, schema [
 		}
 	}
 	return storage.PutBytes(objs, root+"/metadata/version-hint.text", []byte(strconv.Itoa(len(snaps))))
+}
+
+// fieldIDByPath finds the field id of a column: a top-level field, or for
+// a dotted name a field of nested structs (0 if none).
+func fieldIDByPath(fields []icebergField, name string) int {
+	for _, f := range fields {
+		if strings.EqualFold(f.Name, name) {
+			return f.ID
+		}
+	}
+	head, rest, ok := strings.Cut(name, ".")
+	if !ok {
+		return 0
+	}
+	for _, f := range fields {
+		if !strings.EqualFold(f.Name, head) {
+			continue
+		}
+		var st struct {
+			Type   string         `json:"type"`
+			Fields []icebergField `json:"fields"`
+		}
+		if json.Unmarshal(f.Type, &st) == nil && st.Type == "struct" {
+			return fieldIDByPath(st.Fields, rest)
+		}
+	}
+	return 0
 }
