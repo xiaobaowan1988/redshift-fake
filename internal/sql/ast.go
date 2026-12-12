@@ -235,7 +235,8 @@ func (n *Node) Walk(f func(*Node)) {
 
 // AggFuncs are the aggregate function names.
 var AggFuncs = map[string]bool{"sum": true, "count": true, "min": true, "max": true, "avg": true,
-	"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true, "bit_and": true, "bit_or": true}
+	"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true, "bit_and": true, "bit_or": true,
+	"hll": true, "hll_create_sketch": true, "hll_combine": true}
 
 // IsAgg reports whether n is an aggregate call.
 func (n *Node) IsAgg() bool { return n.Kind == NFunc && AggFuncs[n.Name] && n.Over == nil }

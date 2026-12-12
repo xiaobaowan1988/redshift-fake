@@ -97,7 +97,9 @@ func ParseType(s string) (Type, error) {
 		return Float64, nil
 	case "string", "varchar", "text", "char", "character", "bpchar", "name", "character varying", "nvarchar", "nchar",
 		// TIME / TIMETZ are kept as 'HH:MM:SS' text; VARBYTE as hexadecimal text
-		"time", "timetz", "time without time zone", "time with time zone", "varbyte", "varbinary", "binary varying", "bytea":
+		"time", "timetz", "time without time zone", "time with time zone", "varbyte", "varbinary", "binary varying", "bytea",
+		// HLLSKETCH as its JSON text, GEOMETRY / GEOGRAPHY as hexadecimal EWKB
+		"hllsketch", "geometry", "geography":
 		return String, nil
 	case "bool", "boolean":
 		return Bool, nil

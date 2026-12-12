@@ -6,13 +6,15 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
+	"github.com/xiaobaowan1988/redshift-fake/internal/hll"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
 
 // CollectFuncs are the aggregates computed from the full list of their
 // inputs.
 var CollectFuncs = map[string]bool{"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true,
-	"bit_and": true, "bit_or": true}
+	"bit_and": true, "bit_or": true, "hll": true, "hll_create_sketch": true, "hll_combine": true}
 
 // IsCollect reports whether a is a collecting aggregate.
 func (a AggCall) IsCollect() bool { return CollectFuncs[a.Func] }
@@ -33,6 +35,10 @@ func DecodeItems(s string) [][]types.Value {
 
 // CollectValue computes a collecting aggregate's result from its items.
 func (a AggCall) CollectValue(items [][]types.Value) types.Value {
+	switch a.Func {
+	case "hll", "hll_create_sketch", "hll_combine":
+		return hllValue(a.Func, items)
+	}
 	if len(items) == 0 {
 		return types.NullValue(a.T)
 	}
@@ -97,4 +103,34 @@ func (a AggCall) CollectValue(items [][]types.Value) types.Value {
 		x, y := items[lo][0].AsFloat(), items[hi][0].AsFloat()
 		return types.FloatValue(x + (y-x)*(pos-float64(lo)))
 	}
+}
+
+// hllValue computes HLL (the estimate), HLL_CREATE_SKETCH and HLL_COMBINE.
+func hllValue(fn string, items [][]types.Value) types.Value {
+	sk := hll.New()
+	any := false
+	for _, it := range items {
+		if it[0].Null {
+			continue
+		}
+		any = true
+		if fn == "hll_combine" {
+			o, err := hll.Parse(it[0].S)
+			if err != nil {
+				panic(expr.RuntimeError(err.Error()))
+			}
+			if err := sk.Merge(o); err != nil {
+				panic(expr.RuntimeError(err.Error()))
+			}
+			continue
+		}
+		sk.Add(it[0].String())
+	}
+	switch {
+	case fn == "hll":
+		return types.IntValue(sk.Cardinality())
+	case fn == "hll_combine" && !any:
+		return types.NullValue(types.String)
+	}
+	return types.StringValue(sk.String())
 }

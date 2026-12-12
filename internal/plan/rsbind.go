@@ -153,6 +153,24 @@ func BindCollect(n *sql.Node, call *AggCall, bind func(*sql.Node) (*expr.Expr, e
 			return fmt.Errorf("%s requires an integer argument", strings.ToUpper(n.Name))
 		}
 		call.Arg, call.InT, call.T, call.Distinct = expr.Cast(arg, types.Int64), types.Int64, types.Int64, false
+	case "hll", "hll_create_sketch", "hll_combine":
+		if len(n.Args) != 1 {
+			return fmt.Errorf("%s expects one argument", strings.ToUpper(n.Name))
+		}
+		arg, err := bind(n.Args[0])
+		if err != nil {
+			return err
+		}
+		call.Arg, call.InT, call.T, call.Distinct = arg, arg.T, types.String, false
+		switch n.Name {
+		case "hll":
+			call.T = types.Int64
+		case "hll_combine":
+			if arg.T != types.String && arg.T != types.Unknown {
+				return fmt.Errorf("HLL_COMBINE requires an HLLSKETCH argument")
+			}
+			call.Arg, call.InT = expr.Cast(arg, types.String), types.String
+		}
 	case "listagg":
 		if len(n.Args) < 1 || len(n.Args) > 2 {
 			return fmt.Errorf("LISTAGG expects 1 or 2 arguments")
