@@ -137,6 +137,8 @@ type Session struct {
 	Settings Settings
 	tx       *txState
 	Last     *QueryInfo
+	// OnResult, if set, is called after each statement of a script.
+	OnResult func(r *types.Result, elapsed time.Duration)
 }
 
 // NewSession opens a session with default settings.
@@ -152,7 +154,11 @@ func (s *Session) Execute(ctx context.Context, text string) ([]*types.Result, er
 	}
 	var out []*types.Result
 	for _, st := range stmts {
+		t0 := time.Now()
 		r, err := s.exec(ctx, st)
+		if err == nil && s.OnResult != nil {
+			s.OnResult(r, time.Since(t0))
+		}
 		if err != nil {
 			if s.tx != nil {
 				s.tx.failed = true

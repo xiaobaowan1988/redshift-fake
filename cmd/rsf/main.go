@@ -82,8 +82,13 @@ func addLocalFlags(fs *flag.FlagSet) *localFlags {
 }
 
 func (lf *localFlags) open() (*engine.Local, error) {
-	return engine.NewLocal(engine.LocalOptions{Dir: *lf.dir, Workers: *lf.workers, Threads: *lf.threads,
+	l, err := engine.NewLocal(engine.LocalOptions{Dir: *lf.dir, Workers: *lf.workers, Threads: *lf.threads,
 		Config: engine.Config{RowGroupSize: *lf.rg}})
+	if err != nil {
+		return nil, err
+	}
+	l.Codegen = newCodegen(filepath.Join(*lf.dir, "tmp"))
+	return l, nil
 }
 
 func cmdGen(args []string) error {
@@ -158,15 +163,14 @@ func cmdSQL(args []string) error {
 func runSQL(s *engine.Session, script string, timing bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	s.OnResult = func(r *types.Result, d time.Duration) {
+		fmt.Print(r.Format())
+		if timing {
+			fmt.Printf("Time: %v\n", d.Round(time.Microsecond))
+		}
+	}
 	run := func(text string) error {
-		t0 := time.Now()
-		rs, err := s.Execute(ctx, text)
-		for _, r := range rs {
-			fmt.Print(r.Format())
-		}
-		if timing && err == nil {
-			fmt.Printf("Time: %v\n", time.Since(t0).Round(time.Microsecond))
-		}
+		_, err := s.Execute(ctx, text)
 		return err
 	}
 	if script != "" {
