@@ -440,9 +440,15 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 					continue
 				}
 				found = true
+			cols:
 				for _, c := range r.cols {
 					if r.hidden[strings.ToLower(c.Name)] || strings.HasPrefix(c.Name, sql.HiddenPrefix) {
 						continue
+					}
+					for _, x := range it.Exclude {
+						if strings.EqualFold(x, c.Name) {
+							continue cols
+						}
 					}
 					items = append(items, item{node: &sql.Node{Kind: sql.NCol, Table: r.alias, Name: c.Name}, name: c.Name})
 				}
@@ -1006,7 +1012,8 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	}
 	switch n.Kind {
 	case sql.NBin:
-		if isIntervalLit(n.Args[0]) || isIntervalLit(n.Args[1]) {
+		if (n.Op == "+" || n.Op == "-") && (isIntervalExpr(n.Args[0]) || isIntervalExpr(n.Args[1])) ||
+			isIntervalLit(n.Args[0]) || isIntervalLit(n.Args[1]) {
 			return b.bindIntervalArith(n, post)
 		}
 	case sql.NCast:

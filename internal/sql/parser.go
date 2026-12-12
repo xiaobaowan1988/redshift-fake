@@ -270,6 +270,8 @@ func (p *parser) statement() (Stmt, error) {
 		return p.copyStmt()
 	case p.acceptKw("unload"):
 		return p.unloadStmt()
+	case p.acceptKw("show"):
+		return p.showStmt()
 	case p.acceptKw("delete"):
 		if err := p.expectKw("from"); err != nil {
 			return nil, err
@@ -569,6 +571,13 @@ func (p *parser) alterTableRS() (Stmt, error) {
 		case p.acceptKw("encode"):
 			p.next()
 			at.Ops = append(at.Ops, AlterOp{Kind: AlterNoop})
+		case p.acceptKw("column"):
+			// ALTER COLUMN c ENCODE e [, ALTER COLUMN c ENCODE e ...]:
+			// column encodings do not apply to this storage format.
+			for p.peek().kind != tEOF && !p.isSym(";") {
+				p.next()
+			}
+			at.Ops = append(at.Ops, AlterOp{Kind: AlterNoop})
 		default:
 			return nil, p.errf("unsupported ALTER TABLE ... ALTER form")
 		}
@@ -658,6 +667,43 @@ func (p *parser) create() (Stmt, error) {
 		}
 		return ct, nil
 	case p.acceptKw("external"):
+		if p.acceptKw("schema") {
+			// CREATE EXTERNAL SCHEMA [IF NOT EXISTS] s FROM DATA CATALOG |
+			// HIVE METASTORE | POSTGRES | MYSQL | KINESIS | KAFKA |
+			// REDSHIFT ... DATABASE 'db' ...: the schema is created (external
+			// tables are then created in it with CREATE EXTERNAL TABLE).
+			cs := &CreateSchema{}
+			if p.acceptKw("if") {
+				if err := p.expectKw("not", "exists"); err != nil {
+					return nil, err
+				}
+				cs.IfNotExists = true
+			}
+			n, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			cs.Name, cs.External = n, "data catalog"
+			for p.peek().kind != tEOF && !p.isSym(";") {
+				switch {
+				case p.acceptKw("from"):
+					var src []string
+					for p.peek().kind == tIdent && !p.isKw("database", "iam_role", "uri", "schema", "region") {
+						src = append(src, strings.ToLower(p.next().text))
+					}
+					if len(src) > 0 {
+						cs.External = strings.Join(src, " ")
+					}
+				case p.acceptKw("database"):
+					if t := p.next(); t.kind == tString || t.kind == tIdent {
+						cs.ExternalDB = t.text
+					}
+				default:
+					p.next()
+				}
+			}
+			return cs, nil
+		}
 		if err := p.expectKw("table"); err != nil {
 			return nil, err
 		}
@@ -710,6 +756,17 @@ func (p *parser) create() (Stmt, error) {
 		name, err := p.qualifiedName()
 		if err != nil {
 			return nil, err
+		}
+		// BACKUP YES|NO, DISTSTYLE x, DISTKEY(c), [COMPOUND|INTERLEAVED]
+		// SORTKEY(c, ...), AUTO REFRESH YES|NO: accepted.
+		for !p.isKw("as") && p.peek().kind != tEOF {
+			if p.acceptSym("(") {
+				for !p.acceptSym(")") && p.peek().kind != tEOF {
+					p.next()
+				}
+				continue
+			}
+			p.next()
 		}
 		if err := p.expectKw("as"); err != nil {
 			return nil, err
@@ -860,34 +917,83 @@ func (p *parser) unloadStmt() (Stmt, error) {
 	if err != nil {
 		return nil, fmt.Errorf("UNLOAD query: %w", err)
 	}
-	u := &Unload{Query: sel, Path: path.text, Format: "csv", Delimiter: "|"}
+	u := &Unload{Query: sel, Path: path.text, Format: "text", Delimiter: "|"}
+	delimSet := false
 	for p.peek().kind != tEOF && !p.isSym(";") {
 		switch {
 		case p.acceptKw("format"):
 			p.acceptKw("as")
 			u.Format = strings.ToLower(p.next().text)
-			if u.Format == "csv" {
-				u.Delimiter = ","
-			}
 		case p.acceptKw("csv"):
-			u.Format, u.Delimiter = "csv", ","
+			u.Format = "csv"
 		case p.acceptKw("parquet"):
 			u.Format = "parquet"
+		case p.acceptKw("json"):
+			u.Format = "json"
 		case p.acceptKw("header"):
 			u.Header = true
 		case p.acceptKw("delimiter"):
 			p.acceptKw("as")
-			u.Delimiter = p.next().text
+			u.Delimiter, delimSet = p.next().text, true
+		case p.acceptKw("null"):
+			p.acceptKw("as")
+			u.NullAs = p.next().text
+		case p.acceptKw("partition"):
+			if err := p.expectKw("by"); err != nil {
+				return nil, err
+			}
+			if err := p.expectSym("("); err != nil {
+				return nil, err
+			}
+			for {
+				c, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				u.PartitionBy = append(u.PartitionBy, strings.ToLower(c))
+				if !p.acceptSym(",") {
+					break
+				}
+			}
+			if err := p.expectSym(")"); err != nil {
+				return nil, err
+			}
+			p.acceptKw("include")
+		case p.acceptKw("gzip"), p.acceptKw("bzip2"), p.acceptKw("zstd"):
+			u.Compression = strings.ToLower(p.toks[p.p-1].text)
 		case p.acceptKw("parallel"):
+			if p.isKw("off", "false") {
+				u.Single = true
+			}
 			p.next()
-		default:
-			t := p.next() // IAM_ROLE 'x', CREDENTIALS 'x', ALLOWOVERWRITE, ...
-			if t.kind == tIdent && p.peek().kind == tString {
+		case p.acceptKw("maxfilesize"):
+			p.acceptKw("as")
+			p.next()
+			if p.isKw("mb", "gb") {
 				p.next()
 			}
+		case p.acceptKw("addquotes"):
+			u.AddQuotes = true
+		case p.acceptKw("escape"):
+			u.Escape = true
+		case p.acceptKw("allowoverwrite"), p.acceptKw("cleanpath"), p.acceptKw("manifest"), p.acceptKw("encrypted"),
+			p.acceptKw("iam_role"), p.acceptKw("credentials"), p.acceptKw("region"), p.acceptKw("kms_key_id"),
+			p.acceptKw("extension"), p.acceptKw("rowgroupsize"), p.acceptKw("fixedwidth"), p.acceptKw("verbose"):
+			p.acceptKw("as")
+			if t := p.peek(); t.kind == tString || t.kind == tNumber || p.isKw("default", "auto") {
+				p.next()
+			}
+			if p.isKw("mb", "gb") {
+				p.next()
+			}
+		default:
+			return nil, p.errf("unsupported UNLOAD option %s", p.peek().text)
 		}
 	}
-	if u.Format != "csv" && u.Format != "parquet" {
+	if !delimSet && u.Format == "csv" {
+		u.Delimiter = ","
+	}
+	if u.Format != "csv" && u.Format != "parquet" && u.Format != "json" && u.Format != "text" {
 		return nil, fmt.Errorf("UNLOAD: unsupported format %s", u.Format)
 	}
 	return u, nil
@@ -898,6 +1004,22 @@ func (p *parser) copyStmt() (Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	c := &Copy{Table: t, Format: "text", Delimiter: "|"}
+	if p.acceptSym("(") {
+		for {
+			n, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			c.Cols = append(c.Cols, strings.ToLower(n))
+			if !p.acceptSym(",") {
+				break
+			}
+		}
+		if err := p.expectSym(")"); err != nil {
+			return nil, err
+		}
+	}
 	if err := p.expectKw("from"); err != nil {
 		return nil, err
 	}
@@ -905,51 +1027,95 @@ func (p *parser) copyStmt() (Stmt, error) {
 	if path.kind != tString {
 		return nil, p.errf("expected path string")
 	}
-	c := &Copy{Table: t, Path: path.text, Format: "csv", Delimiter: ","}
-	for {
+	c.Path = path.text
+	delimSet := false
+	str := func() string {
+		p.acceptKw("as")
+		return p.next().text
+	}
+	for p.peek().kind != tEOF && !p.isSym(";") {
 		switch {
 		case p.acceptKw("format"):
 			p.acceptKw("as")
 			c.Format = strings.ToLower(p.next().text)
-			continue
+			if c.Format == "json" || c.Format == "avro" {
+				if p.peek().kind == tString {
+					c.JSONPaths = p.next().text
+				}
+			}
 		case p.acceptKw("csv"):
 			c.Format = "csv"
-			continue
-		case p.acceptKw("parquet"):
+			if p.acceptKw("quote") {
+				c.Quote = str()
+			}
+		case p.acceptKw("json"), p.acceptKw("avro"):
+			c.Format = "json"
+			if p.peek().kind == tString {
+				c.JSONPaths = p.next().text
+			}
+		case p.acceptKw("parquet"), p.acceptKw("orc"):
 			c.Format = "parquet"
-			continue
+		case p.acceptKw("fixedwidth"), p.acceptKw("shapefile"):
+			return nil, p.errf("COPY format %s is not supported", p.toks[p.p-1].text)
 		case p.acceptKw("ignoreheader"):
-			p.acceptKw("as")
-			c.Header = p.next().text != "0"
-			continue
+			c.Header = str() != "0"
 		case p.acceptKw("header"):
 			c.Header = true
-			continue
 		case p.acceptKw("maxerror"):
-			p.acceptKw("as")
-			n, err := strconv.Atoi(p.next().text)
+			n, err := strconv.Atoi(str())
 			if err != nil {
 				return nil, p.errf("MAXERROR expects a number")
 			}
 			c.MaxError = n
-			continue
-		case p.acceptKw("iam_role"), p.acceptKw("credentials"), p.acceptKw("region"):
-			p.next()
-			continue
-		case p.acceptKw("ignoreblanklines"), p.acceptKw("emptyasnull"), p.acceptKw("blanksasnull"), p.acceptKw("trimblanks"),
-			p.acceptKw("truncatecolumns"), p.acceptKw("acceptinvchars"), p.acceptKw("compupdate"), p.acceptKw("statupdate"),
-			p.acceptKw("removequotes"):
-			if p.isKw("on", "off", "true", "false") {
+		case p.acceptKw("delimiter"):
+			c.Delimiter, delimSet = str(), true
+		case p.acceptKw("quote"):
+			c.Quote = str()
+		case p.acceptKw("null"):
+			p.acceptKw("as")
+			c.NullAs, c.NullSet = p.next().text, true
+		case p.acceptKw("gzip"), p.acceptKw("bzip2"), p.acceptKw("lzop"), p.acceptKw("zstd"):
+			c.Compression = strings.ToLower(p.toks[p.p-1].text)
+		case p.acceptKw("emptyasnull"):
+			c.EmptyAsNull = true
+		case p.acceptKw("blanksasnull"):
+			c.BlanksAsNull = true
+		case p.acceptKw("trimblanks"):
+			c.TrimBlanks = true
+		case p.acceptKw("removequotes"):
+			c.RemoveQuotes = true
+		case p.acceptKw("escape"):
+			c.Escape = true
+		case p.acceptKw("truncatecolumns"):
+			c.TruncateColumns = true
+		case p.acceptKw("dateformat"), p.acceptKw("timeformat"), p.acceptKw("encoding"), p.acceptKw("acceptinvchars"),
+			p.acceptKw("iam_role"), p.acceptKw("credentials"), p.acceptKw("region"), p.acceptKw("manifest"),
+			p.acceptKw("compupdate"), p.acceptKw("statupdate"), p.acceptKw("access_key_id"), p.acceptKw("secret_access_key"),
+			p.acceptKw("session_token"), p.acceptKw("master_symmetric_key"), p.acceptKw("encrypted"), p.acceptKw("comprows"),
+			p.acceptKw("roundec"), p.acceptKw("explicit_ids"), p.acceptKw("fillrecord"), p.acceptKw("ignoreblanklines"),
+			p.acceptKw("ignoreallerrors"), p.acceptKw("noload"), p.acceptKw("serializetojson"), p.acceptKw("acceptanydate"),
+			p.acceptKw("ssh"), p.acceptKw("readratio"), p.acceptKw("with"), p.acceptKw("partition"):
+			kw := strings.ToLower(p.toks[p.p-1].text)
+			if kw == "explicit_ids" {
+				c.ExplicitIDs = true
+			}
+			if kw == "fillrecord" {
+				c.FillRecord = true
+			}
+			if kw == "ignoreblanklines" {
+				c.IgnoreBlankLines = true
+			}
+			p.acceptKw("as")
+			if t := p.peek(); t.kind == tString || t.kind == tNumber || p.isKw("on", "off", "true", "false", "default", "auto", "preset") {
 				p.next()
 			}
-			continue
-		case p.acceptKw("delimiter"):
-			p.acceptKw("as")
-			d := p.next()
-			c.Delimiter = d.text
-			continue
+		default:
+			return nil, p.errf("unsupported COPY option %s", p.peek().text)
 		}
-		break
+	}
+	c.CSV = c.Format == "csv"
+	if !delimSet && c.CSV {
+		c.Delimiter = ","
 	}
 	return c, nil
 }

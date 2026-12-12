@@ -81,6 +81,8 @@ func native(src string) bool {
 	switch at(0) {
 	case "copy", "unload", "vacuum":
 		return true
+	case "show":
+		return nativeShow(at(1), at(2), at(3))
 	case "create":
 		switch at(1) {
 		case "external", "datashare":
@@ -109,6 +111,9 @@ func native(src string) bool {
 						switch w[k+1] {
 						case "diststyle", "distkey", "sortkey", "compound", "interleaved", "encode":
 							return true
+						case "column":
+							// ALTER COLUMN c ENCODE e
+							return k+3 < len(w) && w[k+3] == "encode"
 						}
 					}
 				}
@@ -259,6 +264,22 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 			rt := tg.GetResTarget()
 			if len(rt.Indirection) > 0 {
 				return nil, errUnsupported("assignment to a field")
+			}
+			if ma := rt.Val.GetMultiAssignRef(); ma != nil {
+				// SET (a, b) = (x, y)
+				row := ma.Source.GetRowExpr()
+				if row == nil {
+					return nil, errUnsupported("SET (columns) = (subquery)")
+				}
+				if int(ma.Colno) > len(row.Args) {
+					return nil, fmt.Errorf("number of columns does not match number of values")
+				}
+				e, err := t.expr(row.Args[ma.Colno-1])
+				if err != nil {
+					return nil, err
+				}
+				up.Sets = append(up.Sets, SetClause{Col: rt.Name, Expr: e})
+				continue
 			}
 			e, err := t.expr(rt.Val)
 			if err != nil {
@@ -533,7 +554,7 @@ func (t *translator) insert(in *pg.InsertStmt) (Stmt, error) {
 			var r []*Node
 			for _, v := range row.GetList().Items {
 				if v.GetSetToDefault() != nil {
-					r = append(r, &Node{Kind: NLit, Val: types.NullValue(types.Unknown)})
+					r = append(r, &Node{Kind: NFunc, Name: DefaultMarker})
 					continue
 				}
 				e, err := t.expr(v)
@@ -933,6 +954,20 @@ func (t *translator) selectBody(s *pg.SelectStmt, sel *Select) error {
 			sel.Items = append(sel.Items, item)
 			continue
 		}
+		if fc := rt.Val.GetFuncCall(); fc != nil && len(sel.Items) > 0 && sel.Items[len(sel.Items)-1].Star {
+			if names := strList(fc.Funcname); len(names) == 1 && names[0] == excludeMarker {
+				last := &sel.Items[len(sel.Items)-1]
+				for _, a := range fc.Args {
+					cr := a.GetColumnRef()
+					if cr == nil {
+						return errUnsupported("EXCLUDE of an expression")
+					}
+					f := strList(cr.Fields)
+					last.Exclude = append(last.Exclude, f[len(f)-1])
+				}
+				continue
+			}
+		}
 		e, err := t.expr(rt.Val)
 		if err != nil {
 			return err
@@ -949,6 +984,11 @@ func (t *translator) selectBody(s *pg.SelectStmt, sel *Select) error {
 	if err := t.applyPivots(sel); err != nil {
 		return err
 	}
+	if len(sel.From) == 0 {
+		if err := selectListSRF(sel); err != nil {
+			return err
+		}
+	}
 	var err error
 	if sel.Where, err = t.expr(s.WhereClause); err != nil {
 		return err
@@ -957,6 +997,25 @@ func (t *translator) selectBody(s *pg.SelectStmt, sel *Select) error {
 		return err
 	}
 	var gsets [][][]*Node // per GROUP BY item, its alternative sets
+	if len(s.GroupClause) == 1 {
+		if cr := s.GroupClause[0].GetColumnRef(); cr != nil {
+			if f := strList(cr.Fields); len(f) == 1 && f[0] == groupAllMarker {
+				// GROUP BY ALL: every select item without an aggregate
+				for _, it := range sel.Items {
+					if it.Star {
+						return errUnsupported("GROUP BY ALL with SELECT *")
+					}
+					if !it.Expr.HasAgg() && !it.Expr.HasWindow() && !isConstNode(it.Expr) {
+						sel.GroupBy = append(sel.GroupBy, it.Expr)
+					}
+				}
+				if sel.Having, err = t.expr(s.HavingClause); err != nil {
+					return err
+				}
+				return nil
+			}
+		}
+	}
 	for _, g := range s.GroupClause {
 		if gs := g.GetGroupingSet(); gs != nil {
 			alts, err := t.groupingSet(gs)
@@ -1064,7 +1123,50 @@ func (t *translator) fromItem(n *pg.Node, comma bool) ([]FromItem, error) {
 		}
 		return append(left, r), nil
 	case *pg.Node_RangeFunction:
-		return nil, errUnsupported("a function in FROM")
+		rf := x.RangeFunction
+		if rf.Lateral || rf.Ordinality || len(rf.Functions) != 1 {
+			return nil, errUnsupported("this function form in FROM")
+		}
+		fc := rf.Functions[0].GetList().Items[0].GetFuncCall()
+		if fc == nil {
+			return nil, errUnsupported("a function in FROM")
+		}
+		name := strings.ToLower(qualName(strList(fc.Funcname)))
+		var args []*Node
+		for _, a := range fc.Args {
+			e, err := t.expr(a)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, e)
+		}
+		var alias string
+		var cols []string
+		if rf.Alias != nil {
+			alias = rf.Alias.Aliasname
+			cols = strList(rf.Alias.Colnames)
+		}
+		for _, cd := range rf.Coldeflist { // AS alias(col type, ...)
+			cols = append(cols, cd.GetColumnDef().Colname)
+		}
+		sub, defCols, err := tableFunction(name, args)
+		if err != nil {
+			return nil, err
+		}
+		if alias == "" {
+			alias = name
+		}
+		if len(cols) == 0 {
+			cols = defCols
+			if len(cols) == 1 && rf.Alias != nil {
+				cols = []string{alias}
+			}
+		}
+		fi := FromItem{Sub: sub, Alias: alias, Cols: cols}
+		if comma {
+			fi.Join = ""
+		}
+		return []FromItem{fi}, nil
 	}
 	return nil, errUnsupported(fmt.Sprintf("FROM element %T", n.Node))
 }
@@ -1282,6 +1384,8 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 			return nil, err
 		}
 		return fn("json_serialize", a), nil
+	case *pg.Node_SetToDefault:
+		return &Node{Kind: NFunc, Name: DefaultMarker}, nil
 	case *pg.Node_SubLink:
 		return t.subLink(x.SubLink)
 	case *pg.Node_AIndirection:
@@ -1823,20 +1927,112 @@ func (t *translator) subLink(s *pg.SubLink) (*Node, error) {
 	case pg.SubLinkType_EXPR_SUBLINK:
 		return &Node{Kind: NSubquery, Sub: sub}, nil
 	case pg.SubLinkType_ANY_SUBLINK, pg.SubLinkType_ALL_SUBLINK:
-		if s.Testexpr.GetRowExpr() != nil {
-			return nil, errUnsupported("multi-column IN")
+		all := s.SubLinkType == pg.SubLinkType_ALL_SUBLINK
+		if op == "" {
+			op = "="
 		}
-		l, err := t.expr(s.Testexpr)
-		if err != nil {
-			return nil, err
+		if op == "!=" {
+			op = "<>"
 		}
-		switch {
-		case s.SubLinkType == pg.SubLinkType_ANY_SUBLINK && (op == "=" || op == ""):
-			return &Node{Kind: NIn, Args: []*Node{l}, Sub: sub}, nil
-		case s.SubLinkType == pg.SubLinkType_ALL_SUBLINK && (op == "<>" || op == "!="):
-			return &Node{Kind: NIn, Neg: true, Args: []*Node{l}, Sub: sub}, nil
+		var ls []*Node
+		if row := s.Testexpr.GetRowExpr(); row != nil {
+			for _, a := range row.Args {
+				e, err := t.expr(a)
+				if err != nil {
+					return nil, err
+				}
+				ls = append(ls, e)
+			}
+		} else {
+			l, err := t.expr(s.Testexpr)
+			if err != nil {
+				return nil, err
+			}
+			ls = []*Node{l}
 		}
-		return nil, errUnsupported(fmt.Sprintf("%s %s (subquery)", op, strings.TrimSuffix(s.SubLinkType.String(), "_SUBLINK")))
+		if len(ls) == 1 {
+			switch {
+			case !all && op == "=":
+				return &Node{Kind: NIn, Args: ls, Sub: sub}, nil
+			case all && op == "<>":
+				return &Node{Kind: NIn, Neg: true, Args: ls, Sub: sub}, nil
+			}
+		}
+		return quantified(ls, op, all, sub)
 	}
 	return nil, errUnsupported("this subquery form")
+}
+
+// DefaultMarker stands for DEFAULT in INSERT VALUES and UPDATE SET.
+const DefaultMarker = "__rsf_default"
+
+func isConstNode(n *Node) bool {
+	c := true
+	n.Walk(func(x *Node) {
+		if x.Kind == NCol || x.Kind == NSubquery || x.Kind == NExists || x.Kind == NFunc && x.Name == "random" {
+			c = false
+		}
+	})
+	return c
+}
+
+// quantified rewrites x op ANY|ALL (subquery) for any comparison and for
+// row values ((a, b) IN (SELECT ...)) with SQL's three-valued result:
+//
+//	ANY: CASE WHEN EXISTS (row where the comparison is true) THEN true
+//	          WHEN EXISTS (row where it is NULL) THEN NULL ELSE false END
+//	ALL: CASE WHEN EXISTS (row where it is false) THEN false
+//	          WHEN EXISTS (row where it is NULL) THEN NULL ELSE true END
+//
+// A row comparison is the AND (=) or OR (<>) of its column comparisons.
+func quantified(ls []*Node, op string, all bool, sub *Select) (*Node, error) {
+	if len(ls) > 1 && op != "=" && op != "<>" {
+		return nil, errUnsupported("row comparison " + op + " ANY/ALL")
+	}
+	if len(sub.Items) != len(ls) {
+		for _, it := range sub.Items {
+			if it.Star {
+				goto ok
+			}
+		}
+		return nil, fmt.Errorf("subquery has too few or too many columns")
+	}
+ok:
+	alias := "__rsf_q"
+	cols := make([]string, len(ls))
+	for i := range cols {
+		cols[i] = fmt.Sprintf("__rsf_q%d", i+1)
+	}
+	cmp := func() *Node {
+		var out *Node
+		for i, l := range ls {
+			c := &Node{Kind: NBin, Op: op, Args: []*Node{l, {Kind: NCol, Table: alias, Name: cols[i]}}}
+			switch {
+			case out == nil:
+				out = c
+			case op == "=":
+				out = &Node{Kind: NBin, Op: "AND", Args: []*Node{out, c}}
+			default:
+				out = &Node{Kind: NBin, Op: "OR", Args: []*Node{out, c}}
+			}
+		}
+		return out
+	}
+	exists := func(where *Node) *Node {
+		return &Node{Kind: NExists, Sub: &Select{Limit: -1,
+			Items: []SelectItem{{Expr: &Node{Kind: NLit, Val: types.IntValue(1)}}},
+			From:  []FromItem{{Sub: sub, Alias: alias, Cols: cols}},
+			Where: where}}
+	}
+	lit := func(b bool) *Node { return &Node{Kind: NLit, Val: types.BoolValue(b)} }
+	decide := cmp()
+	if all {
+		decide = &Node{Kind: NUnary, Op: "NOT", Args: []*Node{cmp()}}
+	}
+	isNull := &Node{Kind: NUnary, Op: "IS NULL", Args: []*Node{cmp()}}
+	return &Node{Kind: NCase, HasElse: true, Args: []*Node{
+		exists(decide), lit(!all),
+		exists(isNull), {Kind: NLit, Val: types.NullValue(types.Bool)},
+		lit(all),
+	}}, nil
 }

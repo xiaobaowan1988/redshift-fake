@@ -140,6 +140,12 @@ func (s *Session) createSchema(ctx context.Context, st *sql.CreateSchema) (*type
 				c.Schemas = map[string]bool{}
 			}
 			c.Schemas[name] = true
+			if st.External != "" {
+				if c.ExternalSchemas == nil {
+					c.ExternalSchemas = map[string]catalog.ExternalSchema{}
+				}
+				c.ExternalSchemas[name] = catalog.ExternalSchema{Source: st.External, Database: st.ExternalDB}
+			}
 			return nil
 		})
 		return msg("CREATE SCHEMA"), nil
@@ -178,6 +184,7 @@ func (s *Session) dropSchemas(ctx context.Context, st *sql.Drop) (*types.Result,
 			tx.schemas[name] = false
 			tx.meta = append(tx.meta, func(c *catalog.Catalog) error {
 				delete(c.Schemas, name)
+				delete(c.ExternalSchemas, name)
 				return nil
 			})
 		}
@@ -353,5 +360,53 @@ func (s *Session) dropFunctions(ctx context.Context, st *sql.Drop) (*types.Resul
 			})
 		}
 		return msg("DROP %s", what), nil
+	})
+}
+
+// renameSchema renames a user schema and moves its tables, views and
+// materialized views.
+func (s *Session) renameSchema(ctx context.Context, st *sql.RenameSchema) (*types.Result, error) {
+	old, nw := st.Name, st.NewName
+	switch old {
+	case "public", "pg_catalog", "information_schema":
+		return nil, fmt.Errorf("cannot rename schema %s", old)
+	}
+	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
+		if !tx.hasSchema(old) {
+			return nil, fmt.Errorf("schema %q does not exist", old)
+		}
+		if tx.hasSchema(nw) || nw == "public" {
+			return nil, fmt.Errorf("schema %q already exists", nw)
+		}
+		if tx.schemas == nil {
+			tx.schemas = map[string]bool{}
+		}
+		tx.schemas[nw] = true
+		for _, n := range tx.view().names() {
+			if !strings.HasPrefix(n, old+".") {
+				continue
+			}
+			t, err := tx.table(ctx, n)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := s.alterOne(ctx, tx, t, sql.AlterOp{Kind: sql.AlterRenameTable, NewName: nw + "." + strings.TrimPrefix(n, old+".")}); err != nil {
+				return nil, err
+			}
+		}
+		tx.schemas[old] = false
+		tx.meta = append(tx.meta, func(c *catalog.Catalog) error {
+			if !c.Schemas[old] {
+				return fmt.Errorf("schema %q does not exist", old)
+			}
+			delete(c.Schemas, old)
+			c.Schemas[nw] = true
+			if es, ok := c.ExternalSchemas[old]; ok {
+				delete(c.ExternalSchemas, old)
+				c.ExternalSchemas[nw] = es
+			}
+			return nil
+		})
+		return msg("ALTER SCHEMA"), nil
 	})
 }

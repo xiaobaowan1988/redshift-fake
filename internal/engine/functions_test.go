@@ -111,7 +111,7 @@ func TestRedshiftFunctions(t *testing.T) {
 
 	for q, want := range map[string]string{
 		`SELECT DATEADD(fortnight, 1, '2024-01-01'::date)`:    "unsupported date part",
-		`SELECT SPLIT_PART('a', ',', 0)`:                      "greater than zero",
+		`SELECT SPLIT_PART('a', ',', 0)`:                      "must not be zero",
 		`SELECT JSON_PARSE('{bad')`:                           "invalid JSON",
 		`SELECT PERCENTILE_CONT(2) WITHIN GROUP (ORDER BY 1)`: "between 0 and 1",
 		`SELECT 1 + 'a'::date`:                                "date",

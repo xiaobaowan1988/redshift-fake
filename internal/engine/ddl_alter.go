@@ -140,8 +140,16 @@ func (s *Session) alterOne(ctx context.Context, tx *txState, t *txTable, op sql.
 
 	case sql.AlterRenameTable:
 		newName := strings.ToLower(op.NewName)
-		if sc, _ := schemaOf(t.name); sc != "public" && !strings.Contains(newName, ".") {
+		if rel, ok := strings.CutPrefix(newName, "public."); ok {
+			newName = rel // ALTER TABLE ... SET SCHEMA public
+		} else if sc, _ := schemaOf(t.name); sc != "public" && !strings.Contains(newName, ".") {
 			newName = sc + "." + newName
+		}
+		if newName == t.name {
+			return t.name, nil
+		}
+		if sc, _ := schemaOf(newName); sc != "public" && !tx.hasSchema(sc) {
+			return "", fmt.Errorf("schema %q does not exist", sc)
 		}
 		if tx.exists(newName) {
 			return "", fmt.Errorf("%w: %s", catalog.ErrExists, newName)

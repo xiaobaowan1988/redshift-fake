@@ -93,13 +93,24 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
 - DML：`INSERT VALUES / SELECT / DEFAULT VALUES`、`UPDATE … [FROM …]`、`DELETE [FROM] … [USING …]`、
   `MERGE INTO … USING … ON … WHEN [NOT] MATCHED [AND 条件] THEN UPDATE|DELETE|INSERT|DO NOTHING …`（多个 WHEN 子句按顺序取第一个成立的，
   另支持 `WHEN NOT MATCHED BY SOURCE`）与 `MERGE … REMOVE DUPLICATES`、
-  `COPY t FROM 'path' [CSV|PARQUET] [IGNOREHEADER] [DELIMITER 'x']`、`UNLOAD`、`VACUUM [FULL|SORT ONLY|DELETE ONLY|REINDEX] [t] [TO n PERCENT]`、
+  `UPDATE … SET (a, b) = (x, y)`、`INSERT / UPDATE … DEFAULT`、
+  `COPY t [(cols)] FROM 's3://…' [FORMAT] [CSV [QUOTE 'q'] | JSON 'auto'|'auto ignorecase'|'s3://jsonpaths' | PARQUET] [DELIMITER 'x'] [GZIP|BZIP2|ZSTD] [IGNOREHEADER n]
+  [NULL AS 'x'] [EMPTYASNULL] [BLANKSASNULL] [TRIMBLANKS] [REMOVEQUOTES] [ESCAPE] [FILLRECORD] [IGNOREBLANKLINES] …`（默认格式与 Redshift 相同：以 `|` 分隔的文本）、
+  `UNLOAD ('select …') TO 's3://prefix' [CSV | JSON | PARQUET] [DELIMITER] [HEADER] [GZIP|ZSTD] [PARTITION BY (c)] [PARALLEL OFF] [NULL AS] [ADDQUOTES] [ESCAPE]`
+  （文件按 Redshift 的规则命名：`<prefix>0000_part_00[.gz|.zst|.parquet]`，`PARALLEL OFF` 时为 `<prefix>000`，分区目录为 `c=v/`）、`VACUUM [FULL|SORT ONLY|DELETE ONLY|REINDEX] [t] [TO n PERCENT]`、
   `ANALYZE [t] [PREDICATE COLUMNS]`、`ANALYZE COMPRESSION`。
+- 查询补充：`SELECT * EXCLUDE (c, …)`、`GROUP BY ALL`、`x op ANY|ALL (SELECT …)` 与 `(a, b) IN (SELECT …)`、
+  `generate_series(a, b[, step])`（FROM 子句或选择列表）、`pg_get_cols(…)` / `pg_get_late_binding_view_cols()`、`#列名`、`timestamp 'epoch' + n * interval '1 second'`。
+- 元数据：`SHOW TABLES FROM SCHEMA db.s`、`SHOW COLUMNS FROM TABLE db.s.t`、`SHOW SCHEMAS FROM DATABASE db`、`SHOW DATABASES`、`SHOW FUNCTIONS FROM SCHEMA db.s`
+  （均支持 `LIKE 'p'` 与 `LIMIT n`），`SHOW TABLE t` / `SHOW VIEW v` / `SHOW EXTERNAL TABLE t` / `SHOW PROCEDURE p` 输出 DDL，`SHOW GRANTS …`（权限不记录，返回空表）；
+  `CREATE EXTERNAL SCHEMA … FROM DATA CATALOG|HIVE METASTORE|POSTGRES|REDSHIFT …`、`ALTER SCHEMA s RENAME TO s2`、`ALTER TABLE|VIEW t SET SCHEMA s`、`CREATE / DROP DATABASE`（接受并忽略）。
 - 其它：`BEGIN/COMMIT/ROLLBACK/ABORT`、`EXPLAIN [ANALYZE|VERBOSE]`、`PREPARE / EXECUTE / DEALLOCATE`、`SHOW …`、`SET / RESET …`（`query_group` 不匹配队列时走默认队列）、
   `GRANT / REVOKE / CREATE USER|GROUP|ROLE / ALTER DEFAULT PRIVILEGES / LOCK`（接受并忽略）、
   `CREATE DATASHARE s`、`ALTER DATASHARE s ADD TABLE t`、`CREATE DATABASE d FROM DATASHARE s`（之后用 `d.t` 访问）。
 
-`internal/engine/redshift_syntax_test.go` 是一份约 175 条的 Redshift 语法清单（覆盖以上各类，包括存储过程、Python UDF、HLLSKETCH、GEOMETRY），逐条执行并要求全部成功。
+`internal/engine/redshift_syntax_test.go` 是一份约 175 条的 Redshift 语法清单（覆盖以上各类，包括存储过程、Python UDF、HLLSKETCH、GEOMETRY），
+`internal/engine/redshift_syntax2_test.go` 是第二份 220 条的清单（COPY / UNLOAD 各选项、SHOW 元数据命令、SVV_ALL_* 系统视图、正则函数的完整参数、SUPER 数组函数、
+`OBJECT_TRANSFORM`、`EXCLUDE`、`GROUP BY ALL` 等），两份均逐条执行并要求全部成功；`redshift_values2_test.go` 再逐项核对第二份清单中新增函数与命令的结果。
 
 改写方式：`UPDATE … FROM` / `DELETE … USING` / 带子查询的 DML 先用一条连接查询找出目标行，再按整行内容匹配（内容完全相同的行无法被任何谓词区分，
 因此结果与按行号匹配相同）；`MERGE` 在一个事务里先用查询算出每行命中的 WHEN 子句（待插入行、待更新 / 删除的目标行），再一次性改写目标表并插入；`GROUPING SETS` 展开为 `UNION ALL`；
@@ -115,7 +126,8 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
 | 2 Redshift 方言预词法 | 在 libpg_query 的 token 流上剥离 / 记录 `DISTKEY SORTKEY [INTERLEAVED] DISTSTYLE ENCODE IDENTITY BACKUP`、`TOP n`、`LISTAGG(DISTINCT …)`，`COPY` / `UNLOAD` / `CREATE EXTERNAL TABLE` 走专用解析器 | `internal/sql/prelex.go` `internal/sql/parser.go` |
 | 3 pg_query_go AST | 真正的 PostgreSQL 17 语法树翻译为引擎 AST：CTE、集合运算、`OFFSET`、`USING`、`NULLS FIRST/LAST`、视图、`SELECT INTO`、`PREPARE / EXECUTE / DEALLOCATE` | `internal/sql/pg.go` |
 | 4 Binder | `DATE / TIMESTAMP / SUPER` 类型与隐式转换、约 80 个 Redshift 函数（`GETDATE DATEADD DATEDIFF DATE_TRUNC NVL NVL2 DECODE LISTAGG MEDIAN PERCENTILE_CONT JSON_EXTRACT_PATH_TEXT` …）、`INTERVAL` 运算、SUPER 路径导航、PK / UNIQUE / FK 只记录不强制、`NOT NULL` / `DEFAULT` / `IDENTITY` 生效 | `internal/plan/rsbind.go` `internal/expr/funcs.go` |
-| 5 虚拟系统目录 | `pg_catalog.*`（`pg_class pg_attribute pg_type pg_namespace pg_constraint pg_attrdef pg_index pg_collation pg_inherits` …）、`information_schema.*`、`pg_table_def`、`svv_table_info`、`stl_query`、`stl_load_errors`，足以让 psql 的 `\dt` / `\d t` 与 JDBC `getColumns` 正常工作 | `internal/engine/syscat.go` |
+| 5 虚拟系统目录 | `pg_catalog.*`（`pg_class pg_attribute pg_type pg_namespace pg_constraint pg_attrdef pg_index pg_collation pg_inherits` …）、`information_schema.*`、`pg_table_def`、`svv_table_info`、`svv_tables / svv_columns / svv_all_schemas / svv_all_tables / svv_all_columns`、`svv_redshift_schemas / tables / columns / databases`、
+`svv_external_schemas / svv_external_tables`、`stv_tbl_perm`、`stv_recents`、`stl_query`、`stl_load_errors`，足以让 psql 的 `\dt` / `\d t` 与 JDBC `getColumns` 正常工作 | `internal/engine/syscat.go` |
 
 协议层把 `$n` 参数按声明类型（未声明时按无类型字符串字面量）代入语句文本后交给同一条解析路径，因此扩展协议与简单协议的语义完全一致；
 未加别名的输出列按 PostgreSQL 规则命名（`count`、`sum`、`?column?` …）。
@@ -162,6 +174,8 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 - `TIME / TIMETZ` 以文本保存，`VARBYTE` 以十六进制文本保存，`HLLSKETCH` 以 JSON 文本保存，`GEOMETRY / GEOGRAPHY` 以十六进制 EWKB 文本保存
   （系统目录里显示为 varchar；`'POINT(1 2)'::geometry` 保留原文本，各 ST_ 函数都能读入）。HLL 的哈希函数 Redshift 未公开，因此同一数据得到的草图与 Redshift 不逐位相同（基数估计的精度相同），
   Redshift 导出的草图之间可以照常合并和求基数，但不要与本引擎生成的草图混合合并；草图总以稀疏 JSON 输出，不转换为 dense 形式（其二进制布局同样未公开）。
+- `CURRENT_SETTING` 返回固定的默认值，`SET_CONFIG` 只返回新值而不改变会话（会话参数请用 `SET`）；`SLICE_NUM()` 总是 0；`CURRENT_AWS_ACCOUNT()` 返回占位账号。
+  `GRANT / REVOKE` 不记录权限，`SHOW GRANTS` 因此为空。COPY 读取 GZIP / BZIP2 / ZSTD（也按 `.gz / .bz2 / .zst` 后缀识别），UNLOAD 写出 GZIP / ZSTD，不支持 UNLOAD 的 BZIP2、LZOP、固定宽度（`FIXEDWIDTH`）以及 ORC / Avro 的 COPY 输入。
 - GEOMETRY 只支持二维平面几何；GEOGRAPHY 的球面度量只有 `ST_DistanceSphere`。
 - `WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中。
 - `ALTER COLUMN … TYPE` 只改 VARCHAR 长度（与 Redshift 一致）；`ANALYZE COMPRESSION` 返回的编码建议是启发式的。

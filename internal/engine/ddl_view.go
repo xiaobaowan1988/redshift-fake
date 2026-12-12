@@ -1,20 +1,14 @@
 package engine
 
 import (
-	"bytes"
 	"context"
-	"encoding/csv"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
-	"github.com/xiaobaowan1988/redshift-fake/internal/format"
 	"github.com/xiaobaowan1988/redshift-fake/internal/plan"
 	"github.com/xiaobaowan1988/redshift-fake/internal/sql"
-	"github.com/xiaobaowan1988/redshift-fake/internal/storage"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
 
@@ -24,10 +18,12 @@ import (
 // references to it into a derived table. The schema is computed from the
 // plan so the catalog views can describe its columns.
 func (s *Session) createView(ctx context.Context, st *sql.CreateView) (*types.Result, error) {
-	if strings.Contains(st.Name, ".") {
-		return nil, fmt.Errorf("cannot create views in another database")
-	}
 	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
+		name, err := s.qualifyNew(tx, strings.ToLower(st.Name))
+		if err != nil {
+			return nil, err
+		}
+		st.Name = name
 		if t, err := tx.table(ctx, st.Name); err == nil {
 			if !st.Replace || t.m.View == nil {
 				return nil, fmt.Errorf("%w: %s", catalog.ErrExists, st.Name)
@@ -165,6 +161,33 @@ func (s *Session) identityValues(ctx context.Context, table, col string, n int) 
 	return first, nil
 }
 
+// columnDefault is the value DEFAULT stands for in column i: the next
+// IDENTITY value, the DEFAULT expression or NULL.
+func (s *Session) columnDefault(ctx context.Context, m *catalog.Manifest, i int) (types.Value, error) {
+	col := m.Schema.Cols[i]
+	c := m.Constraints
+	if c != nil {
+		for _, id := range c.Identity {
+			if id == col.Name {
+				first, err := s.identityValues(ctx, m.Name, col.Name, 1)
+				return types.IntValue(first), err
+			}
+		}
+		if d, ok := c.Defaults[col.Name]; ok {
+			sel, err := sql.ParseSelect("SELECT " + d)
+			if err != nil {
+				return types.Value{}, fmt.Errorf("DEFAULT for %s: %w", col.Name, err)
+			}
+			e, err := plan.BindScalar(ctx, nil, "", sel.Items[0].Expr)
+			if err != nil {
+				return types.Value{}, err
+			}
+			return e.EvalSafe(nil)
+		}
+	}
+	return types.NullValue(col.Type), nil
+}
+
 // fillDefaults extends an INSERT's target columns with the table's
 // DEFAULT and IDENTITY columns that were not listed.
 func (s *Session) fillDefaults(ctx context.Context, m *catalog.Manifest, pos []int, rows [][]types.Value) ([]int, [][]types.Value, error) {
@@ -221,84 +244,3 @@ func (s *Session) fillDefaults(ctx context.Context, m *catalog.Manifest, pos []i
 }
 
 // ---- UNLOAD ----
-
-// unload runs a query and writes its result to a local path or an object
-// store prefix as one file (data_000.csv / data_000.parquet). A path that
-// ends in "/" or names a directory is used as a prefix.
-func (s *Session) unload(ctx context.Context, st *sql.Unload) (*types.Result, error) {
-	saved := s.Settings.ResultCache
-	s.Settings.ResultCache = false
-	r, _, err := s.query(ctx, st.Query, false)
-	s.Settings.ResultCache = saved
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	ext := "csv"
-	switch st.Format {
-	case "parquet":
-		ext = "parquet"
-		cols := make([]types.Column, len(r.Columns))
-		for i, c := range r.Columns {
-			cols[i] = c
-			if c.Type == types.Unknown {
-				cols[i].Type = types.String
-			}
-		}
-		if err := format.WriteParquet(&buf, &types.Schema{Cols: uniqueNames(cols)}, r.Rows, 1<<16); err != nil {
-			return nil, err
-		}
-	default:
-		w := csv.NewWriter(&buf)
-		if st.Delimiter != "" {
-			w.Comma = []rune(st.Delimiter)[0]
-		}
-		if st.Header {
-			h := make([]string, len(r.Columns))
-			for i, c := range r.Columns {
-				h[i] = c.Name
-			}
-			_ = w.Write(h)
-		}
-		rec := make([]string, len(r.Columns))
-		for _, row := range r.Rows {
-			for i, v := range row {
-				rec[i] = ""
-				if !v.Null {
-					rec[i] = v.String()
-				}
-			}
-			_ = w.Write(rec)
-		}
-		w.Flush()
-		if err := w.Error(); err != nil {
-			return nil, err
-		}
-	}
-	name := "data_000." + ext
-	if strings.HasPrefix(st.Path, "s3://") {
-		key := strings.TrimPrefix(strings.TrimPrefix(st.Path, "s3://"), "/")
-		if key == "" || strings.HasSuffix(key, "/") {
-			key += name
-		} else {
-			key += "_000." + ext
-		}
-		if err := storage.PutBytes(s.e.Cat.Objects, key, buf.Bytes()); err != nil {
-			return nil, err
-		}
-	} else {
-		p := strings.TrimPrefix(st.Path, "file://")
-		if fi, err := os.Stat(p); (err == nil && fi.IsDir()) || strings.HasSuffix(p, "/") {
-			p = filepath.Join(p, name)
-		} else {
-			p += "_000." + ext
-		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
-			return nil, err
-		}
-	}
-	return msg("UNLOAD %d", len(r.Rows)), nil
-}

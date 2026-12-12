@@ -272,6 +272,8 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 		return s.delete(ctx, st)
 	case *sql.Update:
 		return s.update(ctx, st)
+	case *sql.RenameSchema:
+		return s.renameSchema(ctx, st)
 	case *sql.Vacuum:
 		return s.vacuum(ctx, st)
 	case *sql.Analyze:
@@ -288,6 +290,8 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 		return s.refreshMV(ctx, st.Name)
 	case *sql.Show:
 		return s.show(ctx, st.What)
+	case *sql.ShowObject:
+		return s.showObject(ctx, st)
 	case *sql.Set:
 		return s.set(st)
 	case *sql.Noop:

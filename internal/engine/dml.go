@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -128,6 +127,15 @@ func (s *Session) insert(ctx context.Context, st *sql.Insert) (*types.Result, er
 			for _, nr := range st.Rows {
 				row := make([]types.Value, len(nr))
 				for i, n := range nr {
+					if n.Kind == sql.NFunc && n.Name == sql.DefaultMarker {
+						if i >= len(pos) {
+							return nil, fmt.Errorf("INSERT has more expressions than target columns")
+						}
+						if row[i], err = s.columnDefault(ctx, t.m, pos[i]); err != nil {
+							return nil, err
+						}
+						continue
+					}
 					e, err := plan.BindScalar(ctx, nil, "", n)
 					if err != nil {
 						return nil, err
@@ -214,182 +222,6 @@ type objReadCloser struct {
 }
 
 func (o objReadCloser) Close() error { return o.obj.Close() }
-
-const copyChunkRows = 1 << 20
-
-func (s *Session) copyFrom(ctx context.Context, st *sql.Copy) (*types.Result, error) {
-	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
-		t, err := tx.table(ctx, st.Table)
-		if err != nil {
-			return nil, err
-		}
-		if err := writable(t.m); err != nil {
-			return nil, err
-		}
-		fm := strings.ToLower(st.Format)
-		if fm == "" {
-			fm = "csv"
-		}
-		opens, names, err := s.e.copySources(st.Path)
-		if err != nil {
-			return nil, err
-		}
-		errs := &loadErrorSink{e: s.e, table: st.Table, max: st.MaxError}
-		var total int64
-		var pending []*vector.Batch
-		pendingRows := 0
-		flush := func() error {
-			if pendingRows == 0 {
-				return nil
-			}
-			files, err := s.e.Cat.WriteFiles(t.m, pending, s.e.writeOpts())
-			if err != nil {
-				return err
-			}
-			pending, pendingRows = nil, 0
-			return tx.addFiles(t, files)
-		}
-		add := func(b *vector.Batch) error {
-			if b.Count() == 0 {
-				return nil
-			}
-			pending = append(pending, b)
-			pendingRows += b.Count()
-			total += int64(b.Count())
-			if pendingRows >= copyChunkRows {
-				return flush()
-			}
-			return nil
-		}
-		for i, open := range opens {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if fm == "csv" {
-				err = copyCSV(open, names[i], t.m, st, errs, add)
-			} else {
-				err = s.e.copyFormat(names[i], fm, &t.m.Schema, add)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("COPY %s: %w", names[i], err)
-			}
-		}
-		if err := flush(); err != nil {
-			return nil, err
-		}
-		return msg("COPY %d", total), nil
-	})
-}
-
-func copyCSV(open func() (io.ReadCloser, error), name string, m *catalog.Manifest, st *sql.Copy, errs *loadErrorSink, add func(*vector.Batch) error) error {
-	ts := make([]types.Type, len(m.Schema.Cols))
-	for i, c := range m.Schema.Cols {
-		ts[i] = c.Type
-	}
-	rc, err := open()
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
-	r := csv.NewReader(rc)
-	r.ReuseRecord = true
-	r.FieldsPerRecord = -1
-	if st.Delimiter != "" {
-		r.Comma = []rune(st.Delimiter)[0]
-	}
-	line := 0
-	if st.Header {
-		line++
-		if _, err := r.Read(); err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return err
-		}
-	}
-	builders := make([]*vector.Builder, len(ts))
-	reset := func() {
-		for i, t := range ts {
-			builders[i] = vector.NewBuilder(t, 1<<16)
-		}
-	}
-	emit := func() error {
-		if builders[0].Len() == 0 {
-			return nil
-		}
-		b := &vector.Batch{Vecs: make([]*vector.Vector, len(ts))}
-		for i, bl := range builders {
-			b.Vecs[i] = bl.Build()
-		}
-		b.N = b.Vecs[0].Len
-		reset()
-		return add(b)
-	}
-	reset()
-	row := make([]types.Value, len(ts))
-	for {
-		rec, err := r.Read()
-		if err == io.EOF {
-			break
-		}
-		line++
-		if err != nil {
-			if lerr := errs.add(LoadError{File: name, Line: line, Code: 1200, Reason: err.Error()}); lerr != nil {
-				return lerr
-			}
-			continue
-		}
-		bad := func(col int, field string, reason string, code int) error {
-			le := LoadError{File: name, Line: line, Code: code, Reason: reason, RawLine: strings.Join(rec, string(r.Comma)), RawField: field}
-			if col >= 0 {
-				le.Column, le.Type, le.Position = m.Schema.Cols[col].Name, ts[col].SQLName(), col+1
-			}
-			return errs.add(le)
-		}
-		if len(rec) != len(ts) {
-			if err := bad(-1, "", fmt.Sprintf("Delimiter not found: expected %d columns, found %d", len(ts), len(rec)), 1214); err != nil {
-				return err
-			}
-			continue
-		}
-		ok := true
-		for i, f := range rec {
-			if f == `\N` || (f == "" && ts[i] != types.String) {
-				row[i] = types.NullValue(ts[i])
-				continue
-			}
-			v, err := types.ParseValue(ts[i], f)
-			if err != nil {
-				if err := bad(i, f, "Invalid digit, Value '"+f+"', Pos 0, Type: "+ts[i].SQLName(), 1207); err != nil {
-					return err
-				}
-				ok = false
-				break
-			}
-			row[i] = v
-		}
-		if ok {
-			if err := checkNotNull(m, row); err != nil {
-				if err := bad(-1, "", err.Error(), 1213); err != nil {
-					return err
-				}
-				ok = false
-			}
-		}
-		if !ok {
-			continue
-		}
-		for i, v := range row {
-			builders[i].Append(v)
-		}
-		if builders[0].Len() >= 1<<16 {
-			if err := emit(); err != nil {
-				return err
-			}
-		}
-	}
-	return emit()
-}
 
 // copyFormat loads a columnar file (parquet, col, ...) through the format
 // registry. Local files are staged into the object store first.
@@ -571,6 +403,21 @@ func (s *Session) update(ctx context.Context, st *sql.Update) (*types.Result, er
 		t, err := tx.table(ctx, st.Table)
 		if err != nil {
 			return nil, err
+		}
+		for i, sc := range st.Sets {
+			if sc.Expr.Kind == sql.NFunc && sc.Expr.Name == sql.DefaultMarker {
+				d := "NULL"
+				if c := t.m.Constraints; c != nil {
+					if v, ok := c.Defaults[strings.ToLower(sc.Col)]; ok {
+						d = v
+					}
+				}
+				sel, err := sql.ParseSelect("SELECT " + d)
+				if err != nil {
+					return nil, err
+				}
+				st.Sets[i].Expr = sel.Items[0].Expr
+			}
 		}
 		if err := writable(t.m); err != nil {
 			return nil, err

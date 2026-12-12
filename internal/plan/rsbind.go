@@ -16,6 +16,12 @@ func isIntervalLit(n *sql.Node) bool {
 	return n != nil && n.Kind == sql.NCast && n.TypeName == "interval"
 }
 
+// isIntervalExpr reports an interval literal, optionally scaled (k * INTERVAL).
+func isIntervalExpr(n *sql.Node) bool {
+	return isIntervalLit(n) || (n != nil && n.Kind == sql.NBin && n.Op == "*" && len(n.Args) == 2 &&
+		(isIntervalLit(n.Args[0]) || isIntervalLit(n.Args[1])))
+}
+
 // bindIntervalArith binds x ± INTERVAL 'literal' (and INTERVAL + x) as
 // rsf_add_interval(x, months, micros).
 func (b *builder) bindIntervalArith(n *sql.Node, post *postAgg) (*expr.Expr, error) {
@@ -35,11 +41,20 @@ func (b *builder) bindIntervalArith(n *sql.Node, post *postAgg) (*expr.Expr, err
 		}
 		return expr.Const(types.StringValue(expr.FormatMonthsInterval(m1+m2, u1+u2))), nil
 	}
-	if isIntervalLit(l) && !isIntervalLit(r) && n.Op == "+" {
+	if isIntervalExpr(l) && !isIntervalExpr(r) && n.Op == "+" {
 		l, r = r, l
 	}
-	if isIntervalLit(l) || (n.Op != "+" && n.Op != "-") {
+	if isIntervalExpr(l) || (n.Op != "+" && n.Op != "-") {
 		return nil, fmt.Errorf("unsupported INTERVAL expression %s", n)
+	}
+	var factor *sql.Node
+	if !isIntervalLit(r) {
+		// k * INTERVAL 'x' or INTERVAL 'x' * k
+		if isIntervalLit(r.Args[0]) {
+			factor, r = r.Args[1], r.Args[0]
+		} else {
+			factor, r = r.Args[0], r.Args[1]
+		}
 	}
 	iv := r.Args[0]
 	if iv.Kind != sql.NLit || iv.Val.Null {
@@ -62,8 +77,21 @@ func (b *builder) bindIntervalArith(n *sql.Node, post *postAgg) (*expr.Expr, err
 	if !x.T.IsTemporal() {
 		return nil, fmt.Errorf("operator %s is not defined for %s and interval", n.Op, x.T.SQLName())
 	}
+	me, ue := expr.Const(types.IntValue(months)), expr.Const(types.IntValue(micros))
+	if factor != nil {
+		scale := func(v int64) (*expr.Expr, error) {
+			mul := &sql.Node{Kind: sql.NBin, Op: "*", Args: []*sql.Node{{Kind: sql.NLit, Val: types.IntValue(v)}, factor}}
+			return b.bind(&sql.Node{Kind: sql.NCast, TypeName: "bigint", Args: []*sql.Node{mul}}, post)
+		}
+		if me, err = scale(months); err != nil {
+			return nil, err
+		}
+		if ue, err = scale(micros); err != nil {
+			return nil, err
+		}
+	}
 	return &expr.Expr{Kind: expr.KFunc, Name: "rsf_add_interval", T: types.Timestamp,
-		Args: []*expr.Expr{x, expr.Const(types.IntValue(months)), expr.Const(types.IntValue(micros))}}, nil
+		Args: []*expr.Expr{x, me, ue}}, nil
 }
 
 // superPath resolves a dotted reference whose prefix is a SUPER column

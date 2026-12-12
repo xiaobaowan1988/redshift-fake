@@ -428,6 +428,9 @@ func prelex(src string) (string, *rsMeta, error) {
 			continue
 		}
 	}
+	if err := prelexMore(src, toks, drop, repl); err != nil {
+		return "", nil, err
+	}
 	// ALTER TABLE ... ADD [COLUMN] c type ENCODE x
 	if len(toks) > 1 && toks[0].lower == "alter" && toks[1].lower == "table" {
 		for j := 2; j+1 < len(toks); j++ {

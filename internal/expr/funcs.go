@@ -466,12 +466,19 @@ func init() {
 		})},
 		"split_part": {min: 3, max: 3, typ: fixed(types.String), eval: strFn(func(a []types.Value) string {
 			n := int(ival(a[2]))
-			if n <= 0 {
-				panic(RuntimeError("field position must be greater than zero"))
+			if n == 0 {
+				panic(RuntimeError("field position must not be zero"))
 			}
 			parts := []string{a[0].String()}
 			if d := a[1].String(); d != "" {
 				parts = strings.Split(a[0].String(), d)
+			}
+			if n < 0 {
+				// negative positions count from the end
+				n = len(parts) + n + 1
+				if n <= 0 {
+					return ""
+				}
 			}
 			if n > len(parts) {
 				return ""

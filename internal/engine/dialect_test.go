@@ -116,7 +116,7 @@ func TestDialectDDLAndUtility(t *testing.T) {
 	// UNLOAD
 	dir := t.TempDir()
 	f.exec(fmt.Sprintf(`UNLOAD ('SELECT r_name, r_zone FROM regions WHERE r_zone = ''z1'' ORDER BY r_name') TO '%s/' IAM_ROLE 'arn:aws:iam::0:role/x' FORMAT AS CSV HEADER ALLOWOVERWRITE PARALLEL OFF`, dir))
-	b, err := os.ReadFile(filepath.Join(dir, "data_000.csv"))
+	b, err := os.ReadFile(filepath.Join(dir, "000"))
 	if err != nil {
 		t.Fatal(err)
 	}

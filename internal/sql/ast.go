@@ -287,6 +287,7 @@ type SelectItem struct {
 	Alias     string
 	Star      bool
 	StarTable string
+	Exclude   []string // SELECT * EXCLUDE c, ...
 }
 
 type FromItem struct {
@@ -408,11 +409,17 @@ type CreateView struct {
 
 // Unload is UNLOAD ('query') TO 'path' [options].
 type Unload struct {
-	Query     *Select
-	Path      string
-	Format    string // csv, parquet
-	Header    bool
-	Delimiter string
+	Query       *Select
+	Path        string
+	Format      string // text (delimited), csv, parquet, json
+	Header      bool
+	Delimiter   string
+	NullAs      string
+	PartitionBy []string
+	Compression string // gzip, bzip2, zstd
+	Single      bool   // PARALLEL OFF
+	AddQuotes   bool
+	Escape      bool
 }
 
 // Noop is a statement accepted for compatibility that does nothing
@@ -473,11 +480,29 @@ type Insert struct {
 
 type Copy struct {
 	Table     string
+	Cols      []string // column list; nil: all columns
 	Path      string
-	Format    string
+	Format    string // csv (delimited text), json, parquet
+	CSV       bool   // CSV quoting rules (otherwise plain delimited text)
 	Header    bool
 	Delimiter string
 	MaxError  int // bad rows skipped (and logged to stl_load_errors) before failing
+	// JSONPaths is FORMAT AS JSON 'auto' | 'auto ignorecase' | 'noshred' | a
+	// jsonpaths file.
+	JSONPaths        string
+	Quote            string
+	NullAs           string
+	NullSet          bool
+	Compression      string // gzip, bzip2, lzop, zstd
+	EmptyAsNull      bool
+	BlanksAsNull     bool
+	TrimBlanks       bool
+	RemoveQuotes     bool
+	Escape           bool
+	TruncateColumns  bool
+	ExplicitIDs      bool
+	FillRecord       bool
+	IgnoreBlankLines bool
 }
 
 type Delete struct {

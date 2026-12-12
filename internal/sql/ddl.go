@@ -13,6 +13,9 @@ import (
 type CreateSchema struct {
 	Name        string
 	IfNotExists bool
+	// External is the source of CREATE EXTERNAL SCHEMA (e.g. "data
+	// catalog"), ExternalDB its DATABASE.
+	External, ExternalDB string
 }
 
 // AlterTable is ALTER TABLE name op[, op...].
@@ -188,6 +191,8 @@ func (t *translator) rename(r *pg.RenameStmt) (Stmt, error) {
 	case pg.ObjectType_OBJECT_COLUMN:
 		return &AlterTable{Name: rangeVarName(r.Relation), IfExists: r.MissingOk,
 			Ops: []AlterOp{{Kind: AlterRenameColumn, Name: r.Subname, NewName: r.Newname}}}, nil
+	case pg.ObjectType_OBJECT_SCHEMA:
+		return &RenameSchema{Name: strings.ToLower(r.Subname), NewName: strings.ToLower(r.Newname)}, nil
 	}
 	return &Noop{What: "ALTER " + strings.TrimPrefix(r.RenameType.String(), "OBJECT_")}, nil
 }
@@ -348,6 +353,20 @@ func (t *translator) ddlStmt(n *pg.Node) (Stmt, bool, error) {
 		return &Noop{What: "DROP USER"}, true, nil
 	case *pg.Node_AlterDefaultPrivilegesStmt:
 		return &Noop{What: "ALTER DEFAULT PRIVILEGES"}, true, nil
+	case *pg.Node_AlterObjectSchemaStmt:
+		a := x.AlterObjectSchemaStmt
+		switch a.ObjectType {
+		case pg.ObjectType_OBJECT_TABLE, pg.ObjectType_OBJECT_VIEW, pg.ObjectType_OBJECT_MATVIEW:
+			rel := strings.ToLower(a.Relation.Relname)
+			nn := strings.ToLower(a.Newschema) + "." + rel
+			return &AlterTable{Name: rangeVarName(a.Relation), IfExists: a.MissingOk,
+				Ops: []AlterOp{{Kind: AlterRenameTable, NewName: nn}}}, true, nil
+		}
+		return &Noop{What: "ALTER " + strings.TrimPrefix(a.ObjectType.String(), "OBJECT_")}, true, nil
+	case *pg.Node_CreatedbStmt:
+		return &Noop{What: "CREATE DATABASE"}, true, nil
+	case *pg.Node_DropdbStmt:
+		return &Noop{What: "DROP DATABASE"}, true, nil
 	case *pg.Node_AlterOwnerStmt:
 		return &Noop{What: "ALTER OWNER"}, true, nil
 	case *pg.Node_LockStmt:
@@ -416,6 +435,11 @@ type MergeAction struct {
 }
 
 func (*Merge) stmt() {}
+
+// RenameSchema is ALTER SCHEMA name RENAME TO new.
+type RenameSchema struct{ Name, NewName string }
+
+func (*RenameSchema) stmt() {}
 
 func (t *translator) merge(m *pg.MergeStmt) (Stmt, error) {
 	if len(m.ReturningList) > 0 {

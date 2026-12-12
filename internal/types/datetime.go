@@ -81,6 +81,9 @@ func ParseDate(s string) (int64, error) {
 // Zone offsets are converted to UTC.
 func ParseTimestamp(s string) (int64, error) {
 	s = strings.TrimSpace(s)
+	if strings.EqualFold(s, "epoch") {
+		return 0, nil
+	}
 	for _, l := range tsLayouts {
 		if t, err := time.Parse(l, s); err == nil {
 			return TimeToMicros(t), nil

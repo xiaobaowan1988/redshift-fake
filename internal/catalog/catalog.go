@@ -230,9 +230,18 @@ type Catalog struct {
 	// Schemas are user schemas besides public; their tables are stored as
 	// "schema.table".
 	Schemas map[string]bool `json:"schemas,omitempty"`
+	// ExternalSchemas records CREATE EXTERNAL SCHEMA: schema -> source
+	// and database.
+	ExternalSchemas map[string]ExternalSchema `json:"external_schemas,omitempty"`
 	// Functions are scalar SQL UDFs, keyed by "name/arity".
 	Functions map[string]*FuncDef `json:"functions,omitempty"`
 	Seq       int64               `json:"seq"`
+}
+
+// ExternalSchema is the source of an external schema.
+type ExternalSchema struct {
+	Source   string `json:"source"`
+	Database string `json:"database,omitempty"`
 }
 
 // FuncDef is a scalar SQL user-defined function.
