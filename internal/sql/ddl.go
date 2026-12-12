@@ -388,20 +388,31 @@ func dropNames(d *pg.DropStmt) []string {
 	return out
 }
 
-// Merge is MERGE INTO target USING source ON cond WHEN MATCHED THEN
-// UPDATE SET ... | DELETE WHEN NOT MATCHED THEN INSERT [(cols)] VALUES (...).
+// Merge is MERGE INTO target USING source ON cond followed by WHEN
+// clauses, each with an optional AND condition. The first clause whose
+// condition holds decides what happens to a row.
 type Merge struct {
 	Table, Alias string
 	Source       FromItem
 	On           *Node
-	Update       []SetClause // WHEN MATCHED THEN UPDATE
-	Delete       bool        // WHEN MATCHED THEN DELETE
-	Insert       bool        // WHEN NOT MATCHED THEN INSERT
-	InsertCols   []string
-	InsertVals   []*Node
+	Matched      []MergeAction // WHEN MATCHED [AND c] THEN UPDATE | DELETE | DO NOTHING
+	NotMatched   []MergeAction // WHEN NOT MATCHED [AND c] THEN INSERT | DO NOTHING
+	// NotMatchedBySource is WHEN NOT MATCHED BY SOURCE [AND c] THEN
+	// UPDATE | DELETE | DO NOTHING (conditions see target columns only).
+	NotMatchedBySource []MergeAction
 	// RemoveDuplicates is MERGE ... REMOVE DUPLICATES: matched rows are
 	// replaced by the source rows, and all source rows are inserted.
 	RemoveDuplicates bool
+}
+
+// MergeAction is one WHEN clause of MERGE.
+type MergeAction struct {
+	Cond       *Node       // nil: always
+	Update     []SetClause // UPDATE SET
+	Delete     bool        // DELETE
+	Insert     bool        // INSERT
+	InsertCols []string
+	InsertVals []*Node // nil with Insert: INSERT DEFAULT VALUES
 }
 
 func (*Merge) stmt() {}
@@ -430,39 +441,51 @@ func (t *translator) merge(m *pg.MergeStmt) (Stmt, error) {
 	}
 	for _, w := range m.MergeWhenClauses {
 		c := w.GetMergeWhenClause()
+		var act MergeAction
 		if c.Condition != nil {
-			return nil, errUnsupported("MERGE WHEN ... AND condition")
+			if act.Cond, err = t.expr(c.Condition); err != nil {
+				return nil, err
+			}
 		}
-		switch {
-		case c.MatchKind == pg.MergeMatchKind_MERGE_WHEN_MATCHED && c.CommandType == pg.CmdType_CMD_UPDATE:
+		switch c.CommandType {
+		case pg.CmdType_CMD_UPDATE:
 			for _, tg := range c.TargetList {
 				rt := tg.GetResTarget()
 				e, err := t.expr(rt.Val)
 				if err != nil {
 					return nil, err
 				}
-				out.Update = append(out.Update, SetClause{Col: rt.Name, Expr: e})
+				act.Update = append(act.Update, SetClause{Col: rt.Name, Expr: e})
 			}
-		case c.MatchKind == pg.MergeMatchKind_MERGE_WHEN_MATCHED && c.CommandType == pg.CmdType_CMD_DELETE:
-			out.Delete = true
-		case c.MatchKind == pg.MergeMatchKind_MERGE_WHEN_NOT_MATCHED_BY_TARGET && c.CommandType == pg.CmdType_CMD_INSERT:
-			out.Insert = true
+		case pg.CmdType_CMD_DELETE:
+			act.Delete = true
+		case pg.CmdType_CMD_INSERT:
+			act.Insert = true
 			for _, tg := range c.TargetList {
-				out.InsertCols = append(out.InsertCols, tg.GetResTarget().Name)
+				act.InsertCols = append(act.InsertCols, tg.GetResTarget().Name)
 			}
 			for _, v := range c.Values {
 				e, err := t.expr(v)
 				if err != nil {
 					return nil, err
 				}
-				out.InsertVals = append(out.InsertVals, e)
+				act.InsertVals = append(act.InsertVals, e)
 			}
-			if len(out.InsertVals) == 1 && out.InsertVals[0].Kind == NCol && out.InsertVals[0].Name == "__rsf_remove_duplicates" {
-				out.RemoveDuplicates, out.InsertVals = true, nil
+			if len(act.InsertVals) == 1 && act.InsertVals[0].Kind == NCol && act.InsertVals[0].Name == "__rsf_remove_duplicates" {
+				out.RemoveDuplicates = true
+				continue
 			}
-		case c.CommandType == pg.CmdType_CMD_NOTHING:
+		case pg.CmdType_CMD_NOTHING:
 		default:
 			return nil, errUnsupported("this MERGE action")
+		}
+		switch c.MatchKind {
+		case pg.MergeMatchKind_MERGE_WHEN_MATCHED:
+			out.Matched = append(out.Matched, act)
+		case pg.MergeMatchKind_MERGE_WHEN_NOT_MATCHED_BY_TARGET:
+			out.NotMatched = append(out.NotMatched, act)
+		default:
+			out.NotMatchedBySource = append(out.NotMatchedBySource, act)
 		}
 	}
 	return out, nil
