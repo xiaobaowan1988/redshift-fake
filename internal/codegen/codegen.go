@@ -9,9 +9,11 @@
 // Compiled libraries are cached on disk by the hash of their source, so a
 // query shape is compiled once per cluster (the "compile cache").
 //
-// Supported: aggregations without GROUP BY of count/sum/avg/min/max over
-// numeric expressions, with filters made of arithmetic, comparisons,
-// AND/OR/NOT, IS [NOT] NULL, IN over constants and int->float casts.
+// Supported: count/sum/avg/min/max over numeric expressions, with or
+// without GROUP BY on integer/boolean expressions (an open-addressing hash
+// table in the generated C), with filters made of arithmetic,
+// comparisons, AND/OR/NOT, IS [NOT] NULL, IN over constants and int->float
+// casts.
 package codegen
 
 /*
@@ -20,8 +22,19 @@ package codegen
 #include <stdint.h>
 #include <stdlib.h>
 
+typedef struct {
+	int64_t ngroups, cap;
+	int64_t *keys;
+	uint8_t *knull;
+	int64_t *iout;
+	double *fout;
+	int32_t *table;
+	int64_t tsize;
+} rsf_result;
+
 typedef void (*rsf_kernel_fn)(const void **cols, const uint8_t **nulls, int64_t n,
-                              const uint8_t *deleted, int64_t *iout, double *fout);
+                              const uint8_t *deleted, rsf_result *res);
+typedef void (*rsf_free_fn)(rsf_result *res);
 
 static void *rsf_open(const char *path, char **err) {
 	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -32,9 +45,11 @@ static void *rsf_open(const char *path, char **err) {
 static void *rsf_sym(void *h, const char *name) { return dlsym(h, name); }
 
 static void rsf_call(void *fn, const void **cols, const uint8_t **nulls, int64_t n,
-                     const uint8_t *deleted, int64_t *iout, double *fout) {
-	((rsf_kernel_fn)fn)(cols, nulls, n, deleted, iout, fout);
+                     const uint8_t *deleted, rsf_result *res) {
+	((rsf_kernel_fn)fn)(cols, nulls, n, deleted, res);
 }
+
+static void rsf_call_free(void *fn, rsf_result *res) { ((rsf_free_fn)fn)(res); }
 */
 import "C"
 
@@ -190,7 +205,13 @@ func (c *Compiler) build(key string, g *Generated) (*kernel, error) {
 	if fn == nil {
 		return nil, errors.New("rsf_kernel not found")
 	}
-	return &kernel{fn: fn, g: g}, nil
+	fsym := C.CString("rsf_free")
+	defer C.free(unsafe.Pointer(fsym))
+	free := C.rsf_sym(h, fsym)
+	if free == nil {
+		return nil, errors.New("rsf_free not found")
+	}
+	return &kernel{fn: fn, free: free, g: g}, nil
 }
 
 // ---- generation ----
@@ -199,6 +220,7 @@ func (c *Compiler) build(key string, g *Generated) (*kernel, error) {
 type Generated struct {
 	Source  string
 	ColT    []types.Type // scan column types (kernel inputs)
+	GroupT  []types.Type // GROUP BY key types
 	Aggs    []plan.AggCall
 	Partial bool
 }
@@ -299,6 +321,29 @@ func (g *gen) expr(e *expr.Expr) (string, string, error) {
 			return "", "", fmt.Errorf("unary %v", e.Op)
 		}
 		return v, nl, nil
+	case expr.KCase:
+		// branches are side-effect free: evaluate all, then select
+		var conds, cnulls, vals, vnulls []string
+		for i, a := range e.Args {
+			v, nl, err := g.expr(a)
+			if err != nil {
+				return "", "", err
+			}
+			if i%2 == 0 && i+1 < len(e.Args) {
+				conds, cnulls = append(conds, v), append(cnulls, nl)
+			} else {
+				vals, vnulls = append(vals, v), append(vnulls, nl)
+			}
+		}
+		v, nl := g.newTmp(e.T)
+		var sb strings.Builder
+		for i := range conds {
+			fmt.Fprintf(&sb, "if (!%s && %s) { %s = %s; %s = %s; } else ", cnulls[i], conds[i], v, vals[i], nl, vnulls[i])
+		}
+		last := len(vals) - 1
+		fmt.Fprintf(&sb, "{ %s = %s; %s = %s; }", v, vals[last], nl, vnulls[last])
+		g.emit("%s", sb.String())
+		return v, nl, nil
 	case expr.KIn:
 		if e.Neg {
 			return "", "", errors.New("NOT IN")
@@ -385,12 +430,17 @@ func subst(e *expr.Expr, layer []*expr.Expr) *expr.Expr {
 
 // Generate produces the C source for an aggregation pipeline.
 func Generate(agg *plan.Node) (*Generated, error) {
-	if agg.Kind != plan.KAgg || len(agg.Groups) > 0 || (agg.AggMode != plan.AggComplete && agg.AggMode != plan.AggPartial) {
-		return nil, errors.New("not a global raw aggregation")
+	if agg.Kind != plan.KAgg || (agg.AggMode != plan.AggComplete && agg.AggMode != plan.AggPartial) {
+		return nil, errors.New("not a raw aggregation")
 	}
 	for _, a := range agg.Aggs {
 		if a.Distinct {
 			return nil, errors.New("DISTINCT aggregates are interpreted")
+		}
+	}
+	for _, e := range agg.Groups {
+		if e.T != types.Int64 && e.T != types.Bool {
+			return nil, fmt.Errorf("GROUP BY key type %s", e.T)
 		}
 	}
 	// Collect the chain down to the scan.
@@ -435,11 +485,27 @@ func Generate(agg *plan.Node) (*Generated, error) {
 			g.emit("if (%s || !%s) continue;", nl, v)
 		}
 	}
-	// Aggregate updates. Slots: iout[2j] = count, iout[2j+1] = int value,
-	// fout[j] = float value.
+	// Group lookup: keys into k[]/kn[], then the group's state slots.
+	nk := len(agg.Groups)
+	for i, e := range agg.Groups {
+		v, nl, err := g.expr(subst(e, layer))
+		if err != nil {
+			return nil, err
+		}
+		out.GroupT = append(out.GroupT, e.T)
+		g.emit("k[%d] = %s ? 0 : (int64_t)%s; kn[%d] = %s;", i, nl, v, i, nl)
+	}
+	if nk > 0 {
+		g.emit("int64_t g = rsf_find(res, k, kn);")
+	} else {
+		g.emit("int64_t g = 0;")
+	}
+	g.emit("int64_t *io = res->iout + g * 2 * NA1; double *fo = res->fout + g * NA1;")
+	// Aggregate updates. Slots: io[2j] = count, io[2j+1] = int value,
+	// fo[j] = float value.
 	for j, a := range agg.Aggs {
 		if a.Arg == nil {
-			g.emit("iout[%d]++;", 2*j)
+			g.emit("io[%d]++;", 2*j)
 			continue
 		}
 		v, nl, err := g.expr(subst(a.Arg, layer))
@@ -449,12 +515,12 @@ func Generate(agg *plan.Node) (*Generated, error) {
 		t := a.Arg.T
 		switch a.Func {
 		case "count":
-			g.emit("iout[%d] += !%s;", 2*j, nl)
+			g.emit("io[%d] += !%s;", 2*j, nl)
 		case "sum", "avg":
 			if t == types.Float64 || a.Func == "avg" {
-				g.emit("if (!%s) { fout[%d] += %s; iout[%d]++; }", nl, j, v, 2*j)
+				g.emit("if (!%s) { fo[%d] += %s; io[%d]++; }", nl, j, v, 2*j)
 			} else {
-				g.emit("if (!%s) { iout[%d] += %s; iout[%d]++; }", nl, 2*j+1, v, 2*j)
+				g.emit("if (!%s) { io[%d] += %s; io[%d]++; }", nl, 2*j+1, v, 2*j)
 			}
 		case "min", "max":
 			cmp := "<"
@@ -462,19 +528,20 @@ func Generate(agg *plan.Node) (*Generated, error) {
 				cmp = ">"
 			}
 			if t == types.Float64 {
-				g.emit("if (!%s && (iout[%d] == 0 || %s %s fout[%d])) { fout[%d] = %s; } if (!%s) iout[%d]++;", nl, 2*j, v, cmp, j, j, v, nl, 2*j)
+				g.emit("if (!%s && (io[%d] == 0 || %s %s fo[%d])) { fo[%d] = %s; } if (!%s) io[%d]++;", nl, 2*j, v, cmp, j, j, v, nl, 2*j)
 			} else {
-				g.emit("if (!%s && (iout[%d] == 0 || %s %s iout[%d])) { iout[%d] = %s; } if (!%s) iout[%d]++;", nl, 2*j, v, cmp, 2*j+1, 2*j+1, v, nl, 2*j)
+				g.emit("if (!%s && (io[%d] == 0 || %s %s io[%d])) { io[%d] = %s; } if (!%s) io[%d]++;", nl, 2*j, v, cmp, 2*j+1, 2*j+1, v, nl, 2*j)
 			}
 		default:
 			return nil, fmt.Errorf("aggregate %s", a.Func)
 		}
 	}
 	var src strings.Builder
-	src.WriteString("#include <stdint.h>\n#include <math.h>\n")
-	src.WriteString("#define ISNULL(nb, i) ((nb) && (((nb)[(i) >> 3] >> ((i) & 7)) & 1))\n")
 	fmt.Fprintf(&src, "/* %s */\n", strings.ReplaceAll(agg.Explain(), "*/", "* /"))
-	src.WriteString("void rsf_kernel(const void **cols, const uint8_t **nulls, int64_t n, const uint8_t *deleted, int64_t *iout, double *fout) {\n")
+	fmt.Fprintf(&src, kernelPrelude, nk, len(agg.Aggs))
+	src.WriteString("void rsf_kernel(const void **cols, const uint8_t **nulls, int64_t n, const uint8_t *deleted, rsf_result *res) {\n")
+	src.WriteString("\tint64_t k[NK1]; uint8_t kn[NK1]; (void)k; (void)kn;\n")
+	src.WriteString("\tif (NK == 0 && res->ngroups == 0) rsf_newgroup(res, k, kn);\n")
 	src.WriteString("\tfor (int64_t r = 0; r < n; r++) {\n")
 	src.WriteString("\t\tif (deleted && ((deleted[r >> 3] >> (r & 7)) & 1)) continue;\n")
 	src.WriteString(g.body.String())
@@ -483,15 +550,107 @@ func Generate(agg *plan.Node) (*Generated, error) {
 	return out, nil
 }
 
+// kernelPrelude is the generated library's fixed part: the result
+// structure shared with Go and the group hash table (open addressing over
+// the integer keys and their NULL flags).
+const kernelPrelude = `#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#define ISNULL(nb, i) ((nb) && (((nb)[(i) >> 3] >> ((i) & 7)) & 1))
+#define NK %d
+#define NA %d
+#define NK1 (NK > 0 ? NK : 1)
+#define NA1 (NA > 0 ? NA : 1)
+typedef struct {
+	int64_t ngroups, cap;
+	int64_t *keys;
+	uint8_t *knull;
+	int64_t *iout;
+	double *fout;
+	int32_t *table;
+	int64_t tsize;
+} rsf_result;
+
+static int64_t rsf_newgroup(rsf_result *res, const int64_t *k, const uint8_t *kn) {
+	if (res->ngroups == res->cap) {
+		int64_t c = res->cap ? res->cap * 2 : 64;
+		res->keys = realloc(res->keys, sizeof(int64_t) * NK1 * c);
+		res->knull = realloc(res->knull, NK1 * c);
+		res->iout = realloc(res->iout, sizeof(int64_t) * 2 * NA1 * c);
+		res->fout = realloc(res->fout, sizeof(double) * NA1 * c);
+		memset(res->iout + 2 * NA1 * res->cap, 0, sizeof(int64_t) * 2 * NA1 * (c - res->cap));
+		memset(res->fout + NA1 * res->cap, 0, sizeof(double) * NA1 * (c - res->cap));
+		res->cap = c;
+	}
+	int64_t g = res->ngroups++;
+	memcpy(res->keys + g * NK1, k, sizeof(int64_t) * NK1);
+	memcpy(res->knull + g * NK1, kn, NK1);
+	return g;
+}
+
+static uint64_t rsf_hash(const int64_t *k, const uint8_t *kn) {
+	uint64_t h = 0x9E3779B97F4A7C15ULL;
+	for (int i = 0; i < NK; i++) {
+		h ^= (uint64_t)k[i] + (kn[i] ? 0x51ED270B27F4A7C5ULL : 0);
+		h *= 0xBF58476D1CE4E5B9ULL;
+		h ^= h >> 31;
+	}
+	return h;
+}
+
+static void rsf_rehash(rsf_result *res) {
+	int64_t size = res->tsize ? res->tsize * 2 : 1024;
+	free(res->table);
+	res->table = malloc(sizeof(int32_t) * size);
+	memset(res->table, 0xff, sizeof(int32_t) * size);
+	res->tsize = size;
+	for (int64_t g = 0; g < res->ngroups; g++) {
+		uint64_t i = rsf_hash(res->keys + g * NK1, res->knull + g * NK1) & (size - 1);
+		while (res->table[i] >= 0) i = (i + 1) & (size - 1);
+		res->table[i] = (int32_t)g;
+	}
+}
+
+static int64_t rsf_find(rsf_result *res, const int64_t *k, const uint8_t *kn) {
+	if ((res->ngroups + 1) * 2 > res->tsize) rsf_rehash(res);
+	uint64_t mask = res->tsize - 1;
+	uint64_t i = rsf_hash(k, kn) & mask;
+	for (;;) {
+		int32_t g = res->table[i];
+		if (g < 0) {
+			g = (int32_t)rsf_newgroup(res, k, kn);
+			res->table[i] = g;
+			return g;
+		}
+		const int64_t *gk = res->keys + (int64_t)g * NK1;
+		const uint8_t *gn = res->knull + (int64_t)g * NK1;
+		int eq = 1;
+		for (int j = 0; j < NK; j++) {
+			if (gk[j] != k[j] || gn[j] != kn[j]) { eq = 0; break; }
+		}
+		if (eq) return g;
+		i = (i + 1) & mask;
+	}
+}
+
+void rsf_free(rsf_result *res) {
+	free(res->keys); free(res->knull); free(res->iout); free(res->fout); free(res->table);
+	memset(res, 0, sizeof(*res));
+}
+
+`
+
 // ---- execution ----
 
 type kernel struct {
-	fn unsafe.Pointer
-	g  *Generated
+	fn   unsafe.Pointer
+	free unsafe.Pointer
+	g    *Generated
 }
 
-// Run executes the compiled loop over one RowGroup and returns one row of
-// partial aggregate state.
+// Run executes the compiled loop over one RowGroup and returns its partial
+// aggregate state: one row per group (group keys, then state columns).
 func (k *kernel) Run(cols []*vector.Vector, n int, deleted []byte) (*vector.Batch, error) {
 	nc := len(cols)
 	if nc != len(k.g.ColT) {
@@ -523,43 +682,74 @@ func (k *kernel) Run(cols []*vector.Vector, n int, deleted []byte) (*vector.Batc
 		}
 		ptrs[nc+i] = uintptr(nb)
 	}
-	na := len(k.g.Aggs)
-	iout := make([]int64, 2*na+1)
-	fout := make([]float64, na+1)
 	var del *C.uint8_t
 	if deleted != nil {
 		pin.Pin(&deleted[0])
 		del = (*C.uint8_t)(unsafe.Pointer(&deleted[0]))
 	}
-	pin.Pin(&iout[0])
-	pin.Pin(&fout[0])
-	C.rsf_call(k.fn, (*unsafe.Pointer)(base), (**C.uint8_t)(unsafe.Add(base, nc*int(unsafe.Sizeof(uintptr(0))))), C.int64_t(n), del,
-		(*C.int64_t)(unsafe.Pointer(&iout[0])), (*C.double)(unsafe.Pointer(&fout[0])))
+	res := (*C.rsf_result)(C.calloc(1, C.size_t(unsafe.Sizeof(C.rsf_result{}))))
+	defer C.free(unsafe.Pointer(res))
+	C.rsf_call(k.fn, (*unsafe.Pointer)(base), (**C.uint8_t)(unsafe.Add(base, nc*int(unsafe.Sizeof(uintptr(0))))), C.int64_t(n), del, res)
+	defer C.rsf_call_free(k.free, res)
 
-	// Render the partial state in the layout of plan.AggCall.StateTypes.
-	b := &vector.Batch{N: 1}
+	ng := int(res.ngroups)
+	nk, na := max(len(k.g.GroupT), 1), max(len(k.g.Aggs), 1)
+	var keys []int64
+	var knull []byte
+	var iout []int64
+	var fout []float64
+	if ng > 0 {
+		keys = unsafe.Slice((*int64)(unsafe.Pointer(res.keys)), ng*nk)
+		knull = unsafe.Slice((*byte)(unsafe.Pointer(res.knull)), ng*nk)
+		iout = unsafe.Slice((*int64)(unsafe.Pointer(res.iout)), ng*2*na)
+		fout = unsafe.Slice((*float64)(unsafe.Pointer(res.fout)), ng*na)
+	}
+	b := &vector.Batch{N: ng}
+	for c, t := range k.g.GroupT {
+		bl := vector.NewBuilder(t, ng)
+		for g := 0; g < ng; g++ {
+			if knull[g*nk+c] != 0 {
+				bl.AppendNull()
+			} else {
+				bl.Append(types.Value{Type: t, I: keys[g*nk+c]})
+			}
+		}
+		b.Vecs = append(b.Vecs, bl.Build())
+	}
+	// Partial state in the layout of plan.AggCall.StateTypes.
 	for j, a := range k.g.Aggs {
 		st := a.StateTypes()
-		cnt := iout[2*j]
-		switch a.Func {
-		case "count":
-			b.Vecs = append(b.Vecs, vector.FromValues(types.Int64, []types.Value{types.IntValue(cnt)}))
-		case "sum", "avg":
-			s := types.IntValue(iout[2*j+1])
-			if st[0] == types.Float64 {
-				s = types.FloatValue(fout[j])
-			}
-			b.Vecs = append(b.Vecs, vector.FromValues(st[0], []types.Value{s}), vector.FromValues(types.Int64, []types.Value{types.IntValue(cnt)}))
-		default:
-			v := types.NullValue(st[0])
-			if cnt > 0 {
+		b0 := vector.NewBuilder(st[0], ng)
+		var b1 *vector.Builder
+		if len(st) > 1 {
+			b1 = vector.NewBuilder(st[1], ng)
+		}
+		for g := 0; g < ng; g++ {
+			cnt := iout[g*2*na+2*j]
+			switch a.Func {
+			case "count":
+				b0.AppendInt(cnt)
+			case "sum", "avg":
 				if st[0] == types.Float64 {
-					v = types.FloatValue(fout[j])
+					b0.AppendFloat(fout[g*na+j])
 				} else {
-					v = types.Value{Type: st[0], I: iout[2*j+1]}
+					b0.AppendInt(iout[g*2*na+2*j+1])
+				}
+				b1.AppendInt(cnt)
+			default:
+				switch {
+				case cnt == 0:
+					b0.AppendNull()
+				case st[0] == types.Float64:
+					b0.AppendFloat(fout[g*na+j])
+				default:
+					b0.Append(types.Value{Type: st[0], I: iout[g*2*na+2*j+1]})
 				}
 			}
-			b.Vecs = append(b.Vecs, vector.FromValues(st[0], []types.Value{v}))
+		}
+		b.Vecs = append(b.Vecs, b0.Build())
+		if b1 != nil {
+			b.Vecs = append(b.Vecs, b1.Build())
 		}
 	}
 	return b, nil

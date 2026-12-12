@@ -53,6 +53,11 @@ func TestCodegenMatchesInterpreter(t *testing.T) {
 		`SELECT sum(a), count(*) FROM f WHERE a IN (1, 2, 3, 100) OR a / 0 > 1`,
 		`SELECT max(a), min(b) FROM f WHERE c > 1000`,
 		`SELECT sum(b * a), avg(c) FROM f WHERE b IS NOT NULL AND -a < 50`,
+		// GROUP BY: hash table in the generated code
+		`SELECT c, count(*), sum(a), avg(b), min(b), max(a) FROM f GROUP BY c ORDER BY c`,
+		`SELECT a % 7, e, count(b), sum(b) FROM f WHERE c < 300 GROUP BY a % 7, e ORDER BY 1, 2`,
+		`SELECT CASE WHEN b IS NULL THEN NULL ELSE c % 3 END k, count(*) FROM f GROUP BY 1 ORDER BY 1`,
+		`SELECT a, count(*) FROM f WHERE b > 500 GROUP BY a HAVING count(*) > 20 ORDER BY a`,
 	}
 	for _, q := range queries {
 		s.Settings.Codegen = false

@@ -356,7 +356,12 @@ func compileCodegenAgg(env *Env, n *plan.Node, k Kernel) (*pipeBuilder, error) {
 	} else {
 		m.AggMode = plan.AggFinal
 	}
-	m.Groups = nil
+	// The kernel emits rows of (group keys, states): re-aggregate them
+	// with the keys at their positions.
+	m.Groups = make([]*expr.Expr, len(n.Groups))
+	for i, g := range n.Groups {
+		m.Groups[i] = expr.Col(i, g.T, "")
+	}
 	agg := newAggBreaker(env, &m)
 	ap := &pipeline{src: src, sink: agg}
 	return &pipeBuilder{src: agg, deps: []*pipeline{ap}}, nil
