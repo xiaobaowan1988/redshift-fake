@@ -37,7 +37,7 @@ func (s *Session) Run(ctx context.Context, st sql.Stmt) (*types.Result, error) {
 // (EXECUTE does when its prepared statement does).
 func ReturnsRows(st sql.Stmt) bool {
 	switch st.(type) {
-	case *sql.Select, *sql.Show, *sql.Explain, *sql.ExecutePrepared, *sql.AnalyzeCompression:
+	case *sql.Select, *sql.Show, *sql.Explain, *sql.ExecutePrepared, *sql.AnalyzeCompression, *sql.Call:
 		return true
 	}
 	return false

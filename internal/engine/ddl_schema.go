@@ -209,7 +209,15 @@ func (v *txView) schemaNames() []string {
 
 // Function implements plan.FuncResolver.
 func (v *txView) Function(name string, n int) *catalog.FuncDef {
-	key := catalog.FuncKey(name, n)
+	return v.funcByKey(catalog.FuncKey(name, n))
+}
+
+// Procedure returns procedure name with n IN / INOUT parameters.
+func (v *txView) Procedure(name string, n int) *catalog.FuncDef {
+	return v.funcByKey(catalog.ProcKey(name, n))
+}
+
+func (v *txView) funcByKey(key string) *catalog.FuncDef {
 	if v.tx != nil {
 		if f, ok := v.tx.funcs[key]; ok {
 			return f
@@ -218,26 +226,65 @@ func (v *txView) Function(name string, n int) *catalog.FuncDef {
 	return v.snap.Cat.Functions[key]
 }
 
-func (s *Session) createFunction(ctx context.Context, st *sql.CreateFunction) (*types.Result, error) {
-	body := strings.TrimSpace(st.Body)
-	stmt, err := sql.Parse(body)
-	if err != nil {
-		return nil, fmt.Errorf("invalid function body: %w", err)
+// funcKeys lists the keys of the functions (or procedures) named name.
+func (v *txView) funcKeys(name string, procs bool) []string {
+	prefix := catalog.FuncKey(name, 0)
+	prefix = prefix[:len(prefix)-1]
+	if procs {
+		prefix = "proc:" + prefix
 	}
-	sel, ok := stmt.(*sql.Select)
-	if !ok || len(sel.Items) != 1 || len(sel.From) > 0 || sel.Items[0].Star {
-		return nil, errors.New("a SQL function body must be a single SELECT of one expression without FROM")
+	set := map[string]bool{}
+	for k, f := range v.snap.Cat.Functions {
+		set[k] = f != nil
 	}
-	for _, r := range sql.ScanParams(body) {
-		if r.N > len(st.ArgTypes) {
-			return nil, fmt.Errorf("function body refers to $%d but the function has %d arguments", r.N, len(st.ArgTypes))
+	if v.tx != nil {
+		for k, f := range v.tx.funcs {
+			set[k] = f != nil
 		}
 	}
-	def := &catalog.FuncDef{Name: st.Name, ArgTypes: st.ArgTypes, Ret: st.Ret, Body: body, Volatile: st.Volatile}
+	var out []string
+	for k, ok := range set {
+		if ok && strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (s *Session) createFunction(ctx context.Context, st *sql.CreateFunction) (*types.Result, error) {
+	def := &catalog.FuncDef{Name: st.Name, ArgTypes: st.ArgTypes, Ret: st.Ret, Volatile: st.Volatile,
+		ArgNames: st.ArgNames, ArgModes: st.ArgModes, Procedure: st.Procedure}
 	key := catalog.FuncKey(st.Name, len(st.ArgTypes))
+	what := "FUNCTION"
+	switch {
+	case st.Procedure:
+		def.Language, def.Body, what = "plpgsql", st.Body, "PROCEDURE"
+		key = catalog.ProcKey(st.Name, def.InArgs())
+	case st.Language == "plpythonu":
+		def.Language, def.Body = "plpythonu", st.Body
+		if _, err := types.ParseType(st.Ret); err != nil {
+			return nil, err
+		}
+	default:
+		body := strings.TrimSpace(st.Body)
+		stmt, err := sql.Parse(body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid function body: %w", err)
+		}
+		sel, ok := stmt.(*sql.Select)
+		if !ok || len(sel.Items) != 1 || len(sel.From) > 0 || sel.Items[0].Star {
+			return nil, errors.New("a SQL function body must be a single SELECT of one expression without FROM")
+		}
+		for _, r := range sql.ScanParams(body) {
+			if r.N > len(st.ArgTypes) {
+				return nil, fmt.Errorf("function body refers to $%d but the function has %d arguments", r.N, len(st.ArgTypes))
+			}
+		}
+		def.Body = body
+	}
 	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
-		if !st.Replace && tx.view().Function(st.Name, len(st.ArgTypes)) != nil {
-			return nil, fmt.Errorf("function %s already exists with the same argument types", st.Name)
+		if !st.Replace && tx.view().funcByKey(key) != nil {
+			return nil, fmt.Errorf("%s %s already exists with the same argument types", strings.ToLower(what), st.Name)
 		}
 		if tx.funcs == nil {
 			tx.funcs = map[string]*catalog.FuncDef{}
@@ -250,24 +297,50 @@ func (s *Session) createFunction(ctx context.Context, st *sql.CreateFunction) (*
 			c.Functions[key] = def
 			return nil
 		})
-		return msg("CREATE FUNCTION"), nil
+		return msg("CREATE %s", what), nil
 	})
 }
 
+// dropFunctions drops functions (or procedures: st.What "procedure").
+// Names are name/arity; arity -1 (no argument list) drops the only
+// overload.
 func (s *Session) dropFunctions(ctx context.Context, st *sql.Drop) (*types.Result, error) {
+	procs := st.What == "procedure"
+	what := "FUNCTION"
+	if procs {
+		what = "PROCEDURE"
+	}
 	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
-		for _, key := range st.Names {
-			name, _, _ := strings.Cut(key, "/")
-			if !strings.Contains(key, "/") {
-				key += "/0"
+		for _, nk := range st.Names {
+			name, ar, ok := strings.Cut(nk, "/")
+			n := -1
+			if ok {
+				fmt.Sscanf(ar, "%d", &n)
 			}
-			var n int
-			fmt.Sscanf(key[strings.LastIndex(key, "/")+1:], "%d", &n)
-			if tx.view().Function(name, n) == nil {
+			key := ""
+			if n >= 0 {
+				key = catalog.FuncKey(name, n)
+				if procs {
+					key = catalog.ProcKey(name, n)
+				}
+				if tx.view().funcByKey(key) == nil {
+					key = ""
+				}
+			}
+			if key == "" {
+				// an argument list counting OUT parameters, or none: the
+				// only overload of that name
+				if keys := tx.view().funcKeys(name, procs); len(keys) == 1 {
+					key = keys[0]
+				} else if len(keys) > 1 {
+					return nil, fmt.Errorf("%s name %q is not unique", strings.ToLower(what), name)
+				}
+			}
+			if key == "" {
 				if st.IfExists {
 					continue
 				}
-				return nil, fmt.Errorf("function %s does not exist", name)
+				return nil, fmt.Errorf("%s %s does not exist", strings.ToLower(what), name)
 			}
 			if tx.funcs == nil {
 				tx.funcs = map[string]*catalog.FuncDef{}
@@ -279,6 +352,6 @@ func (s *Session) dropFunctions(ctx context.Context, st *sql.Drop) (*types.Resul
 				return nil
 			})
 		}
-		return msg("DROP FUNCTION"), nil
+		return msg("DROP %s", what), nil
 	})
 }

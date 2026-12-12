@@ -175,6 +175,7 @@ func (s *Server) serveConn(nc net.Conn) {
 	}()
 
 	c.sess = s.Engine.NewSession()
+	c.sess.OnNotice = c.sendNotice
 	user := params["user"]
 	c.sess.Params["session_authorization"] = user
 	for k, v := range params {
@@ -522,6 +523,21 @@ func (c *conn) sendError(err error) {
 	c.w.string(pe.Code)
 	c.w.byte('M')
 	c.w.string(pe.Msg)
+	c.w.byte(0)
+	c.w.end()
+}
+
+// sendNotice sends a NoticeResponse (RAISE INFO / NOTICE / ... in stored
+// procedures); it is written before the statement's results.
+func (c *conn) sendNotice(level, msg string) {
+	c.w.start('N')
+	for _, f := range []struct {
+		t byte
+		v string
+	}{{'S', level}, {'V', level}, {'C', "00000"}, {'M', msg}} {
+		c.w.byte(f.t)
+		c.w.string(f.v)
+	}
 	c.w.byte(0)
 	c.w.end()
 }

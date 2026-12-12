@@ -94,6 +94,20 @@ func prelex(src string) (string, *rsMeta, error) {
 		isCreateTable = i < len(toks) && toks[i].lower == "table"
 	}
 	sym := func(k int, s string) bool { return k < len(toks) && toks[k].text == s }
+	// CREATE PROCEDURE ... NONATOMIC: Redshift's non-atomic mode (each
+	// statement commits) is accepted; the engine runs procedures the same
+	// way in both modes, committing at COMMIT and at the end.
+	if len(toks) > 3 && toks[0].lower == "create" {
+		isProc := false
+		for _, tk := range toks[1:min(len(toks), 5)] {
+			isProc = isProc || tk.lower == "procedure"
+		}
+		for k, tk := range toks {
+			if isProc && tk.lower == "nonatomic" {
+				drop[k] = true
+			}
+		}
+	}
 	// MERGE ... REMOVE DUPLICATES (Redshift's simplified MERGE): replace
 	// matched target rows by the source rows and insert the others.
 	if n := len(toks); n > 2 && toks[0].lower == "merge" {

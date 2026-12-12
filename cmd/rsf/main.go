@@ -166,6 +166,7 @@ func cmdSQL(args []string) error {
 func runSQL(s *engine.Session, script string, timing bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	s.OnNotice = func(level, msg string) { fmt.Fprintf(os.Stderr, "%s:  %s\n", level, msg) }
 	s.OnResult = func(r *types.Result, d time.Duration) {
 		fmt.Print(r.Format())
 		if timing {

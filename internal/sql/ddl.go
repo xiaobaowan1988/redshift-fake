@@ -75,7 +75,22 @@ type CreateFunction struct {
 	Ret      string
 	Body     string
 	Volatile string
+	// Procedure is CREATE PROCEDURE; Language is sql, plpgsql or
+	// plpythonu. ArgNames and ArgModes (in, out, inout) are the declared
+	// parameters.
+	Procedure bool
+	Language  string
+	ArgNames  []string
+	ArgModes  []string
 }
+
+// Call is CALL procedure(args).
+type Call struct {
+	Name string
+	Args []*Node
+}
+
+func (*Call) stmt() {}
 
 // AnalyzeCompression is ANALYZE COMPRESSION [table].
 type AnalyzeCompression struct{ Table string }
@@ -198,13 +213,21 @@ func (t *translator) comment(c *pg.CommentStmt) (Stmt, error) {
 }
 
 func (t *translator) createFunction(f *pg.CreateFunctionStmt) (Stmt, error) {
-	if f.IsProcedure {
-		return nil, errUnsupported("stored procedures (PL/pgSQL)")
-	}
-	cf := &CreateFunction{Name: qualName(strList(f.Funcname)), Replace: f.Replace, Volatile: "volatile"}
+	cf := &CreateFunction{Name: qualName(strList(f.Funcname)), Replace: f.Replace, Volatile: "volatile", Procedure: f.IsProcedure}
 	for _, p := range f.Parameters {
 		fp := p.GetFunctionParameter()
+		mode := "in"
+		switch fp.Mode {
+		case pg.FunctionParameterMode_FUNC_PARAM_OUT, pg.FunctionParameterMode_FUNC_PARAM_TABLE:
+			mode = "out"
+		case pg.FunctionParameterMode_FUNC_PARAM_INOUT:
+			mode = "inout"
+		case pg.FunctionParameterMode_FUNC_PARAM_VARIADIC:
+			return nil, errUnsupported("VARIADIC parameters")
+		}
 		cf.ArgTypes = append(cf.ArgTypes, typeName(fp.ArgType))
+		cf.ArgNames = append(cf.ArgNames, fp.Name)
+		cf.ArgModes = append(cf.ArgModes, mode)
 	}
 	if f.ReturnType != nil {
 		cf.Ret = typeName(f.ReturnType)
@@ -226,10 +249,30 @@ func (t *translator) createFunction(f *pg.CreateFunctionStmt) (Stmt, error) {
 			cf.Volatile = strings.ToLower(constText(d.Arg))
 		}
 	}
-	switch lang {
-	case "sql":
-	case "plpythonu", "plpython3u":
-		return nil, errUnsupported("Python UDFs")
+	cf.Language = lang
+	switch {
+	case cf.Procedure && lang == "plpgsql":
+		if cf.Ret != "" {
+			return nil, fmt.Errorf("procedures cannot have a return type")
+		}
+		text, err := ProcedureText(cf)
+		if err != nil {
+			return nil, err
+		}
+		cf.Body = text
+	case cf.Procedure:
+		return nil, errUnsupported("procedures in language " + lang)
+	case lang == "sql":
+	case lang == "plpythonu" || lang == "plpython3u":
+		cf.Language = "plpythonu"
+		for i, m := range cf.ArgModes {
+			if m != "in" {
+				return nil, errUnsupported("OUT parameters in functions")
+			}
+			if cf.ArgNames[i] == "" {
+				cf.ArgNames[i] = fmt.Sprintf("arg%d", i+1)
+			}
+		}
 	default:
 		return nil, errUnsupported("functions in language " + lang)
 	}
@@ -271,7 +314,16 @@ func (t *translator) ddlStmt(n *pg.Node) (Stmt, bool, error) {
 		s, err := t.createFunction(x.CreateFunctionStmt)
 		return s, true, err
 	case *pg.Node_CallStmt:
-		return nil, true, errUnsupported("CALL (stored procedures)")
+		fc := x.CallStmt.Funccall
+		c := &Call{Name: qualName(strList(fc.Funcname))}
+		for _, a := range fc.Args {
+			e, err := t.expr(a)
+			if err != nil {
+				return nil, true, err
+			}
+			c.Args = append(c.Args, e)
+		}
+		return c, true, nil
 	case *pg.Node_GrantStmt:
 		if x.GrantStmt.IsGrant {
 			return &Noop{What: "GRANT"}, true, nil
@@ -318,7 +370,19 @@ func dropNames(d *pg.DropStmt) []string {
 			out = append(out, o.GetString_().Sval)
 		case o.GetObjectWithArgs() != nil:
 			ow := o.GetObjectWithArgs()
-			out = append(out, fmt.Sprintf("%s/%d", qualName(strList(ow.Objname)), len(ow.Objargs)))
+			n := len(ow.Objargs)
+			if len(ow.Objfuncargs) > 0 {
+				n = 0
+				for _, a := range ow.Objfuncargs {
+					if fp := a.GetFunctionParameter(); fp == nil || fp.Mode != pg.FunctionParameterMode_FUNC_PARAM_OUT {
+						n++
+					}
+				}
+			}
+			if ow.ArgsUnspecified {
+				n = -1
+			}
+			out = append(out, fmt.Sprintf("%s/%d", qualName(strList(ow.Objname)), n))
 		}
 	}
 	return out

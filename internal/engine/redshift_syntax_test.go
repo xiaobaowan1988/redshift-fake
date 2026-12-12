@@ -211,6 +211,10 @@ var redshiftSyntax = []string{
 	`analyze verbose users predicate columns`,
 	`create or replace function f_plus(int, int) returns int stable as $$ select $1 + $2 $$ language sql`,
 	`select f_plus(1, 2)`,
+	`create or replace procedure p_noop() as $$ begin null; end; $$ language plpgsql`,
+	`call p_noop()`,
+	`create or replace procedure p_count(tbl varchar, inout n int) nonatomic as $$ declare q varchar(200); begin q := 'select count(*) from ' || tbl; execute q into n; raise info 'rows: %', n; end $$ language plpgsql security invoker`,
+	`call p_count('users', 0)`,
 	`cancel 12345`,
 	`select current_user, session_user, user, current_database(), current_schema(), version(), pg_backend_pid(), current_user_id`,
 	`select has_table_privilege('users', 'select'), has_schema_privilege('public', 'usage'), pg_get_viewdef('v_users')`,
@@ -219,14 +223,8 @@ var redshiftSyntax = []string{
 	`drop table if exists tmp1, tmp2`,
 	`drop schema if exists sales cascade`,
 	`drop function f_plus(int, int)`,
-}
-
-// redshiftUnsupported are Redshift statements the engine rejects on
-// purpose, with a clear error: PL/pgSQL stored procedures.
-var redshiftUnsupported = []string{
-	`create or replace procedure p_noop() as $$ begin null; end; $$ language plpgsql`,
-	`call p_noop()`,
 	`drop procedure p_noop()`,
+	`drop procedure if exists p_count(varchar, int)`,
 }
 
 func TestRedshiftSyntax(t *testing.T) {
@@ -245,11 +243,6 @@ func TestRedshiftSyntax(t *testing.T) {
 			if s.TxStatus() == 'E' {
 				s.Execute(ctx, "rollback")
 			}
-		}
-	}
-	for _, q := range redshiftUnsupported {
-		if _, err := s.Execute(ctx, q); err == nil || !strings.Contains(err.Error(), "not supported") {
-			t.Errorf("%s: want a not-supported error, got %v", q, err)
 		}
 	}
 	t.Logf("%d of %d statements failed", failed, len(redshiftSyntax))

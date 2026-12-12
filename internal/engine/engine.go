@@ -148,6 +148,21 @@ type Session struct {
 	OnResult func(r *types.Result, elapsed time.Duration)
 	// cteTabs are the WITH RECURSIVE tables of the running statement.
 	cteTabs map[string]*catalog.Manifest
+	// OnNotice, if set, receives RAISE INFO / NOTICE / ... messages of
+	// stored procedures; otherwise they are kept in Notices.
+	OnNotice func(level, msg string)
+	Notices  []string
+	// stored procedure state: call nesting, and whether COMMIT is allowed
+	callDepth int
+	callCanTx bool
+}
+
+func (s *Session) notice(level, msg string) {
+	if s.OnNotice != nil {
+		s.OnNotice(level, msg)
+		return
+	}
+	s.Notices = append(s.Notices, level+": "+msg)
 }
 
 // NewSession opens a session with default settings.
@@ -229,7 +244,7 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 		switch st.What {
 		case "schema":
 			return s.dropSchemas(ctx, st)
-		case "function":
+		case "function", "procedure":
 			return s.dropFunctions(ctx, st)
 		}
 		return s.drop(ctx, st)
@@ -237,6 +252,8 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 		return s.createSchema(ctx, st)
 	case *sql.Merge:
 		return s.merge(ctx, st)
+	case *sql.Call:
+		return s.call(ctx, st)
 	case *sql.AlterTable:
 		return s.alterTable(ctx, st)
 	case *sql.Truncate:
@@ -744,6 +761,10 @@ func (c *resultCache) put(k string, r *types.Result) {
 // version of every table it reads. Any commit to those tables produces new
 // manifest keys, so stale entries are never served.
 func cacheKey(ctx context.Context, res *txView, sel *sql.Select) (string, error) {
+	if strings.TrimSpace(sel.Text) == "" {
+		// a query the engine built itself has no text to key it by
+		return "", errors.New("query without text")
+	}
 	var parts []string
 	seen := map[string]bool{}
 	for _, name := range sel.Tables() {

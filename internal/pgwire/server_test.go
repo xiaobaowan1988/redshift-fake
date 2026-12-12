@@ -464,3 +464,31 @@ create table sales.leads (k int);
 		}
 	}
 }
+
+// TestProcedureNotices checks CALL with OUT parameters and RAISE notices
+// over the wire.
+func TestProcedureNotices(t *testing.T) {
+	_, addr := startServer(t, AuthTrust, nil)
+	ctx := context.Background()
+	cfg, err := pgx.ParseConfig(connString(addr, "admin", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notices []string
+	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { notices = append(notices, n.Severity+" "+n.Message) }
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if _, err := c.Exec(ctx, `create procedure p_sq(x int, out y int) as $$ begin y := x * x; raise notice 'squared %', x; end $$ language plpgsql`); err != nil {
+		t.Fatal(err)
+	}
+	var y int64
+	if err := c.QueryRow(ctx, `call p_sq(7)`).Scan(&y); err != nil || y != 49 {
+		t.Fatalf("call: %v %d", err, y)
+	}
+	if len(notices) != 1 || notices[0] != "NOTICE squared 7" {
+		t.Fatalf("notices: %v", notices)
+	}
+}

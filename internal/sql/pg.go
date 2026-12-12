@@ -341,7 +341,7 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 		case pg.ObjectType_OBJECT_FUNCTION:
 			dr.What = "function"
 		case pg.ObjectType_OBJECT_PROCEDURE:
-			return nil, errUnsupported("stored procedures (PL/pgSQL)")
+			dr.What = "procedure"
 		case pg.ObjectType_OBJECT_ROLE, pg.ObjectType_OBJECT_DATABASE:
 			return &Noop{What: "DROP " + strings.TrimPrefix(d.RemoveType.String(), "OBJECT_")}, nil
 		default:

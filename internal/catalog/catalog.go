@@ -242,6 +242,26 @@ type FuncDef struct {
 	Ret      string   `json:"ret"`
 	Body     string   `json:"body"` // SELECT expr, parameters as $1..$n
 	Volatile string   `json:"volatile,omitempty"`
+	// Language is "" (sql), plpgsql (procedures) or plpythonu.
+	Language  string   `json:"language,omitempty"`
+	Procedure bool     `json:"procedure,omitempty"`
+	ArgNames  []string `json:"arg_names,omitempty"`
+	ArgModes  []string `json:"arg_modes,omitempty"`
+}
+
+// ProcKey is the Functions key of a procedure with n IN / INOUT
+// parameters (procedures and functions have separate name spaces).
+func ProcKey(name string, n int) string { return "proc:" + FuncKey(name, n) }
+
+// InArgs counts the parameters a call passes (IN and INOUT).
+func (f *FuncDef) InArgs() int {
+	n := 0
+	for i := range f.ArgTypes {
+		if i >= len(f.ArgModes) || f.ArgModes[i] != "out" {
+			n++
+		}
+	}
+	return n
 }
 
 // FuncKey is the Functions key of a function with n arguments.
