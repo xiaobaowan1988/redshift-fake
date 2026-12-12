@@ -102,6 +102,7 @@ type builder struct {
 	domNode     *Node // the domain relation's input (filled in later)
 	doms        []domCol
 	aggregating bool
+	udfDepth    int // nesting of SQL user-defined function expansion
 }
 
 type domCol struct {
@@ -910,6 +911,17 @@ func exprKey(e *expr.Expr) string {
 // evaluated above the aggregation: group-by expressions and aggregates
 // become references to the aggregation's output columns.
 func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
+	if n.Kind == sql.NFunc {
+		body, err := b.expandUDF(n)
+		if err != nil {
+			return nil, err
+		}
+		if body != nil {
+			b.udfDepth++
+			defer func() { b.udfDepth-- }()
+			return b.bind(body, post)
+		}
+	}
 	if n.IsWindow() {
 		return b.bindWindow(n, post)
 	}
@@ -946,7 +958,16 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		}
 	case sql.NCast:
 		if n.TypeName == "interval" {
-			return nil, fmt.Errorf("INTERVAL values are only supported added to or subtracted from a date or timestamp")
+			// a standalone interval is shown as text ('1 day 02:00:00')
+			iv := n.Args[0]
+			if iv.Kind != sql.NLit || iv.Val.Null {
+				return nil, fmt.Errorf("INTERVAL must be a literal")
+			}
+			months, micros, err := expr.ParseInterval(iv.Val.String())
+			if err != nil {
+				return nil, err
+			}
+			return expr.Const(types.StringValue(expr.FormatMonthsInterval(months, micros))), nil
 		}
 	case sql.NSubquery:
 		return b.scalarSubquery(n.Sub, post)

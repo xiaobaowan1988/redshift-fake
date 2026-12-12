@@ -8,6 +8,7 @@ import (
 
 	pg "github.com/pganalyze/pg_query_go/v6"
 
+	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
 )
 
@@ -88,7 +89,33 @@ func native(src string) bool {
 			return at(3) == "from"
 		}
 	case "alter":
-		return at(1) == "datashare"
+		if at(1) == "datashare" {
+			return true
+		}
+		if at(1) == "table" {
+			// Redshift-only forms: ALTER DISTSTYLE/DISTKEY/SORTKEY/ENCODE,
+			// APPEND FROM
+			w := firstWords(src, 12)
+			k := 3
+			for k+1 < len(w) && w[k] == "." {
+				k += 2
+			}
+			if k < len(w) {
+				switch w[k] {
+				case "append":
+					return true
+				case "alter":
+					if k+1 < len(w) {
+						switch w[k+1] {
+						case "diststyle", "distkey", "sortkey", "compound", "interleaved", "encode":
+							return true
+						}
+					}
+				}
+			}
+		}
+	case "analyze":
+		return at(1) == "compression"
 	}
 	return false
 }
@@ -156,6 +183,9 @@ func errUnsupported(what string) error { return fmt.Errorf("%s is not supported"
 // ---- statements ----
 
 func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
+	if s, ok, err := t.ddlStmt(n); ok {
+		return s, err
+	}
 	switch x := n.Node.(type) {
 	case *pg.Node_SelectStmt:
 		s := x.SelectStmt
@@ -262,21 +292,30 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 		return &RefreshMaterializedView{Name: rangeVarName(x.RefreshMatViewStmt.Relation)}, nil
 	case *pg.Node_DropStmt:
 		d := x.DropStmt
-		dr := &Drop{IfExists: d.MissingOk}
+		dr := &Drop{IfExists: d.MissingOk, Cascade: d.Behavior == pg.DropBehavior_DROP_CASCADE}
 		switch d.RemoveType {
-		case pg.ObjectType_OBJECT_TABLE:
+		case pg.ObjectType_OBJECT_TABLE, pg.ObjectType_OBJECT_FOREIGN_TABLE:
 			dr.What = "table"
 		case pg.ObjectType_OBJECT_MATVIEW:
 			dr.What = "view"
 		case pg.ObjectType_OBJECT_VIEW:
 			dr.What = "plainview"
+		case pg.ObjectType_OBJECT_SCHEMA:
+			dr.What = "schema"
+		case pg.ObjectType_OBJECT_FUNCTION:
+			dr.What = "function"
+		case pg.ObjectType_OBJECT_PROCEDURE:
+			return nil, errUnsupported("stored procedures (PL/pgSQL)")
+		case pg.ObjectType_OBJECT_ROLE, pg.ObjectType_OBJECT_DATABASE:
+			return &Noop{What: "DROP " + strings.TrimPrefix(d.RemoveType.String(), "OBJECT_")}, nil
 		default:
 			return nil, errUnsupported("DROP " + strings.TrimPrefix(d.RemoveType.String(), "OBJECT_"))
 		}
-		if len(d.Objects) != 1 {
-			return nil, errUnsupported("dropping several objects in one statement")
+		dr.Names = dropNames(d)
+		if len(dr.Names) == 0 {
+			return nil, fmt.Errorf("syntax error: DROP needs a name")
 		}
-		dr.Name = qualName(strList(d.Objects[0].GetList().GetItems()))
+		dr.Name = dr.Names[0]
 		return dr, nil
 	case *pg.Node_TransactionStmt:
 		switch x.TransactionStmt.Kind {
@@ -544,6 +583,9 @@ func (t *translator) createTable(c *pg.CreateStmt, m *rsMeta) (Stmt, error) {
 			if err := constraint("", e.Constraint); err != nil {
 				return nil, err
 			}
+		case *pg.Node_TableLikeClause:
+			ct.Like = rangeVarName(e.TableLikeClause.Relation)
+			ct.LikeDefaults = e.TableLikeClause.Options&(1<<3) != 0 || e.TableLikeClause.Options == 0x7fffffff
 		default:
 			return nil, errUnsupported("table element")
 		}
@@ -1015,8 +1057,9 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 		}
 		switch len(f) {
 		case 1:
-			if f[0] == "sysdate" {
-				return fn("sysdate"), nil
+			switch f[0] {
+			case "sysdate", "current_user_id":
+				return fn(f[0]), nil
 			}
 			return &Node{Kind: NCol, Name: f[0]}, nil
 		default:
@@ -1154,6 +1197,9 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 			return fn("current_database"), nil
 		case pg.SQLValueFunctionOp_SVFOP_CURRENT_SCHEMA:
 			return fn("current_schema"), nil
+		case pg.SQLValueFunctionOp_SVFOP_CURRENT_TIME, pg.SQLValueFunctionOp_SVFOP_CURRENT_TIME_N,
+			pg.SQLValueFunctionOp_SVFOP_LOCALTIME, pg.SQLValueFunctionOp_SVFOP_LOCALTIME_N:
+			return fn("current_time"), nil
 		}
 		return nil, errUnsupported(x.SqlvalueFunction.Op.String())
 	case *pg.Node_JsonSerializeExpr:
@@ -1284,6 +1330,14 @@ func (t *translator) aexpr(a *pg.A_Expr) (*Node, error) {
 				return &Node{Kind: NUnary, Op: "-", Args: []*Node{r}}, nil
 			case "+":
 				return r, nil
+			case "~":
+				return fn("rsf_bitnot", r), nil
+			case "|/":
+				return fn("sqrt", r), nil
+			case "||/":
+				return fn("cbrt", r), nil
+			case "@":
+				return fn("abs", r), nil
 			}
 			return nil, errUnsupported("prefix operator " + op)
 		}
@@ -1294,16 +1348,41 @@ func (t *translator) aexpr(a *pg.A_Expr) (*Node, error) {
 			return fn("regexp_like", l, r), nil
 		case "!~":
 			return not(fn("regexp_like", l, r)), nil
-		case "~*":
-			return fn("regexp_like", l, r, lit(types.StringValue("i"))), nil
-		case "!~*":
-			return not(fn("regexp_like", l, r, lit(types.StringValue("i")))), nil
+		case "~*", "!~*":
+			if r.Kind == NLit && r.Val.Type == types.String && !r.Val.Null {
+				r = lit(types.StringValue("(?i)" + r.Val.S))
+			} else {
+				r = fn("concat", lit(types.StringValue("(?i)")), r)
+			}
+			if op == "!~*" {
+				return not(fn("regexp_like", l, r)), nil
+			}
+			return fn("regexp_like", l, r), nil
+		case "^":
+			return fn("power", l, r), nil
+		case "&":
+			return fn("rsf_bitand", l, r), nil
+		case "|":
+			return fn("rsf_bitor", l, r), nil
+		case "#":
+			return fn("rsf_bitxor", l, r), nil
+		case "<<":
+			return fn("rsf_shl", l, r), nil
+		case ">>":
+			return fn("rsf_shr", l, r), nil
 		}
 		if b, ok := binOps[op]; ok {
 			return bin(b, l, r), nil
 		}
 		return nil, errUnsupported("operator " + op)
 	case pg.A_Expr_Kind_AEXPR_LIKE, pg.A_Expr_Kind_AEXPR_ILIKE:
+		if r.Kind == NFunc && r.Name == "like_escape" && len(r.Args) == 2 {
+			p, e := r.Args[0], r.Args[1]
+			if p.Kind != NLit || e.Kind != NLit || p.Val.Null || e.Val.Null {
+				return nil, fmt.Errorf("LIKE ... ESCAPE needs constant pattern and escape strings")
+			}
+			r = lit(types.StringValue(expr.LikeEscape(p.Val.S, e.Val.S)))
+		}
 		if a.Kind == pg.A_Expr_Kind_AEXPR_ILIKE {
 			l = fn("lower", l)
 			if r.Kind == NLit && r.Val.Type == types.String && !r.Val.Null {
@@ -1341,7 +1420,23 @@ func (t *translator) aexpr(a *pg.A_Expr) (*Node, error) {
 		}
 		return d, nil
 	case pg.A_Expr_Kind_AEXPR_SIMILAR:
-		return nil, errUnsupported("SIMILAR TO")
+		pat, esc := r, lit(types.StringValue(`\`))
+		if r.Kind == NFunc && r.Name == "similar_to_escape" && len(r.Args) >= 1 {
+			pat = r.Args[0]
+			if len(r.Args) == 2 {
+				esc = r.Args[1]
+			}
+		}
+		var m *Node
+		if pat.Kind == NLit && esc.Kind == NLit && !pat.Val.Null && !esc.Val.Null {
+			m = fn("regexp_like", l, lit(types.StringValue(expr.SimilarToRegexp(pat.Val.S, esc.Val.S))))
+		} else {
+			m = fn("rsf_similar", l, pat, esc)
+		}
+		if op == "!~" {
+			return not(m), nil
+		}
+		return m, nil
 	}
 	return nil, errUnsupported("operator " + a.Kind.String())
 }
@@ -1432,6 +1527,20 @@ func rewriteFunc(nd *Node) (*Node, error) {
 	}
 	isNull := func(n *Node) *Node { return &Node{Kind: NUnary, Op: "IS NULL", Args: []*Node{n}} }
 	switch nd.Name {
+	case "any_value":
+		if len(nd.Args) != 1 {
+			return nil, fmt.Errorf("ANY_VALUE expects one argument")
+		}
+		return agg("max", false, nd.Args[0]), nil
+	case "ratio_to_report":
+		if len(nd.Args) != 1 || nd.Over == nil {
+			return nil, fmt.Errorf("RATIO_TO_REPORT expects one argument and an OVER clause")
+		}
+		if len(nd.Over.OrderBy) > 0 || nd.Over.Frame != nil {
+			return nil, fmt.Errorf("RATIO_TO_REPORT takes only PARTITION BY")
+		}
+		x := &Node{Kind: NCast, TypeName: "double", Args: []*Node{nd.Args[0]}}
+		return bin("/", x, agg("sum", false, x)), nil
 	case "nvl2":
 		if len(nd.Args) != 3 {
 			return nil, fmt.Errorf("NVL2 expects 3 arguments")

@@ -20,6 +20,21 @@ func isIntervalLit(n *sql.Node) bool {
 // rsf_add_interval(x, months, micros).
 func (b *builder) bindIntervalArith(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	l, r := n.Args[0], n.Args[1]
+	if isIntervalLit(l) && isIntervalLit(r) && (n.Op == "+" || n.Op == "-") &&
+		l.Args[0].Kind == sql.NLit && r.Args[0].Kind == sql.NLit && !l.Args[0].Val.Null && !r.Args[0].Val.Null {
+		m1, u1, err := expr.ParseInterval(l.Args[0].Val.String())
+		if err != nil {
+			return nil, err
+		}
+		m2, u2, err := expr.ParseInterval(r.Args[0].Val.String())
+		if err != nil {
+			return nil, err
+		}
+		if n.Op == "-" {
+			m2, u2 = -m2, -u2
+		}
+		return expr.Const(types.StringValue(expr.FormatMonthsInterval(m1+m2, u1+u2))), nil
+	}
 	if isIntervalLit(l) && !isIntervalLit(r) && n.Op == "+" {
 		l, r = r, l
 	}
@@ -126,6 +141,18 @@ func BindCollect(n *sql.Node, call *AggCall, bind func(*sql.Node) (*expr.Expr, e
 		return fmt.Errorf("%s(*) is not supported", n.Name)
 	}
 	switch n.Name {
+	case "bit_and", "bit_or":
+		if len(n.Args) != 1 {
+			return fmt.Errorf("%s expects one argument", strings.ToUpper(n.Name))
+		}
+		arg, err := bind(n.Args[0])
+		if err != nil {
+			return err
+		}
+		if arg.T != types.Int64 && arg.T != types.Unknown {
+			return fmt.Errorf("%s requires an integer argument", strings.ToUpper(n.Name))
+		}
+		call.Arg, call.InT, call.T, call.Distinct = expr.Cast(arg, types.Int64), types.Int64, types.Int64, false
 	case "listagg":
 		if len(n.Args) < 1 || len(n.Args) > 2 {
 			return fmt.Errorf("LISTAGG expects 1 or 2 arguments")

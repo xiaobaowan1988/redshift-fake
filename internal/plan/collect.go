@@ -11,7 +11,8 @@ import (
 
 // CollectFuncs are the aggregates computed from the full list of their
 // inputs.
-var CollectFuncs = map[string]bool{"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true}
+var CollectFuncs = map[string]bool{"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true,
+	"bit_and": true, "bit_or": true}
 
 // IsCollect reports whether a is a collecting aggregate.
 func (a AggCall) IsCollect() bool { return CollectFuncs[a.Func] }
@@ -44,6 +45,27 @@ func (a AggCall) CollectValue(items [][]types.Value) types.Value {
 		return false
 	})
 	switch a.Func {
+	case "bit_and", "bit_or":
+		var acc int64
+		n := 0
+		for _, it := range items {
+			if it[0].Null {
+				continue
+			}
+			switch {
+			case n == 0:
+				acc = it[0].I
+			case a.Func == "bit_and":
+				acc &= it[0].I
+			default:
+				acc |= it[0].I
+			}
+			n++
+		}
+		if n == 0 {
+			return types.NullValue(types.Int64)
+		}
+		return types.IntValue(acc)
 	case "listagg":
 		var sb strings.Builder
 		seen := map[string]bool{}

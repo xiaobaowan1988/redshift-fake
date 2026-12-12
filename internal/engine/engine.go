@@ -224,7 +224,25 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 	case *sql.CreateExternalTable:
 		return s.createExternal(ctx, st)
 	case *sql.Drop:
+		switch st.What {
+		case "schema":
+			return s.dropSchemas(ctx, st)
+		case "function":
+			return s.dropFunctions(ctx, st)
+		}
 		return s.drop(ctx, st)
+	case *sql.CreateSchema:
+		return s.createSchema(ctx, st)
+	case *sql.AlterTable:
+		return s.alterTable(ctx, st)
+	case *sql.Truncate:
+		return s.truncate(ctx, st)
+	case *sql.Comment:
+		return s.comment(ctx, st)
+	case *sql.CreateFunction:
+		return s.createFunction(ctx, st)
+	case *sql.AnalyzeCompression:
+		return s.analyzeCompression(ctx, st)
 	case *sql.Insert:
 		return s.insert(ctx, st)
 	case *sql.Copy:
@@ -314,11 +332,14 @@ func (s *Session) set(st *sql.Set) (*types.Result, error) {
 	case "mv_rewrite", "enable_mv_rewrite":
 		s.Settings.MVRewrite, err = parseBool(st.Value)
 	case "query_group", "wlm_queue":
-		if st.Value != "default" && s.e.WLM.queue(st.Value) == nil {
+		known := st.Value == "default" || s.e.WLM.queue(st.Value) != nil
+		if !known && st.Name == "wlm_queue" {
 			return nil, fmt.Errorf("unknown WLM queue %q", st.Value)
 		}
+		// Like Redshift, a query group that matches no queue runs in the
+		// default queue.
 		s.Settings.Queue = st.Value
-		if st.Value == "default" {
+		if !known || st.Value == "default" {
 			s.Settings.Queue = ""
 		}
 	case "query_memory", "work_mem":
@@ -379,7 +400,7 @@ func (s *Session) query(ctx context.Context, sel *sql.Select, explainOnly bool) 
 			sel, qi.MVRewrite = rw, name
 		}
 	}
-	cacheable := s.Settings.ResultCache && !explainOnly && (s.tx == nil || len(s.tx.tables) == 0) && !volatileSQL(sel.Text)
+	cacheable := s.Settings.ResultCache && !explainOnly && (s.tx == nil || len(s.tx.tables) == 0 && len(s.tx.funcs) == 0) && !volatileSQL(sel.Text)
 	var key string
 	if cacheable {
 		if key, err = cacheKey(ctx, res, sel); err == nil {
@@ -732,6 +753,12 @@ func cacheKey(ctx context.Context, res *txView, sel *sql.Select) (string, error)
 			return "", errors.New("queries over views and system tables are not cached")
 		}
 		parts = append(parts, f.Table+"@"+key)
+	}
+	// SQL functions are inlined, so their definitions are part of the key.
+	for k, f := range res.snap.Cat.Functions {
+		if f != nil && strings.Contains(sel.Text, f.Name) {
+			parts = append(parts, "fn:"+k+"="+f.Ret+":"+f.Body)
+		}
 	}
 	sort.Strings(parts)
 	return strings.Join(strings.Fields(sel.Text), " ") + "|" + strings.Join(parts, ","), nil

@@ -634,8 +634,17 @@ func cachedRegexp(pat string) *regexp.Regexp {
 func LikeToRegexp(p string) string {
 	var sb strings.Builder
 	sb.WriteString("(?s)^")
-	for _, c := range p {
+	rs := []rune(p)
+	for i := 0; i < len(rs); i++ {
+		c := rs[i]
 		switch c {
+		case '\\':
+			if i+1 < len(rs) {
+				i++
+				sb.WriteString(regexp.QuoteMeta(string(rs[i])))
+			} else {
+				sb.WriteString(`\\`)
+			}
 		case '%':
 			sb.WriteString(".*")
 		case '_':

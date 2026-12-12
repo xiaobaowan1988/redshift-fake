@@ -22,6 +22,13 @@ type txState struct {
 	tables map[string]*txTable
 	order  []string
 	failed bool
+	// path is the session's search_path (user schemas only).
+	path []string
+	// schemas and funcs overlay the snapshot's (false / nil: dropped);
+	// meta holds the catalog-root mutations applied at commit.
+	schemas map[string]bool
+	funcs   map[string]*catalog.FuncDef
+	meta    []func(*catalog.Catalog) error
 }
 
 type txTable struct {
@@ -44,6 +51,7 @@ func (tx *txState) view() *txView { return &txView{snap: tx.snap, tx: tx} }
 
 // table returns the current version of a table for modification.
 func (tx *txState) table(ctx context.Context, name string) (*txTable, error) {
+	name = tx.resolve(name)
 	if t, ok := tx.tables[name]; ok {
 		if t.m == nil {
 			return nil, fmt.Errorf("%w: %s", catalog.ErrNoTable, name)
@@ -174,10 +182,21 @@ func (tx *txState) commit(ctx context.Context) error {
 		}
 		changes = append(changes, t.change)
 	}
-	if len(changes) == 0 {
+	if len(changes) == 0 && len(tx.meta) == 0 {
 		return nil
 	}
-	_, err := tx.e.Cat.Commit(ctx, changes)
+	var mutate func(*catalog.Catalog) error
+	if len(tx.meta) > 0 {
+		mutate = func(c *catalog.Catalog) error {
+			for _, f := range tx.meta {
+				if err := f(c); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	_, err := tx.e.Cat.CommitMeta(ctx, changes, mutate)
 	return err
 }
 
@@ -194,6 +213,7 @@ func (v *txView) Table(ctx context.Context, name string) (*catalog.Manifest, str
 	if m, ok, err := v.systemTable(ctx, name); ok {
 		return m, "", err
 	}
+	name = v.resolve(name)
 	if v.tx != nil {
 		if t, ok := v.tx.tables[name]; ok {
 			if t.m == nil {
@@ -235,6 +255,7 @@ func (s *Session) begin(ctx context.Context) (*types.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	tx.path = s.searchPath()
 	s.tx = tx
 	return msg("BEGIN"), nil
 }
@@ -272,6 +293,7 @@ func (s *Session) withTx(ctx context.Context, fn func(tx *txState) (*types.Resul
 		if err != nil {
 			return nil, err
 		}
+		tx.path = s.searchPath()
 		s.tx = tx
 		r, err := fn(tx)
 		s.tx = nil

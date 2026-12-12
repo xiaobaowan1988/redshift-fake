@@ -288,16 +288,69 @@ func (p *parser) statement() (Stmt, error) {
 	case p.acceptKw("update"):
 		return p.update()
 	case p.acceptKw("vacuum"):
-		p.acceptKw("full")
-		v := &Vacuum{}
-		if t := p.peek(); t.kind == tIdent || t.kind == tQuoted {
+		// VACUUM [FULL | SORT ONLY | DELETE ONLY | REINDEX | RECLUSTER]
+		//        [table [TO n PERCENT]] [BOOST]
+		v := &Vacuum{Mode: "full"}
+		switch {
+		case p.acceptKw("full"):
+		case p.acceptKw("sort"):
+			v.Mode = "sort only"
+			if err := p.expectKw("only"); err != nil {
+				return nil, err
+			}
+		case p.acceptKw("delete"):
+			v.Mode = "delete only"
+			if err := p.expectKw("only"); err != nil {
+				return nil, err
+			}
+		case p.acceptKw("reindex"):
+			v.Mode = "reindex"
+		case p.acceptKw("recluster"):
+			v.Mode = "recluster"
+		}
+		if t := p.peek(); (t.kind == tIdent || t.kind == tQuoted) && !p.isKw("to", "boost") {
 			name, err := p.qualifiedName()
 			if err != nil {
 				return nil, err
 			}
 			v.Table = name
 		}
+		if p.acceptKw("to") {
+			t := p.next()
+			if t.kind != tNumber {
+				return nil, p.errf("expected a percentage")
+			}
+			if err := p.expectKw("percent"); err != nil {
+				return nil, err
+			}
+		}
+		p.acceptKw("boost")
 		return v, nil
+	case p.isKw("analyze") && strings.EqualFold(p.peekN(1).text, "compression"):
+		p.p += 2
+		ac := &AnalyzeCompression{}
+		if t := p.peek(); t.kind == tIdent || t.kind == tQuoted {
+			name, err := p.qualifiedName()
+			if err != nil {
+				return nil, err
+			}
+			ac.Table = name
+		}
+		if p.acceptSym("(") { // column list: all columns are reported
+			for !p.acceptSym(")") {
+				if p.peek().kind == tEOF {
+					return nil, p.errf("expected )")
+				}
+				p.next()
+			}
+		}
+		if p.acceptKw("comprows") {
+			p.next()
+		}
+		return ac, nil
+	case p.peek().kind == tIdent && strings.EqualFold(p.peek().text, "alter") && p.p+1 < len(p.toks) && strings.EqualFold(p.toks[p.p+1].text, "table"):
+		p.next()
+		return p.alterTableRS()
 	case p.acceptKw("analyze"):
 		a := &Analyze{}
 		if t := p.peek(); t.kind == tIdent || t.kind == tQuoted {
@@ -439,6 +492,90 @@ func (p *parser) colType(name string) ([]ColDef, error) {
 		}
 	}
 	return []ColDef{{Name: name, Type: t}}, nil
+}
+
+// alterTableRS parses the Redshift-only ALTER TABLE forms.
+func (p *parser) alterTableRS() (Stmt, error) {
+	if err := p.expectKw("table"); err != nil {
+		return nil, err
+	}
+	name, err := p.qualifiedName()
+	if err != nil {
+		return nil, err
+	}
+	at := &AlterTable{Name: strings.TrimPrefix(name, "public.")}
+	switch {
+	case p.acceptKw("append"):
+		if err := p.expectKw("from"); err != nil {
+			return nil, err
+		}
+		src, err := p.qualifiedName()
+		if err != nil {
+			return nil, err
+		}
+		op := AlterOp{Kind: AlterAppend, From: strings.TrimPrefix(src, "public.")}
+		for p.isKw("ignoreextra", "filltarget") {
+			op.Name = strings.ToLower(p.next().text)
+		}
+		at.Ops = append(at.Ops, op)
+	case p.acceptKw("alter"):
+		switch {
+		case p.acceptKw("diststyle"):
+			op := AlterOp{Kind: AlterDist, DistStyle: strings.ToUpper(p.next().text)}
+			if op.DistStyle == "KEY" {
+				if err := p.expectKw("distkey"); err != nil {
+					return nil, err
+				}
+				if op.DistKey, err = p.ident(); err != nil {
+					return nil, err
+				}
+			}
+			at.Ops = append(at.Ops, op)
+		case p.acceptKw("distkey"):
+			op := AlterOp{Kind: AlterDist, DistStyle: "KEY"}
+			if op.DistKey, err = p.ident(); err != nil {
+				return nil, err
+			}
+			at.Ops = append(at.Ops, op)
+		case p.isKw("sortkey", "compound", "interleaved"):
+			if !p.acceptKw("compound") {
+				p.acceptKw("interleaved")
+			}
+			if err := p.expectKw("sortkey"); err != nil {
+				return nil, err
+			}
+			op := AlterOp{Kind: AlterSortKey}
+			switch {
+			case p.acceptKw("auto"), p.acceptKw("none"):
+			default:
+				if err := p.expectSym("("); err != nil {
+					return nil, err
+				}
+				for {
+					c, err := p.ident()
+					if err != nil {
+						return nil, err
+					}
+					op.SortKey = append(op.SortKey, c)
+					if !p.acceptSym(",") {
+						break
+					}
+				}
+				if err := p.expectSym(")"); err != nil {
+					return nil, err
+				}
+			}
+			at.Ops = append(at.Ops, op)
+		case p.acceptKw("encode"):
+			p.next()
+			at.Ops = append(at.Ops, AlterOp{Kind: AlterNoop})
+		default:
+			return nil, p.errf("unsupported ALTER TABLE ... ALTER form")
+		}
+	default:
+		return nil, p.errf("unsupported ALTER TABLE form")
+	}
+	return at, nil
 }
 
 func (p *parser) create() (Stmt, error) {

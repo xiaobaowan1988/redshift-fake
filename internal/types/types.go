@@ -95,7 +95,9 @@ func ParseType(s string) (Type, error) {
 		return Int64, nil
 	case "float64", "float", "double", "real", "decimal", "numeric", "float8", "float4":
 		return Float64, nil
-	case "string", "varchar", "text", "char", "character", "bpchar", "name", "character varying", "nvarchar", "nchar":
+	case "string", "varchar", "text", "char", "character", "bpchar", "name", "character varying", "nvarchar", "nchar",
+		// TIME / TIMETZ are kept as 'HH:MM:SS' text; VARBYTE as hexadecimal text
+		"time", "timetz", "time without time zone", "time with time zone", "varbyte", "varbinary", "binary varying", "bytea":
 		return String, nil
 	case "bool", "boolean":
 		return Bool, nil

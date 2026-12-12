@@ -163,8 +163,11 @@ type Manifest struct {
 	// like Redshift, only NOT NULL is enforced.
 	Constraints *Constraints `json:"constraints,omitempty"`
 	Temp        bool         `json:"temp,omitempty"`
-	Stats       *TableStats  `json:"stats,omitempty"`
-	Seq         int64        `json:"seq"`
+	// Comment and ColComments are set by COMMENT ON.
+	Comment     string            `json:"comment,omitempty"`
+	ColComments map[string]string `json:"col_comments,omitempty"`
+	Stats       *TableStats       `json:"stats,omitempty"`
+	Seq         int64             `json:"seq"`
 	// ReadOnly is set on manifests resolved through a datashare.
 	ReadOnly bool `json:"-"`
 	// Virtual manifests are system tables and catalog views computed at
@@ -224,8 +227,31 @@ type Datashare struct {
 type Catalog struct {
 	Tables    map[string]string `json:"tables"`
 	Databases map[string]Mount  `json:"databases,omitempty"`
-	Seq       int64             `json:"seq"`
+	// Schemas are user schemas besides public; their tables are stored as
+	// "schema.table".
+	Schemas map[string]bool `json:"schemas,omitempty"`
+	// Functions are scalar SQL UDFs, keyed by "name/arity".
+	Functions map[string]*FuncDef `json:"functions,omitempty"`
+	Seq       int64               `json:"seq"`
 }
+
+// FuncDef is a scalar SQL user-defined function.
+type FuncDef struct {
+	Name     string   `json:"name"`
+	ArgTypes []string `json:"args"`
+	Ret      string   `json:"ret"`
+	Body     string   `json:"body"` // SELECT expr, parameters as $1..$n
+	Volatile string   `json:"volatile,omitempty"`
+}
+
+// FuncKey is the Functions key of a function with n arguments.
+func FuncKey(name string, n int) string { return fmt.Sprintf("%s/%d", name, n) }
+
+// HasSchema reports whether the snapshot has user schema name.
+func (sn *Snapshot) HasSchema(name string) bool { return sn.Cat.Schemas[name] }
+
+// Function returns a SQL UDF of the snapshot.
+func (sn *Snapshot) Function(name string, n int) *FuncDef { return sn.Cat.Functions[FuncKey(name, n)] }
 
 // Errors.
 var (
@@ -346,9 +372,10 @@ func (sn *Snapshot) TableNames() []string {
 // ManifestKey returns the manifest key for a local table ("" if absent).
 func (sn *Snapshot) ManifestKey(name string) string { return sn.Cat.Tables[name] }
 
-// Table resolves a table name (db.table for datashare mounts).
+// Table resolves a table name (schema.table, or db.table for datashare
+// mounts).
 func (sn *Snapshot) Table(ctx context.Context, name string) (*Manifest, string, error) {
-	if db, t, ok := strings.Cut(name, "."); ok {
+	if db, t, ok := strings.Cut(name, "."); ok && !sn.Cat.Schemas[db] {
 		mount, ok := sn.Cat.Databases[db]
 		if !ok {
 			return nil, "", fmt.Errorf("%w: %s (unknown database %s)", ErrNoTable, name, db)
@@ -422,6 +449,27 @@ func (s *Service) Commit(ctx context.Context, changes []*Change) (int64, error) 
 
 // CommitWith also applies mount/unmount of databases (datashare consumers).
 func (s *Service) CommitWith(ctx context.Context, changes []*Change, mounts map[string]*Mount) (int64, error) {
+	if len(mounts) == 0 {
+		return s.CommitMeta(ctx, changes, nil)
+	}
+	return s.CommitMeta(ctx, changes, func(cat *Catalog) error {
+		for db, m := range mounts {
+			if cat.Databases == nil {
+				cat.Databases = map[string]Mount{}
+			}
+			if m == nil {
+				delete(cat.Databases, db)
+			} else {
+				cat.Databases[db] = *m
+			}
+		}
+		return nil
+	})
+}
+
+// CommitMeta applies table changes and, in the same atomic catalog update,
+// mutate (schemas, functions, mounts). mutate may run several times.
+func (s *Service) CommitMeta(ctx context.Context, changes []*Change, mutate func(*Catalog) error) (int64, error) {
 	written := map[*Change]string{}
 	for attempt := 0; attempt < 50; attempt++ {
 		kv, err := s.Meta.Get(ctx, s.catalogKey())
@@ -478,14 +526,9 @@ func (s *Service) CommitWith(ctx context.Context, changes []*Change, mounts map[
 			cat.Tables[ch.Name] = key
 			delete(written, ch) // a retry must rebase again
 		}
-		for db, m := range mounts {
-			if cat.Databases == nil {
-				cat.Databases = map[string]Mount{}
-			}
-			if m == nil {
-				delete(cat.Databases, db)
-			} else {
-				cat.Databases[db] = *m
+		if mutate != nil {
+			if err := mutate(&cat); err != nil {
+				return 0, err
 			}
 		}
 		cat.Seq++

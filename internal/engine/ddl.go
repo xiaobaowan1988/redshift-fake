@@ -57,10 +57,17 @@ func manifestFromDDL(st *sql.CreateTable, cols []types.Column) (*catalog.Manifes
 }
 
 func (s *Session) createTable(ctx context.Context, st *sql.CreateTable) (*types.Result, error) {
-	if strings.Contains(st.Name, ".") {
-		return nil, errors.New("cannot create tables in another database")
-	}
 	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
+		name, err := s.qualifyNew(tx, st.Name)
+		if err != nil {
+			return nil, err
+		}
+		st.Name = name
+		if st.Like != "" {
+			if err := s.createTableLike(ctx, tx, st); err != nil {
+				return nil, err
+			}
+		}
 		cols := make([]types.Column, len(st.Cols))
 		for i, c := range st.Cols {
 			cols[i] = types.Column{Name: c.Name, Type: c.Type}
@@ -153,7 +160,26 @@ func (s *Session) createExternal(ctx context.Context, st *sql.CreateExternalTabl
 }
 
 func (s *Session) drop(ctx context.Context, st *sql.Drop) (*types.Result, error) {
+	names := st.Names
+	if len(names) == 0 {
+		names = []string{st.Name}
+	}
 	return s.withTx(ctx, func(tx *txState) (*types.Result, error) {
+		var r *types.Result
+		for _, n := range names {
+			one := *st
+			one.Name = n
+			var err error
+			if r, err = dropOne(ctx, tx, &one); err != nil {
+				return nil, err
+			}
+		}
+		return r, nil
+	})
+}
+
+func dropOne(ctx context.Context, tx *txState, st *sql.Drop) (*types.Result, error) {
+	{
 		t, err := tx.table(ctx, st.Name)
 		if err != nil {
 			if st.IfExists && errors.Is(err, catalog.ErrNoTable) {
@@ -180,5 +206,5 @@ func (s *Session) drop(ctx context.Context, st *sql.Drop) (*types.Result, error)
 			return msg("DROP MATERIALIZED VIEW"), nil
 		}
 		return msg("DROP TABLE"), nil
-	})
+	}
 }

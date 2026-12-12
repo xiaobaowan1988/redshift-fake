@@ -1,0 +1,322 @@
+package sql
+
+import (
+	"fmt"
+	"strings"
+
+	pg "github.com/pganalyze/pg_query_go/v6"
+)
+
+// ---- statements for schemas, ALTER TABLE and other DDL ----
+
+// CreateSchema is CREATE SCHEMA [IF NOT EXISTS] name.
+type CreateSchema struct {
+	Name        string
+	IfNotExists bool
+}
+
+// AlterTable is ALTER TABLE name op[, op...].
+type AlterTable struct {
+	Name     string
+	IfExists bool
+	Ops      []AlterOp
+}
+
+// Alter operation kinds.
+const (
+	AlterAddColumn     = "add column"
+	AlterDropColumn    = "drop column"
+	AlterRenameTable   = "rename table"
+	AlterRenameColumn  = "rename column"
+	AlterColumnType    = "alter column type"
+	AlterColumnDefault = "alter column default"
+	AlterNotNull       = "alter column not null"
+	AlterDist          = "alter diststyle"
+	AlterSortKey       = "alter sortkey"
+	AlterAppend        = "append from"
+	AlterConstraint    = "add constraint"
+	AlterDropConstr    = "drop constraint"
+	AlterNoop          = "noop" // OWNER TO, ENCODE, ROW LEVEL SECURITY, ...
+)
+
+// AlterOp is one ALTER TABLE action.
+type AlterOp struct {
+	Kind      string
+	Col       ColDef
+	NotNull   bool
+	Default   *Node // ADD COLUMN ... DEFAULT, ALTER COLUMN SET DEFAULT (nil: drop)
+	Name      string
+	NewName   string
+	IfExists  bool
+	DistStyle string
+	DistKey   string
+	SortKey   []string // nil with SortKey kind: SORTKEY NONE/AUTO
+	From      string   // APPEND FROM source
+	// Constraint is an ADD CONSTRAINT clause (only its key lists are set).
+	Constraint *CreateTable
+}
+
+// Truncate is TRUNCATE [TABLE] t[, ...].
+type Truncate struct{ Tables []string }
+
+// Comment is COMMENT ON TABLE|COLUMN|VIEW ... IS 'text' (or NULL).
+type Comment struct {
+	Table, Column string
+	Text          string
+	Null          bool
+}
+
+// CreateFunction is a scalar SQL UDF: CREATE [OR REPLACE] FUNCTION
+// f(types) RETURNS type ... AS $$ SELECT expr $$ LANGUAGE sql.
+type CreateFunction struct {
+	Name     string
+	Replace  bool
+	ArgTypes []string
+	Ret      string
+	Body     string
+	Volatile string
+}
+
+// AnalyzeCompression is ANALYZE COMPRESSION [table].
+type AnalyzeCompression struct{ Table string }
+
+func (*CreateSchema) stmt()       {}
+func (*AlterTable) stmt()         {}
+func (*Truncate) stmt()           {}
+func (*Comment) stmt()            {}
+func (*CreateFunction) stmt()     {}
+func (*AnalyzeCompression) stmt() {}
+
+// ---- translation from the PostgreSQL parse tree ----
+
+func (t *translator) alterTable(a *pg.AlterTableStmt) (Stmt, error) {
+	at := &AlterTable{Name: rangeVarName(a.Relation), IfExists: a.MissingOk}
+	switch a.Objtype {
+	case pg.ObjectType_OBJECT_TABLE, pg.ObjectType_OBJECT_VIEW, pg.ObjectType_OBJECT_MATVIEW, pg.ObjectType_OBJECT_FOREIGN_TABLE:
+	default:
+		return &Noop{What: "ALTER " + strings.TrimPrefix(a.Objtype.String(), "OBJECT_")}, nil
+	}
+	for _, c := range a.Cmds {
+		cmd := c.GetAlterTableCmd()
+		if cmd == nil {
+			continue
+		}
+		op := AlterOp{Name: cmd.Name, IfExists: cmd.MissingOk}
+		switch cmd.Subtype {
+		case pg.AlterTableType_AT_AddColumn:
+			cd := cmd.Def.GetColumnDef()
+			typ, err := typeOf(cd.TypeName)
+			if err != nil {
+				return nil, fmt.Errorf("column %s: %w", cd.Colname, err)
+			}
+			op.Kind, op.Col, op.NotNull = AlterAddColumn, ColDef{Name: cd.Colname, Type: typ}, cd.IsNotNull
+			for _, k := range cd.Constraints {
+				kc := k.GetConstraint()
+				switch kc.Contype {
+				case pg.ConstrType_CONSTR_DEFAULT:
+					e, err := t.expr(kc.RawExpr)
+					if err != nil {
+						return nil, err
+					}
+					op.Default = e
+				case pg.ConstrType_CONSTR_NOTNULL, pg.ConstrType_CONSTR_PRIMARY:
+					op.NotNull = true
+				}
+			}
+		case pg.AlterTableType_AT_DropColumn:
+			op.Kind = AlterDropColumn
+		case pg.AlterTableType_AT_AlterColumnType:
+			cd := cmd.Def.GetColumnDef()
+			typ, err := typeOf(cd.TypeName)
+			if err != nil {
+				return nil, err
+			}
+			op.Kind, op.Col = AlterColumnType, ColDef{Name: cmd.Name, Type: typ}
+		case pg.AlterTableType_AT_ColumnDefault:
+			op.Kind = AlterColumnDefault
+			if cmd.Def != nil {
+				e, err := t.expr(cmd.Def)
+				if err != nil {
+					return nil, err
+				}
+				op.Default = e
+			}
+		case pg.AlterTableType_AT_SetNotNull, pg.AlterTableType_AT_DropNotNull:
+			op.Kind, op.NotNull = AlterNotNull, cmd.Subtype == pg.AlterTableType_AT_SetNotNull
+		case pg.AlterTableType_AT_AddConstraint:
+			k := cmd.Def.GetConstraint()
+			ct := &CreateTable{}
+			switch k.Contype {
+			case pg.ConstrType_CONSTR_PRIMARY:
+				ct.PrimaryKey = strList(k.Keys)
+			case pg.ConstrType_CONSTR_UNIQUE:
+				ct.Unique = [][]string{strList(k.Keys)}
+			case pg.ConstrType_CONSTR_FOREIGN:
+				ct.ForeignKeys = []ForeignKey{{Cols: strList(k.FkAttrs), RefTable: rangeVarName(k.Pktable), RefCols: strList(k.PkAttrs)}}
+			}
+			op.Kind, op.Constraint, op.Name = AlterConstraint, ct, k.Conname
+		case pg.AlterTableType_AT_DropConstraint:
+			op.Kind = AlterDropConstr
+		default:
+			op.Kind = AlterNoop // OWNER TO, SET options, row level security, ...
+		}
+		at.Ops = append(at.Ops, op)
+	}
+	return at, nil
+}
+
+func (t *translator) rename(r *pg.RenameStmt) (Stmt, error) {
+	switch r.RenameType {
+	case pg.ObjectType_OBJECT_TABLE, pg.ObjectType_OBJECT_VIEW, pg.ObjectType_OBJECT_MATVIEW:
+		return &AlterTable{Name: rangeVarName(r.Relation), IfExists: r.MissingOk,
+			Ops: []AlterOp{{Kind: AlterRenameTable, NewName: r.Newname}}}, nil
+	case pg.ObjectType_OBJECT_COLUMN:
+		return &AlterTable{Name: rangeVarName(r.Relation), IfExists: r.MissingOk,
+			Ops: []AlterOp{{Kind: AlterRenameColumn, Name: r.Subname, NewName: r.Newname}}}, nil
+	}
+	return &Noop{What: "ALTER " + strings.TrimPrefix(r.RenameType.String(), "OBJECT_")}, nil
+}
+
+func (t *translator) comment(c *pg.CommentStmt) (Stmt, error) {
+	var parts []string
+	if l := c.Object.GetList(); l != nil {
+		parts = strList(l.Items)
+	}
+	out := &Comment{Text: c.Comment, Null: c.Comment == ""}
+	switch c.Objtype {
+	case pg.ObjectType_OBJECT_TABLE, pg.ObjectType_OBJECT_VIEW, pg.ObjectType_OBJECT_MATVIEW:
+		out.Table = qualName(parts)
+	case pg.ObjectType_OBJECT_COLUMN:
+		if len(parts) < 2 {
+			return nil, fmt.Errorf("COMMENT ON COLUMN needs table.column")
+		}
+		out.Table, out.Column = qualName(parts[:len(parts)-1]), parts[len(parts)-1]
+	default:
+		return &Noop{What: "COMMENT"}, nil
+	}
+	return out, nil
+}
+
+func (t *translator) createFunction(f *pg.CreateFunctionStmt) (Stmt, error) {
+	if f.IsProcedure {
+		return nil, errUnsupported("stored procedures (PL/pgSQL)")
+	}
+	cf := &CreateFunction{Name: qualName(strList(f.Funcname)), Replace: f.Replace, Volatile: "volatile"}
+	for _, p := range f.Parameters {
+		fp := p.GetFunctionParameter()
+		cf.ArgTypes = append(cf.ArgTypes, typeName(fp.ArgType))
+	}
+	if f.ReturnType != nil {
+		cf.Ret = typeName(f.ReturnType)
+	}
+	lang := ""
+	for _, o := range f.Options {
+		d := o.GetDefElem()
+		if d == nil {
+			continue
+		}
+		switch d.Defname {
+		case "as":
+			if l := d.Arg.GetList(); l != nil {
+				cf.Body = strings.Join(strList(l.Items), "")
+			}
+		case "language":
+			lang = strings.ToLower(constText(d.Arg))
+		case "volatility":
+			cf.Volatile = strings.ToLower(constText(d.Arg))
+		}
+	}
+	switch lang {
+	case "sql":
+	case "plpythonu", "plpython3u":
+		return nil, errUnsupported("Python UDFs")
+	default:
+		return nil, errUnsupported("functions in language " + lang)
+	}
+	return cf, nil
+}
+
+// ddlStmt translates the DDL statements of this file; ok is false for other
+// node types.
+func (t *translator) ddlStmt(n *pg.Node) (Stmt, bool, error) {
+	switch x := n.Node.(type) {
+	case *pg.Node_CreateSchemaStmt:
+		if len(x.CreateSchemaStmt.SchemaElts) > 0 {
+			return nil, true, errUnsupported("CREATE SCHEMA with schema elements")
+		}
+		name := x.CreateSchemaStmt.Schemaname
+		if name == "" && x.CreateSchemaStmt.Authrole != nil {
+			name = x.CreateSchemaStmt.Authrole.Rolename
+		}
+		return &CreateSchema{Name: name, IfNotExists: x.CreateSchemaStmt.IfNotExists}, true, nil
+	case *pg.Node_AlterTableStmt:
+		s, err := t.alterTable(x.AlterTableStmt)
+		return s, true, err
+	case *pg.Node_RenameStmt:
+		s, err := t.rename(x.RenameStmt)
+		return s, true, err
+	case *pg.Node_CommentStmt:
+		s, err := t.comment(x.CommentStmt)
+		return s, true, err
+	case *pg.Node_TruncateStmt:
+		tr := &Truncate{}
+		for _, r := range x.TruncateStmt.Relations {
+			tr.Tables = append(tr.Tables, rangeVarName(r.GetRangeVar()))
+		}
+		return tr, true, nil
+	case *pg.Node_CreateFunctionStmt:
+		s, err := t.createFunction(x.CreateFunctionStmt)
+		return s, true, err
+	case *pg.Node_CallStmt:
+		return nil, true, errUnsupported("CALL (stored procedures)")
+	case *pg.Node_GrantStmt:
+		if x.GrantStmt.IsGrant {
+			return &Noop{What: "GRANT"}, true, nil
+		}
+		return &Noop{What: "REVOKE"}, true, nil
+	case *pg.Node_GrantRoleStmt:
+		if x.GrantRoleStmt.IsGrant {
+			return &Noop{What: "GRANT ROLE"}, true, nil
+		}
+		return &Noop{What: "REVOKE ROLE"}, true, nil
+	case *pg.Node_CreateRoleStmt:
+		switch x.CreateRoleStmt.StmtType {
+		case pg.RoleStmtType_ROLESTMT_USER:
+			return &Noop{What: "CREATE USER"}, true, nil
+		case pg.RoleStmtType_ROLESTMT_GROUP:
+			return &Noop{What: "CREATE GROUP"}, true, nil
+		}
+		return &Noop{What: "CREATE ROLE"}, true, nil
+	case *pg.Node_AlterRoleStmt, *pg.Node_AlterRoleSetStmt:
+		return &Noop{What: "ALTER USER"}, true, nil
+	case *pg.Node_DropRoleStmt:
+		return &Noop{What: "DROP USER"}, true, nil
+	case *pg.Node_AlterDefaultPrivilegesStmt:
+		return &Noop{What: "ALTER DEFAULT PRIVILEGES"}, true, nil
+	case *pg.Node_AlterOwnerStmt:
+		return &Noop{What: "ALTER OWNER"}, true, nil
+	case *pg.Node_LockStmt:
+		return &Noop{What: "LOCK TABLE"}, true, nil
+	case *pg.Node_CheckPointStmt:
+		return &Noop{What: "CHECKPOINT"}, true, nil
+	}
+	return nil, false, nil
+}
+
+// dropObjects translates DROP for several objects and the object kinds the
+// main translator does not handle.
+func dropNames(d *pg.DropStmt) []string {
+	var out []string
+	for _, o := range d.Objects {
+		switch {
+		case o.GetList() != nil:
+			out = append(out, qualName(strList(o.GetList().Items)))
+		case o.GetString_() != nil:
+			out = append(out, o.GetString_().Sval)
+		case o.GetObjectWithArgs() != nil:
+			ow := o.GetObjectWithArgs()
+			out = append(out, fmt.Sprintf("%s/%d", qualName(strList(ow.Objname)), len(ow.Objargs)))
+		}
+	}
+	return out
+}

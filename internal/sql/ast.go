@@ -231,7 +231,7 @@ func (n *Node) Walk(f func(*Node)) {
 
 // AggFuncs are the aggregate function names.
 var AggFuncs = map[string]bool{"sum": true, "count": true, "min": true, "max": true, "avg": true,
-	"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true}
+	"listagg": true, "median": true, "percentile_cont": true, "percentile_disc": true, "bit_and": true, "bit_or": true}
 
 // IsAgg reports whether n is an aggregate call.
 func (n *Node) IsAgg() bool { return n.Kind == NFunc && AggFuncs[n.Name] && n.Over == nil }
@@ -360,6 +360,9 @@ type CreateTable struct {
 	ForeignKeys []ForeignKey
 	Identity    []string
 	Defaults    map[string]*Node
+	// Like is CREATE TABLE t (LIKE src [INCLUDING DEFAULTS]).
+	Like         string
+	LikeDefaults bool
 }
 
 type ForeignKey struct {
@@ -387,6 +390,7 @@ type Unload struct {
 
 // Noop is a statement accepted for compatibility that does nothing
 // (e.g. SET TRANSACTION ..., DISCARD ALL).
+// Note: some DDL statements live in ddl.go.
 type Noop struct{ What string }
 
 // Prepare is PREPARE name [(types)] AS statement.
@@ -424,9 +428,11 @@ type CreateMaterializedView struct {
 type RefreshMaterializedView struct{ Name string }
 
 type Drop struct {
-	What     string // table, view (materialized), plainview
-	Name     string
+	What     string // table, view (materialized), plainview, schema, function
+	Name     string // the first object
+	Names    []string
 	IfExists bool
+	Cascade  bool
 }
 
 type Insert struct {
@@ -463,6 +469,7 @@ type Update struct {
 
 type Vacuum struct {
 	Table string
+	Mode  string // full, sort only, delete only, reindex, recluster
 }
 
 type Analyze struct{ Table string }
