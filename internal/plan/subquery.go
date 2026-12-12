@@ -455,14 +455,22 @@ func (b *builder) bindWindow(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		part = append(part, e)
 		spec += "p:" + exprKey(e) + ";"
 	}
+	off := func(k string) bool { return k == sql.Preceding || k == sql.Following }
+	rangeOff := !call.Rows && (off(call.Start) || off(call.End))
 	var order []SortKey
 	for _, o := range w.OrderBy {
 		e, err := b.bind(o.Expr, post)
 		if err != nil {
 			return nil, err
 		}
+		if rangeOff && !e.T.IsNumeric() {
+			return nil, fmt.Errorf("RANGE with an offset requires a numeric ORDER BY key")
+		}
 		order = append(order, SortKey{Expr: e, Desc: o.Desc})
 		spec += fmt.Sprintf("o:%s:%v;", exprKey(e), o.Desc)
+	}
+	if rangeOff && len(order) != 1 {
+		return nil, fmt.Errorf("RANGE with an offset requires exactly one ORDER BY key")
 	}
 	key := spec + "|" + call.Func + fmt.Sprintf("|%v|%s|%d|%s|%d|%v|", call.Rows, call.Start, call.StartN, call.End, call.EndN, call.Star)
 	for _, a := range args {

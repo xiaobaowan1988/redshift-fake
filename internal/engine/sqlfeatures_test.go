@@ -60,6 +60,10 @@ var advancedQueries = []string{
 	`SELECT o_status, o_day, sum(o_qty) s, sum(sum(o_qty)) OVER (PARTITION BY o_status ORDER BY o_day) cum FROM orders WHERE o_day < 15 GROUP BY o_status, o_day`,
 	`SELECT * FROM (SELECT o_cust, o_id, row_number() OVER (PARTITION BY o_cust ORDER BY o_amount DESC, o_id) rn FROM orders) t WHERE rn <= 2 AND o_cust < 100 ORDER BY o_cust, rn`,
 	`SELECT c_id, c_tier, row_number() OVER (ORDER BY c_tier, c_id) FROM customers ORDER BY 3 LIMIT 50`,
+	// RANGE frames with offsets (o_amount has NULLs)
+	`SELECT o_id, sum(o_qty) OVER (PARTITION BY o_cust ORDER BY o_day RANGE BETWEEN 3 PRECEDING AND CURRENT ROW) s, count(*) OVER (PARTITION BY o_cust ORDER BY o_day RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) c FROM orders WHERE o_cust < 40`,
+	`SELECT o_id, count(o_id) OVER (PARTITION BY o_status ORDER BY o_amount DESC RANGE BETWEEN 10 PRECEDING AND 5 FOLLOWING) c, max(o_id) OVER (PARTITION BY o_status ORDER BY o_amount RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) m FROM orders WHERE o_cust < 30`,
+	`SELECT o_id, avg(o_amount) OVER (ORDER BY o_day DESC RANGE 5 PRECEDING) a, first_value(o_id) OVER (PARTITION BY o_cust ORDER BY o_day RANGE BETWEEN 4 PRECEDING AND 2 PRECEDING) f FROM orders WHERE o_cust < 20`,
 	// DISTINCT aggregates
 	`SELECT count(DISTINCT o_cust), count(DISTINCT o_status), sum(DISTINCT o_qty), avg(DISTINCT o_qty) FROM orders`,
 	`SELECT o_status, count(DISTINCT o_cust), count(*), sum(o_qty) FROM orders GROUP BY o_status`,
@@ -102,6 +106,8 @@ func TestAdvancedSQLErrors(t *testing.T) {
 		`SELECT c_id, (SELECT o_id FROM orders WHERE o_cust = c_id) FROM customers`:        "more than one row",
 		`SELECT c_id FROM customers WHERE c_id IN (SELECT o_id, o_cust FROM orders)`:       "too many columns",
 		`SELECT row_number() OVER () FROM customers WHERE rank() OVER (ORDER BY c_id) > 1`: "not allowed",
+		`SELECT sum(c_id) OVER (ORDER BY c_region RANGE 1 PRECEDING) FROM customers`:       "numeric ORDER BY",
+		`SELECT sum(c_id) OVER (ORDER BY c_tier, c_id RANGE 1 PRECEDING) FROM customers`:   "exactly one ORDER BY",
 		`SELECT * FROM (SELECT 1)`: "alias",
 	} {
 		_, err := f.s.Query(context.Background(), q)

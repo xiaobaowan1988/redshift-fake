@@ -1028,13 +1028,13 @@ func windowRef(w *sql.Node, rows [][]types.Value, bind func(*sql.Node) (*expr.Ex
 			}
 		}
 		for i := 0; i < n; i++ {
-			out[idx[i]] = windowValue(w, t, args, rows, idx, i, first[i], last[i], dense[i])
+			out[idx[i]] = windowValue(w, t, args, order, rows, idx, i, first[i], last[i], dense[i])
 		}
 	}
 	return out, t, nil
 }
 
-func windowValue(w *sql.Node, t types.Type, args []*expr.Expr, rows [][]types.Value, idx []int, i, first, last, dense int) types.Value {
+func windowValue(w *sql.Node, t types.Type, args, order []*expr.Expr, rows [][]types.Value, idx []int, i, first, last, dense int) types.Value {
 	n := len(idx)
 	at := func(a *expr.Expr, j int) types.Value {
 		v := a.Eval(rows[idx[j]])
@@ -1103,7 +1103,50 @@ func windowValue(w *sql.Node, t types.Type, args []*expr.Expr, rows [][]types.Va
 	case len(w.Over.OrderBy) > 0:
 		endK = sql.CurrentRow
 	}
+	rangeOff := !rowsMode && (startK == sql.Preceding || startK == sql.Following || endK == sql.Preceding || endK == sql.Following)
+	// key returns row j's ORDER BY key negated for DESC, so it ascends.
+	key := func(j int) (float64, bool) {
+		v := order[0].Eval(rows[idx[j]])
+		if v.Null {
+			return 0, false
+		}
+		f := v.F
+		if v.Type == types.Int64 {
+			f = float64(v.I)
+		}
+		if w.Over.OrderBy[0].Desc {
+			f = -f
+		}
+		return f, true
+	}
 	bound := func(kind string, off int64, isStart bool) int {
+		if rangeOff && (kind == sql.Preceding || kind == sql.Following) {
+			cur, ok := key(i)
+			if !ok {
+				if isStart {
+					return first
+				}
+				return last
+			}
+			t := cur + float64(off)
+			if kind == sql.Preceding {
+				t = cur - float64(off)
+			}
+			if isStart { // first row with key >= t
+				for j := 0; j < n; j++ {
+					if k, ok := key(j); ok && k >= t {
+						return j
+					}
+				}
+				return n
+			}
+			for j := n - 1; j >= 0; j-- { // last row with key <= t
+				if k, ok := key(j); ok && k <= t {
+					return j
+				}
+			}
+			return -1
+		}
 		switch kind {
 		case sql.UnboundedPreceding:
 			return 0

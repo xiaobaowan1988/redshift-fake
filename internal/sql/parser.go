@@ -1524,9 +1524,6 @@ func (p *parser) window() (*Window, error) {
 			}
 			f.End = Bound{Kind: CurrentRow}
 		}
-		if !f.Rows && (f.Start.Kind == Preceding || f.Start.Kind == Following || f.End.Kind == Preceding || f.End.Kind == Following) {
-			return nil, p.errf("RANGE with an offset is not supported; use ROWS")
-		}
 		w.Frame = f
 	}
 	return w, p.expectSym(")")

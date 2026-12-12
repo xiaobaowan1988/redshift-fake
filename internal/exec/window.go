@@ -118,7 +118,12 @@ func (w *windowBreaker) finish(env *Env) error {
 			}
 		}
 		for fi, f := range w.n.WinFuncs {
-			computeWindow(f, rows, peerStart, peerEnd, args[fi], outs[fi])
+			var rk *vector.Vector
+			desc := false
+			if len(ok) == 1 {
+				rk, desc = ok[0], w.n.Keys[0].Desc
+			}
+			computeWindow(f, rows, peerStart, peerEnd, rk, desc, args[fi], outs[fi])
 		}
 		start = end
 	}
@@ -136,7 +141,13 @@ func (w *windowBreaker) finish(env *Env) error {
 }
 
 // computeWindow appends f's value for every row of one sorted partition.
-func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, args []*vector.Vector, out *vector.Builder) {
+//
+// rk is the single ORDER BY key (nil when there is not exactly one); RANGE
+// frames with offsets search it: with k' = key (ASC) or -key (DESC), which
+// ascends over the partition's non-NULL rows, "N PRECEDING" starts at the
+// first row with k' >= k'(i)-N and ends at the last with k' <= k'(i)-N
+// (FOLLOWING likewise with +N). Rows whose key is NULL frame their peers.
+func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *vector.Vector, desc bool, args []*vector.Vector, out *vector.Builder) {
 	n := len(rows)
 	val := func(a *vector.Vector, i int) types.Value { return a.Value(int(rows[i])) }
 	switch f.Func {
@@ -208,14 +219,59 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, args 
 		return
 	}
 	// Frame-based functions.
+	isOff := func(k string) bool { return k == sql.Preceding || k == sql.Following }
+	rangeOff := !f.Rows && (isOff(f.Start) || isOff(f.End)) && rk != nil
+	var kf []float64
+	var lo, hi int // non-NULL key rows are [lo, hi)
+	if rangeOff {
+		kf = make([]float64, n)
+		lo, hi = n, 0
+		for j := 0; j < n; j++ {
+			r := int(rows[j])
+			if rk.IsNull(r) {
+				continue
+			}
+			lo, hi = min(lo, j), j+1
+			if rk.Type == types.Float64 {
+				kf[j] = rk.F64[r]
+			} else {
+				kf[j] = float64(rk.I64[r])
+			}
+			if desc {
+				kf[j] = -kf[j]
+			}
+		}
+	}
+	// firstGE is the first row in [lo, hi) with k' >= t (hi if none);
+	// firstGT likewise with k' > t.
+	firstGE := func(t float64) int { return lo + sort.Search(hi-lo, func(x int) bool { return kf[lo+x] >= t }) }
+	firstGT := func(t float64) int { return lo + sort.Search(hi-lo, func(x int) bool { return kf[lo+x] > t }) }
+	rangeBound := func(i int, kind string, off int64, start bool) int {
+		if rows := int(rows[i]); rk.IsNull(rows) {
+			if start {
+				return peerStart[i]
+			}
+			return peerEnd[i]
+		}
+		t := kf[i] + float64(off)
+		if kind == sql.Preceding {
+			t = kf[i] - float64(off)
+		}
+		if start {
+			return firstGE(t)
+		}
+		return firstGT(t) - 1
+	}
 	frame := func(i int) (int, int) {
 		var s, e int
-		switch f.Start {
-		case sql.UnboundedPreceding:
+		switch {
+		case f.Start == sql.UnboundedPreceding:
 			s = 0
-		case sql.Preceding:
+		case rangeOff && isOff(f.Start):
+			s = rangeBound(i, f.Start, f.StartN, true)
+		case f.Start == sql.Preceding:
 			s = i - int(f.StartN)
-		case sql.Following:
+		case f.Start == sql.Following:
 			s = i + int(f.StartN)
 		default: // current row
 			s = i
@@ -223,12 +279,14 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, args 
 				s = peerStart[i]
 			}
 		}
-		switch f.End {
-		case sql.UnboundedFollowing:
+		switch {
+		case f.End == sql.UnboundedFollowing:
 			e = n - 1
-		case sql.Preceding:
+		case rangeOff && isOff(f.End):
+			e = rangeBound(i, f.End, f.EndN, false)
+		case f.End == sql.Preceding:
 			e = i - int(f.EndN)
-		case sql.Following:
+		case f.End == sql.Following:
 			e = i + int(f.EndN)
 		default:
 			e = i
