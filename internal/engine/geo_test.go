@@ -43,6 +43,24 @@ func TestGeometry(t *testing.T) {
 		{`select count(*) from shapes a, shapes b where a.id = 1 and st_intersects(a.g, st_makeenvelope(9, 9, 11, 11))`, "5"},
 		{`select st_astext(st_makeline(st_point(0, 0), st_point(1, 1))), st_isclosed(st_geomfromtext('LINESTRING(0 0,1 1,0 0)'))`, "LINESTRING(0 0,1 1),true"},
 	}
+	more := []struct{ q, want string }{
+		// a line across two touching squares is covered by their union only
+		{`select st_covers(st_geomfromtext('MULTIPOLYGON(((0 0,0 1,1 1,1 0,0 0)),((1 0,1 1,2 1,2 0,1 0)))'), st_geomfromtext('LINESTRING(0.5 0.5,1.5 0.5)'))`, "true"},
+		// a polygon around a hole is not contained
+		{`select st_contains(st_geomfromtext('POLYGON((0 0,0 10,10 10,10 0,0 0),(4 4,4 6,6 6,6 4,4 4))'), st_geomfromtext('POLYGON((3 3,3 7,7 7,7 3,3 3))'))`, "false"},
+		{`select st_contains(st_geomfromtext('POLYGON((0 0,0 10,10 10,10 0,0 0))'), st_geomfromtext('LINESTRING(0 0,10 0)'))`, "false"},
+		{`select st_covers(st_geomfromtext('POLYGON((0 0,0 10,10 10,10 0,0 0))'), st_geomfromtext('LINESTRING(0 0,10 0)'))`, "true"},
+		{`select st_contains(st_geomfromtext('POLYGON((0 0,0 10,10 10,10 0,0 0))'), st_geomfromtext('POLYGON((0 0,0 10,10 10,10 0,0 0))'))`, "true"},
+		{`select st_crosses(st_geomfromtext('LINESTRING(0 0,2 2)'), st_geomfromtext('LINESTRING(0 2,2 0)')), st_overlaps(st_geomfromtext('POLYGON((0 0,0 2,2 2,2 0,0 0))'), st_geomfromtext('POLYGON((1 1,1 3,3 3,3 1,1 1))'))`, "true,true"},
+		{`select st_relate(st_point(0, 0), st_geomfromtext('POLYGON((0 0,0 1,1 1,1 0,0 0))')), st_relate(st_point(0.5, 0.5), st_geomfromtext('POLYGON((0 0,0 1,1 1,1 0,0 0))'), 'T*F**F***')`, "F0FFFF212,true"},
+		{`select st_area(st_intersection(st_geomfromtext('POLYGON((0 0,0 2,2 2,2 0,0 0))'), st_geomfromtext('POLYGON((1 1,1 3,3 3,3 1,1 1))'))), st_area(st_union(st_geomfromtext('POLYGON((0 0,0 2,2 2,2 0,0 0))'), st_geomfromtext('POLYGON((1 1,1 3,3 3,3 1,1 1))')))`, "1,7"},
+		{`select st_area(st_difference(st_geomfromtext('POLYGON((0 0,0 2,2 2,2 0,0 0))'), st_geomfromtext('POLYGON((1 1,1 3,3 3,3 1,1 1))'))), st_area(st_symdifference(st_geomfromtext('POLYGON((0 0,0 2,2 2,2 0,0 0))'), st_geomfromtext('POLYGON((1 1,1 3,3 3,3 1,1 1))')))`, "3,6"},
+		{`select round(st_area(st_buffer(st_point(0, 0), 1, 64)) * 1000), st_geometrytype(st_buffer(st_point(0, 0), 1))`, "3141,ST_Polygon"},
+		{`select st_astext(st_convexhull(st_geomfromtext('MULTIPOINT((0 0),(1 1),(2 0),(1 0.5))')))`, "POLYGON((0 0,2 0,1 1,0 0))"},
+		{`select st_astext(st_boundary(st_geomfromtext('LINESTRING(0 0,1 1,2 0)'))), st_npoints(st_simplify(st_geomfromtext('LINESTRING(0 0,1 0.01,2 0)'), 0.1))`, "MULTIPOINT((0 0),(2 0)),2"},
+		{`select st_srid(st_union(st_setsrid(st_point(0, 0), 4326), st_setsrid(st_point(1, 1), 4326)))`, "4326"},
+	}
+	cases = append(cases, more...)
 	for _, c := range cases {
 		if got := rsRows(t, s, c.q); got != c.want {
 			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)

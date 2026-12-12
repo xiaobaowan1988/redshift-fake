@@ -77,7 +77,9 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
   ST_Point / MakePoint / MakeLine / MakeEnvelope / MakePolygon、ST_SetSRID、ST_AsText / AsEWKT / AsBinary / AsEWKB / AsGeoJSON`，
   访问 `ST_X / Y / SRID / GeometryType / NPoints / NumPoints / NumGeometries / GeometryN / StartPoint / EndPoint / PointN / ExteriorRing / NumInteriorRings /
   XMin / XMax / YMin / YMax / Dimension / IsEmpty / IsClosed / IsValid`，度量 `ST_Area / Length / Perimeter / Centroid / Envelope / Distance / DWithin / DistanceSphere`，
-  谓词 `ST_Intersects / Disjoint / Contains / Within / Covers / CoveredBy / Equals / Touches`（平面二维）。
+  谓词 `ST_Intersects / Disjoint / Contains / Within / Covers / CoveredBy / Equals / Touches / Crosses / Overlaps / Relate`（精确的 DE-9IM），
+  构造新几何 `ST_Union / Intersection / Difference / SymDifference / Buffer / ConvexHull / Boundary / Simplify / PointOnSurface`
+  （关系与叠加运算由纯 Go 的 JTS 移植库 simplefeatures 计算）。
 - DDL：`CREATE [TEMP] TABLE … DISTSTYLE EVEN|KEY|ALL|AUTO DISTKEY(c) [COMPOUND|INTERLEAVED] SORTKEY(c, …)`、`CREATE TABLE … (LIKE t [INCLUDING DEFAULTS])`、
   `CREATE TABLE … AS SELECT`、`CREATE / DROP SCHEMA [CASCADE]` 与 `search_path`、`ALTER TABLE`（增删改名列、改名表、`ALTER COLUMN … TYPE / SET|DROP DEFAULT / SET|DROP NOT NULL`、
   `ADD / DROP CONSTRAINT`、`ALTER DISTSTYLE / DISTKEY / SORTKEY`（深拷贝重写）、`APPEND FROM … [IGNOREEXTRA|FILLTARGET]`）、`TRUNCATE`、`COMMENT ON TABLE|COLUMN`、
@@ -158,8 +160,8 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 - Python UDF 运行在本机的 Python 3（`$RSF_PYTHON` 或 PATH 上的 `python3`）而不是 Redshift 的 Python 2.7，不支持 `CREATE LIBRARY`；
   函数体按 `def f(参数名): 函数体` 编译，每个 Python 进程缓存编译结果。
 - `TIME / TIMETZ` 以文本保存，`VARBYTE` 以十六进制文本保存，`HLLSKETCH` 以 JSON 文本保存，`GEOMETRY / GEOGRAPHY` 以十六进制 EWKB 文本保存
-  （系统目录里显示为 varchar；`'POINT(1 2)'::geometry` 保留原文本，各 ST_ 函数都能读入）。HLL 的哈希函数与 Redshift 不同，草图只能与本引擎生成的草图合并出精确一致的结果。
-- GEOMETRY 只支持二维平面几何；`ST_Contains / Covers / Equals` 等谓词按顶点与边的覆盖判断，对自相交等非法几何不做校验；
-  不支持 `ST_Buffer / ST_Union / ST_Intersection` 等构造新几何的集合运算与 GEOGRAPHY 的球面度量（`ST_DistanceSphere` 除外）。
-- `WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中；`MERGE` 中一个目标行匹配多个源行时由第一个源行决定（Redshift 报错）。
+  （系统目录里显示为 varchar；`'POINT(1 2)'::geometry` 保留原文本，各 ST_ 函数都能读入）。HLL 的哈希函数 Redshift 未公开，因此同一数据得到的草图与 Redshift 不逐位相同（基数估计的精度相同），
+  Redshift 导出的草图之间可以照常合并和求基数，但不要与本引擎生成的草图混合合并；草图总以稀疏 JSON 输出，不转换为 dense 形式（其二进制布局同样未公开）。
+- GEOMETRY 只支持二维平面几何；GEOGRAPHY 的球面度量只有 `ST_DistanceSphere`。
+- `WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中。
 - `ALTER COLUMN … TYPE` 只改 VARCHAR 长度（与 Redshift 一致）；`ANALYZE COMPRESSION` 返回的编码建议是启发式的。

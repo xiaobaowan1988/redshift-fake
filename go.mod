@@ -5,6 +5,7 @@ go 1.24.7
 require (
 	github.com/jackc/pgx/v5 v5.7.6
 	github.com/parquet-go/parquet-go v0.25.1
+	github.com/peterstace/simplefeatures v0.59.0
 	github.com/pganalyze/pg_query_go/v6 v6.2.5
 )
 

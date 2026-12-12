@@ -33,3 +33,30 @@ when not matched by source and t.v > 39 then delete`)
 		t.Fatalf("by source: %s", got)
 	}
 }
+
+func TestMergeMultipleMatches(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s,
+		`create table mm (id int, v int)`,
+		`insert into mm values (1, 1), (1, 1), (2, 2)`,
+		`create table ms2 (id int, v int)`,
+		`insert into ms2 values (1, 10), (2, 20), (2, 21)`,
+	)
+	// equal target rows each matching one source row are fine
+	rsExec(t, s, `merge into mm using (select * from ms2 where id = 1) s on mm.id = s.id when matched then update set v = s.v`)
+	if got := rsRows(t, s, `select id, v from mm order by 1, 2`); got != "1,10;1,10;2,2" {
+		t.Fatalf("got %s", got)
+	}
+	_, err = s.Execute(t.Context(), `merge into mm using ms2 s on mm.id = s.id when matched then delete`)
+	if err == nil || err.Error() != "Found multiple matches to update the same tuple." {
+		t.Fatalf("err = %v", err)
+	}
+	if got := rsRows(t, s, `select count(*) from mm`); got != "3" {
+		t.Fatalf("rolled back: %s", got)
+	}
+}

@@ -249,7 +249,76 @@ func init() {
 	regGeo("st_area", 1, 1, F, func(a []types.Value) types.Value { return types.FloatValue(geomArg(a[0]).Area()) })
 	regGeo("st_length", 1, 1, F, func(a []types.Value) types.Value { return types.FloatValue(geomArg(a[0]).Length()) })
 	regGeo("st_perimeter", 1, 1, F, func(a []types.Value) types.Value { return types.FloatValue(geomArg(a[0]).Perimeter()) })
-	regGeo("st_centroid", 1, 1, S, func(a []types.Value) types.Value { return geomOut(geomArg(a[0]).Centroid()) })
+	unary := func(op string) func(a []types.Value) types.Value {
+		return func(a []types.Value) types.Value {
+			tol := 0.0
+			if len(a) > 1 {
+				tol = a[1].AsFloat()
+			}
+			g, err := geo.Unary(op, geomArg(a[0]), tol)
+			if err != nil {
+				panic(RuntimeError(err.Error()))
+			}
+			return geomOut(g)
+		}
+	}
+	regGeo("st_centroid", 1, 1, S, unary("centroid"))
+	regGeo("st_pointonsurface", 1, 1, S, unary("pointonsurface"))
+	regGeo("st_convexhull", 1, 1, S, unary("convexhull"))
+	regGeo("st_boundary", 1, 1, S, unary("boundary"))
+	regGeo("st_simplify", 2, 2, S, unary("simplify"))
+	overlay := func(op string) func(a []types.Value) types.Value {
+		return func(a []types.Value) types.Value {
+			x, y := geomArg(a[0]), geomArg(a[1])
+			sameSRID(x, y)
+			g, err := geo.Overlay(op, x, y)
+			if err != nil {
+				panic(RuntimeError(err.Error()))
+			}
+			return geomOut(g)
+		}
+	}
+	for _, op := range []string{"union", "intersection", "difference", "symdifference"} {
+		regGeo("st_"+op, 2, 2, S, overlay(op))
+	}
+	regGeo("st_buffer", 2, 3, S, func(a []types.Value) types.Value {
+		q := 8
+		if len(a) > 2 {
+			q = int(a[2].AsFloat())
+			if q < 1 {
+				panic(RuntimeError("ST_Buffer: the number of segments per quarter circle must be positive"))
+			}
+		}
+		g, err := geo.Buffer(geomArg(a[0]), a[1].AsFloat(), q)
+		if err != nil {
+			panic(RuntimeError(err.Error()))
+		}
+		return geomOut(g)
+	})
+	relate := func(a []types.Value) types.Value {
+		x, y := geomArg(a[0]), geomArg(a[1])
+		sameSRID(x, y)
+		m, err := geo.Relate(x, y)
+		if err != nil {
+			panic(RuntimeError(err.Error()))
+		}
+		if len(a) > 2 {
+			ok, err := geo.RelateMatches(m, a[2].String())
+			if err != nil {
+				panic(RuntimeError(err.Error()))
+			}
+			return types.BoolValue(ok)
+		}
+		return types.StringValue(m)
+	}
+	funcs["st_relate"] = &fnDef{min: 2, max: 3,
+		typ: func(a []*Expr) (types.Type, error) {
+			if len(a) > 2 {
+				return types.Bool, nil
+			}
+			return types.String, nil
+		},
+		eval: func(_ *Expr, a []types.Value) types.Value { return relate(a) }}
 	regGeo("st_envelope", 1, 1, S, func(a []types.Value) types.Value { return geomOut(geomArg(a[0]).Envelope()) })
 	regGeo("st_distance", 2, 2, F, func(a []types.Value) types.Value {
 		x, y := geomArg(a[0]), geomArg(a[1])
@@ -270,19 +339,18 @@ func init() {
 		return types.FloatValue(geo.DistanceSphere(onePoint(geomArg(a[0]), "ST_DistanceSphere"), onePoint(geomArg(a[1]), "ST_DistanceSphere"), r))
 	})
 	// predicates
-	pred := func(f func(x, y *geo.Geom) bool) func(a []types.Value) types.Value {
+	pred := func(name string) func(a []types.Value) types.Value {
 		return func(a []types.Value) types.Value {
 			x, y := geomArg(a[0]), geomArg(a[1])
 			sameSRID(x, y)
-			return types.BoolValue(f(x, y))
+			ok, err := geo.Predicate(name, x, y)
+			if err != nil {
+				panic(RuntimeError(err.Error()))
+			}
+			return types.BoolValue(ok)
 		}
 	}
-	regGeo("st_intersects", 2, 2, B, pred(geo.Intersects))
-	regGeo("st_disjoint", 2, 2, B, pred(func(x, y *geo.Geom) bool { return !geo.Intersects(x, y) }))
-	regGeo("st_contains", 2, 2, B, pred(geo.Contains))
-	regGeo("st_within", 2, 2, B, pred(func(x, y *geo.Geom) bool { return geo.Contains(y, x) }))
-	regGeo("st_covers", 2, 2, B, pred(geo.Covers))
-	regGeo("st_coveredby", 2, 2, B, pred(func(x, y *geo.Geom) bool { return geo.Covers(y, x) }))
-	regGeo("st_equals", 2, 2, B, pred(geo.Equals))
-	regGeo("st_touches", 2, 2, B, pred(geo.Touches))
+	for _, n := range []string{"intersects", "disjoint", "contains", "within", "covers", "coveredby", "equals", "touches", "crosses", "overlaps"} {
+		regGeo("st_"+n, 2, 2, B, pred(n))
+	}
 }

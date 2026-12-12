@@ -85,7 +85,7 @@ func (s *Session) merge(ctx context.Context, st *sql.Merge) (*types.Result, erro
 		ref := targetRef(t, st.Alias)
 		if hasChange(matched) {
 			sel := &sql.Select{Limit: -1, From: []sql.FromItem{{Table: t.name, Alias: st.Alias}, st.Source}, Where: st.On}
-			c, err := s.mergeDecide(ctx, t, ref, sel, matched)
+			c, err := s.mergeDecide(ctx, t, ref, sel, matched, !st.RemoveDuplicates)
 			if err != nil {
 				return nil, err
 			}
@@ -98,7 +98,7 @@ func (s *Session) merge(ctx context.Context, st *sql.Merge) (*types.Result, erro
 				From: []sql.FromItem{st.Source}, Where: st.On}
 			sel := &sql.Select{Limit: -1, From: []sql.FromItem{{Table: t.name, Alias: st.Alias}},
 				Where: &sql.Node{Kind: sql.NUnary, Op: "NOT", Args: []*sql.Node{{Kind: sql.NExists, Sub: inner}}}}
-			c, err := s.mergeDecide(ctx, t, ref, sel, st.NotMatchedBySource)
+			c, err := s.mergeDecide(ctx, t, ref, sel, st.NotMatchedBySource, false)
 			if err != nil {
 				return nil, err
 			}
@@ -189,9 +189,9 @@ func (s *Session) literalRows(ctx context.Context, sel *sql.Select) ([][]*sql.No
 // target's columns, each clause's condition and new values, and returns
 // the rows the first applicable clause updates (key -> new row) or
 // deletes (key -> nil). A row the first matching clause leaves alone (DO
-// NOTHING) is not returned; when several joined rows match one target row,
-// the first one decides.
-func (s *Session) mergeDecide(ctx context.Context, t *txTable, ref string, sel *sql.Select, acts []sql.MergeAction) (map[string][]types.Value, error) {
+// NOTHING) is not returned. With unique, a target row joined with more
+// than one source row is an error, as in Redshift.
+func (s *Session) mergeDecide(ctx context.Context, t *txTable, ref string, sel *sql.Select, acts []sql.MergeAction, unique bool) (map[string][]types.Value, error) {
 	cols := t.m.Schema.Cols
 	for _, c := range cols {
 		sel.Items = append(sel.Items, sql.SelectItem{Expr: &sql.Node{Kind: sql.NCol, Table: ref, Name: c.Name}})
@@ -216,17 +216,19 @@ func (s *Session) mergeDecide(ctx context.Context, t *txTable, ref string, sel *
 		return nil, err
 	}
 	out := map[string][]types.Value{}
-	seen := map[string]bool{}
+	seen := map[string]int{}
+	multi := false
 	var buf []byte
 	for _, b := range batches {
 		b = b.Compact()
 		for r := 0; r < b.N; r++ {
 			buf = rowKey(b.Vecs[:len(cols)], r, buf)
 			k := string(buf)
-			if seen[k] {
+			seen[k]++
+			if seen[k] > 1 {
+				multi = true
 				continue
 			}
-			seen[k] = true
 			for i, a := range acts {
 				fv := b.Vecs[flagAt[i]].Value(r)
 				if fv.Null || fv.I == 0 {
@@ -247,6 +249,44 @@ func (s *Session) mergeDecide(ctx context.Context, t *txTable, ref string, sel *
 					out[k] = nv
 				}
 				break
+			}
+		}
+	}
+	if unique && multi {
+		// Rows are matched by content: k joined rows for one content are
+		// fine when the target holds k equal rows.
+		copies, err := s.rowCopies(ctx, t, ref, seen)
+		if err != nil {
+			return nil, err
+		}
+		for k, n := range seen {
+			if n > 1 && n > copies[k] {
+				return nil, fmt.Errorf("Found multiple matches to update the same tuple.")
+			}
+		}
+	}
+	return out, nil
+}
+
+// rowCopies counts the target rows with each content in keys that occur
+// more than once.
+func (s *Session) rowCopies(ctx context.Context, t *txTable, ref string, keys map[string]int) (map[string]int, error) {
+	sel := &sql.Select{Limit: -1, From: []sql.FromItem{{Table: t.name, Alias: ref}}}
+	for _, c := range t.m.Schema.Cols {
+		sel.Items = append(sel.Items, sql.SelectItem{Expr: &sql.Node{Kind: sql.NCol, Table: ref, Name: c.Name}})
+	}
+	batches, _, err := s.runSelectBatches(ctx, sel)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	var buf []byte
+	for _, b := range batches {
+		b = b.Compact()
+		for r := 0; r < b.N; r++ {
+			buf = rowKey(b.Vecs, r, buf)
+			if keys[string(buf)] > 1 {
+				out[string(buf)]++
 			}
 		}
 	}
