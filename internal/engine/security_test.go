@@ -79,6 +79,14 @@ func TestSecurity(t *testing.T) {
 		"false,false,true,false,true,false")
 	want(alice, `select has_table_privilege('av', 'select'), has_table_privilege('t', 'select')`, "true,false")
 	want(admin, `select pg_get_userbyid(usesysid) from pg_user where usename = 'bob'`, "bob")
+	// over catalog columns: answered per row
+	want(alice, `select relname, has_table_privilege(oid, 'select'), has_table_privilege('alice', relname, 'select')
+		from pg_class where relname in ('t', 'av') order by relname`, "av,true,true;t,false,false")
+	want(bob, `select attname from pg_attribute a join pg_class c on c.oid = a.attrelid
+		where c.relname = 't' and has_column_privilege(c.oid, a.attname, 'select') order by attname`, "a;b")
+	want(admin, `select nspname, has_schema_privilege('bob', nspname, 'usage'), has_schema_privilege('alice', nspname, 'usage')
+		from pg_namespace where nspname = 'sa'`, "sa,true,false")
+	want(admin, `select relname from pg_class where relname = 't' and has_table_privilege(relname, 'select with grant option')`, "t")
 
 	// default privileges
 	rsExec(t, admin, `alter default privileges for user alice in schema public grant select on tables to bob`)

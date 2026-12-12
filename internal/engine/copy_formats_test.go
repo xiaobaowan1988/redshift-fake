@@ -164,4 +164,33 @@ func TestCopyUnloadFormats(t *testing.T) {
 	if got := rsRows(t, s, `select count(*), max(ts) from ext_orc where id > 1`); got != "3,2024-05-06 07:08:09" {
 		t.Errorf("external ORC table: %s", got)
 	}
+
+	// NULL dates stay NULL (the ORC library's date reader ignores them).
+	dschema, err := orc.ParseSchema("struct<id:bigint,d:date>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	df, err := os.Create(filepath.Join(dir, "dates.orc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dw, err := orc.NewWriter(df, orc.SetSchema(dschema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1 := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, r := range [][]any{{int64(1), d1}, {int64(2), nil}, {int64(3), d1.AddDate(0, 0, 5)}, {int64(4), nil}, {int64(5), d1.AddDate(0, 0, 9)}} {
+		if err := dw.Write(r...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := dw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	df.Close()
+	rsExec(t, s, `create table dates (id int, d date)`)
+	rsExec(t, s, `copy dates from '`+dir+`/dates.orc' format as orc`)
+	if got := rsRows(t, s, `select id, coalesce(d::varchar, 'null') from dates order by id`); got != "1,2024-01-02;2,null;3,2024-01-07;4,null;5,2024-01-11" {
+		t.Errorf("ORC null dates: %s", got)
+	}
 }

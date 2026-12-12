@@ -3,8 +3,10 @@ package format
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/scritchley/orc"
 
@@ -34,15 +36,40 @@ func openORC(obj storage.Object, schema *types.Schema, _ Options) (FileReader, e
 	c := r.Select(fields...)
 	var recs []any
 	for c.Stripes() {
+		readers := cursorReaders(c)
+		// Date columns: the library's DateTreeReader.Value consumes a data
+		// value even on a NULL row, so the values it returns run ahead of
+		// the rows. Every row consumed one value, in order: the k-th
+		// non-NULL row's date is the k-th value read in the stripe.
+		dates := map[int]*orcDates{}
+		for i, r := range readers {
+			if _, ok := r.(*orc.DateTreeReader); ok && i < len(fields) {
+				dates[i] = &orcDates{}
+			}
+		}
 		for c.Next() {
 			row := c.Row()
 			m := make(map[string]any, len(fields))
 			for i, f := range fields {
-				if i < len(row) {
-					m[f] = orcValue(row[i])
+				if i >= len(row) {
+					continue
 				}
+				if d := dates[i]; d != nil {
+					d.reads = append(d.reads, row[i])
+					if readers[i].(*orc.DateTreeReader).IsPresent() {
+						d.rows = append(d.rows, m)
+					}
+					m[f] = nil
+					continue
+				}
+				m[f] = orcValue(row[i])
 			}
 			recs = append(recs, m)
+		}
+		for i, d := range dates {
+			for k, m := range d.rows {
+				m[fields[i]] = orcValue(d.reads[k])
+			}
 		}
 	}
 	if err := c.Err(); err != nil {
@@ -133,4 +160,20 @@ func orcJSON(x any) any {
 		}
 	}
 	return x
+}
+
+// orcDates collects one stripe's reads of a DATE column.
+type orcDates struct {
+	reads []any            // every value read, one per row
+	rows  []map[string]any // the rows whose date is present
+}
+
+// cursorReaders returns the cursor's per-column tree readers (unexported in
+// the ORC library, hence reflection), to see each date's present bit.
+func cursorReaders(c *orc.Cursor) []orc.TreeReader {
+	f := reflect.ValueOf(c).Elem().FieldByName("readers")
+	if !f.IsValid() || f.Type() != reflect.TypeOf([]orc.TreeReader(nil)) {
+		return nil
+	}
+	return *(*[]orc.TreeReader)(unsafe.Pointer(f.UnsafeAddr()))
 }

@@ -755,12 +755,10 @@ func castDecl(tn *pg.TypeName) string {
 	}
 	d := types.ParseDecl(decl)
 	switch d.Kind {
-	case "smallint", "integer", "real":
+	case "smallint", "integer", "real", "numeric", "varchar", "char":
+		// Without modifiers Redshift casts to numeric(18,0), varchar(256)
+		// and char(1): the value is rounded or truncated to that.
 		return decl
-	case "numeric", "varchar", "char":
-		if len(tn.Typmods) > 0 {
-			return decl
-		}
 	}
 	return ""
 }

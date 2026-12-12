@@ -3,9 +3,11 @@ package expr
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/types"
@@ -267,6 +269,43 @@ func init() {
 				}
 				return v
 			}},
+		// rsf_haspriv(snapshot, object, column, privileges): HAS_*_PRIVILEGE
+		// over non-constant arguments. The snapshot maps an object (name or
+		// OID, "\x00column" appended for column privileges) to
+		// "held|grantable" privilege lists.
+		"rsf_haspriv": {min: 4, max: 4, typ: fixed(types.Bool), eval: func(_ *Expr, a []types.Value) types.Value {
+			for _, x := range a[1:] {
+				if x.Null {
+					return types.NullValue(types.Bool)
+				}
+			}
+			snap := privSnapshot(a[0].String())
+			key := privObjectKey(a[1].String())
+			if c := a[2].String(); c != "" {
+				key += "\x00" + strings.ToLower(c)
+			}
+			entry, known := snap[key]
+			held, grantable, _ := strings.Cut(entry, "|")
+			ok := false
+			for _, p := range strings.Split(a[3].String(), ",") {
+				p = strings.ToUpper(strings.Join(strings.Fields(p), " "))
+				list := held
+				if q, found := strings.CutSuffix(p, " WITH GRANT OPTION"); found {
+					p, list = q, grantable
+				}
+				if p == "TEMPORARY" {
+					p = "TEMP"
+				}
+				switch p {
+				case "SELECT", "INSERT", "UPDATE", "DELETE", "REFERENCES", "DROP", "ALTER", "TRUNCATE", "RULE", "TRIGGER",
+					"USAGE", "CREATE", "TEMP", "EXECUTE":
+				default:
+					panic(RuntimeError(fmt.Sprintf("unrecognized privilege type: %q", p)))
+				}
+				ok = ok || !known || strings.Contains(","+list+",", ","+p+",")
+			}
+			return types.BoolValue(ok)
+		}},
 		"current_aws_account": {max: 0, typ: fixed(types.String), eval: strFn(func([]types.Value) string { return AWSAccount })},
 	}
 	for k, v := range more {
@@ -572,3 +611,30 @@ func setPath(v any, path []string, val any) any {
 }
 
 func truthy(v types.Value) bool { return !v.Null && ival(v) != 0 }
+
+var privSnapshots sync.Map // snapshot JSON -> map[string]string
+
+func privSnapshot(blob string) map[string]string {
+	if m, ok := privSnapshots.Load(blob); ok {
+		return m.(map[string]string)
+	}
+	var m map[string]string
+	json.Unmarshal([]byte(blob), &m)
+	privSnapshots.Store(blob, m)
+	return m
+}
+
+// privObjectKey normalizes an object name as written in SQL: quoted parts
+// keep their case, others are folded to lower case.
+func privObjectKey(name string) string {
+	var parts []string
+	for _, p := range strings.Split(strings.TrimSpace(name), ".") {
+		p = strings.TrimSpace(p)
+		if len(p) > 1 && strings.HasPrefix(p, `"`) && strings.HasSuffix(p, `"`) {
+			parts = append(parts, p[1:len(p)-1])
+		} else {
+			parts = append(parts, strings.ToLower(p))
+		}
+	}
+	return strings.Join(parts, ".")
+}

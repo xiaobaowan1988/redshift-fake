@@ -44,6 +44,8 @@ func TestDeclaredTypes(t *testing.T) {
 	// precision, char drops trailing blanks
 	rsExec(t, s, `insert into dt values (1, 2, 3, 0.1, 1234.567, 2.5, 'abc', 'xy ', 'free', '2024-01-02 03:04:05', 'n')`)
 	want(`select n, d, c, length(c), r = 0.1::real, r < 0.1000001 from dt`, "1234.57,3,xy,2,true,true")
+	// casts without modifiers: numeric(18,0), varchar(256), char(1)
+	want(`select 2.5::numeric, cast(-7.5 as decimal), length(repeat('ab', 200)::varchar), 'xyz'::char`, "3,-8,256,x")
 	// range and length checks
 	fails(`insert into dt (s) values (40000)`, "out of range for type smallint")
 	fails(`insert into dt (i) values (3000000000)`, "out of range for type integer")

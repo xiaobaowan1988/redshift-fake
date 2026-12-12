@@ -215,9 +215,10 @@ func (v *txView) SessionFunc(name string, args []*expr.Expr) (*expr.Expr, bool, 
 		"has_column_privilege", "has_language_privilege":
 		for _, a := range args {
 			if a.Kind != expr.KConst {
-				// over catalog columns (client tools): the context-free
-				// fallback, which answers true
-				return nil, false, nil
+				// over catalog columns (client tools): answered per row
+				// from a snapshot of the user's privileges
+				r, ok, err := v.hasPrivilegeRows(name, args)
+				return r, ok, err
 			}
 		}
 		r, err := v.hasPrivilege(name, args)
@@ -425,4 +426,125 @@ func (v *txView) hasPrivilege(name string, args []*expr.Expr) (*expr.Expr, error
 		ok = ok || has
 	}
 	return expr.Const(types.BoolValue(ok)), nil
+}
+
+// privSets lists the privileges each kind of object can be asked about.
+var privSets = map[string][]string{
+	"table":    {"SELECT", "INSERT", "UPDATE", "DELETE", "REFERENCES", "DROP", "ALTER", "TRUNCATE", "RULE", "TRIGGER"},
+	"column":   {"SELECT", "INSERT", "UPDATE", "REFERENCES"},
+	"schema":   {"USAGE", "CREATE", "ALTER", "DROP"},
+	"database": {"CREATE", "TEMP", "USAGE"},
+	"language": {"USAGE"},
+}
+
+// hasPrivilegeRows binds HAS_*_PRIVILEGE whose object (or column, or
+// privilege list) is not a constant, e.g. has_table_privilege(c.oid,
+// 'select') over pg_class: the privileges the user holds on every object
+// of that kind, keyed by name and OID, go into rsf_haspriv, which looks up
+// each row's object. Objects outside the snapshot (system relations, an
+// unknown function) are answered true. A non-constant user argument keeps
+// the context-free fallback.
+func (v *txView) hasPrivilegeRows(name string, args []*expr.Expr) (*expr.Expr, bool, error) {
+	kind := strings.TrimSuffix(strings.TrimPrefix(name, "has_"), "_privilege")
+	need := 2
+	if kind == "column" {
+		need = 3
+	}
+	if len(args) != need && len(args) != need+1 {
+		return nil, true, fmt.Errorf("function %s does not take %d arguments", name, len(args))
+	}
+	user := v.s.User()
+	if len(args) == need+1 {
+		u := args[0]
+		if u.Kind != expr.KConst {
+			return nil, false, nil
+		}
+		if u.Val.Null {
+			return expr.Const(types.NullValue(types.Bool)), true, nil
+		}
+		args = args[1:]
+		if u.Val.Type == types.String {
+			user = u.Val.String()
+			if v.userID(user) == 0 && strings.ToLower(user) != "public" {
+				return nil, true, fmt.Errorf("user %q does not exist", user)
+			}
+		} else {
+			id, _ := strconv.ParseInt(u.Val.String(), 10, 64)
+			user = v.userName(id)
+		}
+	}
+	ctx := context.Background()
+	held := func(kind, obj, col string) string {
+		var has, grant []string
+		ps := privSets[kind]
+		if col != "" {
+			ps = privSets["column"]
+		}
+		for _, p := range ps {
+			var h, g bool
+			if strings.ToLower(user) == "public" {
+				h, _ = v.security().HasGrant("public", kind, obj, col, p)
+			} else {
+				h = v.can(ctx, user, kind, obj, col, p)
+				g = col == "" && v.canGrant(ctx, user, kind, obj, p)
+			}
+			if h {
+				has = append(has, p)
+			}
+			if g {
+				grant = append(grant, p)
+			}
+		}
+		return strings.Join(has, ",") + "|" + strings.Join(grant, ",")
+	}
+	snap := map[string]string{}
+	switch kind {
+	case "table", "column":
+		for _, n := range v.names() {
+			m, _, err := v.Table(ctx, n)
+			if err != nil || m == nil {
+				continue
+			}
+			keys := []string{strings.ToLower(m.Name), fmt.Sprint(tableOID(m.Name))}
+			if !strings.Contains(m.Name, ".") {
+				keys = append(keys, "public."+strings.ToLower(m.Name))
+			}
+			if kind == "table" {
+				h := held("table", m.Name, "")
+				for _, k := range keys {
+					snap[k] = h
+				}
+				continue
+			}
+			for _, c := range m.Schema.Cols {
+				h := held("table", m.Name, c.Name)
+				for _, k := range keys {
+					snap[k+"\x00"+c.Name] = h
+				}
+			}
+		}
+	case "schema":
+		for _, n := range append([]string{"public", "pg_catalog", "information_schema"}, v.schemaNames()...) {
+			h := held("schema", n, "")
+			snap[n] = h
+			snap[fmt.Sprint(nsOID(n))] = h
+		}
+		snap[fmt.Sprint(oidPgCatalog)] = snap["pg_catalog"]
+		snap[fmt.Sprint(oidInfoSchema)] = snap["information_schema"]
+	case "database":
+		snap[strings.ToLower(expr.CurrentDatabase)] = held("database", strings.ToLower(expr.CurrentDatabase), "")
+	case "language":
+		for _, n := range []string{"plpgsql", "sql", "plpythonu", "c", "internal"} {
+			snap[n] = held("language", n, "")
+		}
+	}
+	blob, _ := json.Marshal(snap)
+	str := func(x string) *expr.Expr { return expr.Const(types.StringValue(x)) }
+	col := str("")
+	priv := args[1]
+	if kind == "column" {
+		col, priv = expr.Cast(args[1], types.String), args[2]
+	}
+	return &expr.Expr{Kind: expr.KFunc, Name: "rsf_haspriv", T: types.Bool,
+		Args: []*expr.Expr{str(string(blob)), expr.Cast(args[0], types.String), col, expr.Cast(priv, types.String)}}, true, nil
 }
