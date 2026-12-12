@@ -402,8 +402,13 @@ func (b *builder) bindWindow(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	}
 	b.winOK = false
 	defer func() { b.winOK = true }()
-	w := n.Over
-	call := WinCall{Func: n.Name, Name: n.String(), Star: n.Star}
+	call := WinCall{Func: n.Name, Name: n.String(), Star: n.Star, IgnoreNulls: n.IgnoreNulls, FromLast: n.FromLast}
+	if n.IgnoreNulls {
+		call.Name += " IGNORE NULLS"
+	}
+	if CollectFuncs[n.Name] {
+		return b.bindCollectWindow(n, post, call)
+	}
 	if n.Distinct {
 		return nil, fmt.Errorf("DISTINCT is not supported in window functions")
 	}
@@ -458,6 +463,12 @@ func (b *builder) bindWindow(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 			return nil, fmt.Errorf("%s expects one argument", n.Name)
 		}
 		call.T = args[0].T
+	case n.Name == "nth_value":
+		k, err := constInt(1)
+		if err != nil || len(args) != 2 || k == 0 {
+			return nil, fmt.Errorf("nth_value expects an expression and a positive integer constant")
+		}
+		call.T = args[0].T
 	case sql.AggFuncs[n.Name]:
 		if n.Star {
 			if n.Name != "count" {
@@ -489,6 +500,36 @@ func (b *builder) bindWindow(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		return nil, fmt.Errorf("unknown window function %s", n.Name)
 	}
 	call.Args = args
+	return b.addWindow(n, post, call)
+}
+
+// bindCollectWindow binds LISTAGG, MEDIAN and PERCENTILE_* used with OVER.
+func (b *builder) bindCollectWindow(n *sql.Node, post *postAgg, call WinCall) (*expr.Expr, error) {
+	var agg AggCall
+	if err := BindCollect(n, &agg, func(x *sql.Node) (*expr.Expr, error) { return b.bind(x, post) }); err != nil {
+		return nil, err
+	}
+	call.T = agg.T
+	call.Args = []*expr.Expr{agg.Arg}
+	for _, k := range agg.Order {
+		call.Args = append(call.Args, k.Expr)
+	}
+	agg.Arg = nil
+	keys := make([]SortKey, len(agg.Order))
+	for i, k := range agg.Order {
+		keys[i] = SortKey{Desc: k.Desc, NullsFirst: k.NullsFirst}
+	}
+	agg.Order = keys
+	call.Collect = &agg
+	call.Func = "collect:" + n.Name
+	return b.addWindow(n, post, call)
+}
+
+// addWindow binds a window call's frame, partition and order and adds it
+// to the query's window functions.
+func (b *builder) addWindow(n *sql.Node, post *postAgg, call WinCall) (*expr.Expr, error) {
+	w := n.Over
+	args := call.Args
 	// frame
 	f := w.Frame
 	switch {
@@ -530,7 +571,7 @@ func (b *builder) bindWindow(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 	if rangeOff && len(order) != 1 {
 		return nil, fmt.Errorf("RANGE with an offset requires exactly one ORDER BY key")
 	}
-	key := spec + "|" + call.Func + fmt.Sprintf("|%v|%s|%d|%s|%d|%v|", call.Rows, call.Start, call.StartN, call.End, call.EndN, call.Star)
+	key := spec + "|" + call.Name + "|" + call.Func + fmt.Sprintf("|%v|%s|%d|%s|%d|%v|%v|%v|", call.Rows, call.Start, call.StartN, call.End, call.EndN, call.Star, call.IgnoreNulls, call.FromLast)
 	for _, a := range args {
 		key += exprKey(a) + ","
 	}

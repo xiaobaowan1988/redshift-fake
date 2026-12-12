@@ -136,7 +136,7 @@ func parseOne(src string) (Stmt, error) {
 	if len(res.Stmts) != 1 {
 		return nil, fmt.Errorf("expected one statement, got %d", len(res.Stmts))
 	}
-	t := &translator{src: src}
+	t := &translator{src: src, meta: meta}
 	s, err := t.stmt(res.Stmts[0].Stmt, meta)
 	if err != nil {
 		return nil, err
@@ -176,6 +176,9 @@ type translator struct {
 	src  string
 	ctes []pgCte
 	wins map[string]*pg.WindowDef
+	// grouping is set when the query being translated calls GROUPING().
+	grouping bool
+	meta     *rsMeta
 }
 
 func errUnsupported(what string) error { return fmt.Errorf("%s is not supported", what) }
@@ -216,9 +219,6 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 		return t.insert(x.InsertStmt)
 	case *pg.Node_UpdateStmt:
 		u := x.UpdateStmt
-		if len(u.FromClause) > 0 {
-			return nil, errUnsupported("UPDATE ... FROM")
-		}
 		if len(u.ReturningList) > 0 {
 			return nil, errUnsupported("RETURNING")
 		}
@@ -226,6 +226,16 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 			return nil, err
 		}
 		up := &Update{Table: rangeVarName(u.Relation)}
+		if u.Relation.Alias != nil {
+			up.Alias = u.Relation.Alias.Aliasname
+		}
+		for i, f := range u.FromClause {
+			fis, err := t.fromItem(f, i > 0)
+			if err != nil {
+				return nil, err
+			}
+			up.From = append(up.From, fis...)
+		}
 		for _, tg := range u.TargetList {
 			rt := tg.GetResTarget()
 			if len(rt.Indirection) > 0 {
@@ -244,9 +254,6 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 		return up, nil
 	case *pg.Node_DeleteStmt:
 		d := x.DeleteStmt
-		if len(d.UsingClause) > 0 {
-			return nil, errUnsupported("DELETE ... USING")
-		}
 		if len(d.ReturningList) > 0 {
 			return nil, errUnsupported("RETURNING")
 		}
@@ -254,6 +261,16 @@ func (t *translator) stmt(n *pg.Node, m *rsMeta) (Stmt, error) {
 			return nil, err
 		}
 		del := &Delete{Table: rangeVarName(d.Relation)}
+		if d.Relation.Alias != nil {
+			del.Alias = d.Relation.Alias.Aliasname
+		}
+		for i, f := range d.UsingClause {
+			fis, err := t.fromItem(f, i > 0)
+			if err != nil {
+				return nil, err
+			}
+			del.Using = append(del.Using, fis...)
+		}
 		var err error
 		if del.Where, err = t.expr(d.WhereClause); err != nil {
 			return nil, err
@@ -487,8 +504,9 @@ func (t *translator) insert(in *pg.InsertStmt) (Stmt, error) {
 	for _, c := range in.Cols {
 		ins.Cols = append(ins.Cols, c.GetResTarget().Name)
 	}
-	if in.SelectStmt == nil {
-		return nil, errUnsupported("INSERT ... DEFAULT VALUES")
+	if in.SelectStmt == nil { // DEFAULT VALUES
+		ins.DefaultValues = true
+		return ins, nil
 	}
 	s := in.SelectStmt.GetSelectStmt()
 	if len(s.ValuesLists) > 0 && s.Op == pg.SetOperation_SETOP_NONE && len(s.SortClause) == 0 && s.LimitCount == nil {
@@ -804,6 +822,9 @@ func (t *translator) selectStmt(s *pg.SelectStmt) (*Select, error) {
 	if sel.Offset, err = limitValue(s.LimitOffset, 0); err != nil {
 		return nil, err
 	}
+	if sel.qualify != nil {
+		sel = wrapQualify(sel)
+	}
 	return sel, nil
 }
 
@@ -849,6 +870,9 @@ func (t *translator) values(rows []*pg.Node) (*Select, error) {
 }
 
 func (t *translator) selectBody(s *pg.SelectStmt, sel *Select) error {
+	outerGrouping := t.grouping
+	t.grouping = false
+	defer func() { t.grouping = outerGrouping }()
 	if len(s.DistinctClause) > 0 {
 		if len(s.DistinctClause) == 1 && s.DistinctClause[0].Node == nil {
 			sel.Distinct = true
@@ -863,6 +887,14 @@ func (t *translator) selectBody(s *pg.SelectStmt, sel *Select) error {
 		}
 		for _, w := range s.WindowClause {
 			wd := w.GetWindowDef()
+			if wd.Name == "__rsf_qualify" && len(wd.PartitionClause) == 1 {
+				q, err := t.expr(wd.PartitionClause[0])
+				if err != nil {
+					return err
+				}
+				sel.qualify = q
+				continue
+			}
 			t.wins[wd.Name] = wd
 		}
 	}
@@ -889,22 +921,38 @@ func (t *translator) selectBody(s *pg.SelectStmt, sel *Select) error {
 		}
 		sel.From = append(sel.From, items...)
 	}
+	if err := t.applyPivots(sel); err != nil {
+		return err
+	}
 	var err error
 	if sel.Where, err = t.expr(s.WhereClause); err != nil {
 		return err
 	}
+	if err := outerPlus(sel); err != nil {
+		return err
+	}
+	var gsets [][][]*Node // per GROUP BY item, its alternative sets
 	for _, g := range s.GroupClause {
-		if g.GetGroupingSet() != nil {
-			return errUnsupported("GROUPING SETS / ROLLUP / CUBE")
+		if gs := g.GetGroupingSet(); gs != nil {
+			alts, err := t.groupingSet(gs)
+			if err != nil {
+				return err
+			}
+			gsets = append(gsets, alts)
+			continue
 		}
 		e, err := t.expr(g)
 		if err != nil {
 			return err
 		}
 		sel.GroupBy = append(sel.GroupBy, e)
+		gsets = append(gsets, [][]*Node{{e}})
 	}
 	if sel.Having, err = t.expr(s.HavingClause); err != nil {
 		return err
+	}
+	if t.grouping || len(gsets) != len(sel.GroupBy) {
+		expandGroupingSets(sel, gsets)
 	}
 	return nil
 }
@@ -954,9 +1002,6 @@ func (t *translator) fromItem(n *pg.Node, comma bool) ([]FromItem, error) {
 		return []FromItem{fi}, nil
 	case *pg.Node_JoinExpr:
 		j := x.JoinExpr
-		if j.IsNatural {
-			return nil, errUnsupported("NATURAL JOIN")
-		}
 		if j.Alias != nil {
 			return nil, errUnsupported("an alias on a join")
 		}
@@ -975,7 +1020,7 @@ func (t *translator) fromItem(n *pg.Node, comma bool) ([]FromItem, error) {
 		switch j.Jointype {
 		case pg.JoinType_JOIN_INNER:
 			r.Join = "inner"
-			if j.Quals == nil && len(j.UsingClause) == 0 {
+			if j.Quals == nil && len(j.UsingClause) == 0 && !j.IsNatural {
 				r.Join = "cross"
 			}
 		case pg.JoinType_JOIN_LEFT:
@@ -987,6 +1032,7 @@ func (t *translator) fromItem(n *pg.Node, comma bool) ([]FromItem, error) {
 		default:
 			return nil, errUnsupported("join type " + j.Jointype.String())
 		}
+		r.Natural = j.IsNatural
 		r.Using = strList(j.UsingClause)
 		if r.On, err = t.expr(j.Quals); err != nil {
 			return nil, err
@@ -1238,7 +1284,16 @@ func (t *translator) expr(n *pg.Node) (*Node, error) {
 		}
 		return nav, nil
 	case *pg.Node_GroupingFunc:
-		return nil, errUnsupported("GROUPING()")
+		g := &Node{Kind: NFunc, Name: "__grouping"}
+		for _, a := range x.GroupingFunc.Args {
+			e, err := t.expr(a)
+			if err != nil {
+				return nil, err
+			}
+			g.Args = append(g.Args, e)
+		}
+		t.grouping = true
+		return g, nil
 	case *pg.Node_RowExpr:
 		return nil, errUnsupported("row constructors")
 	case *pg.Node_AArrayExpr:
@@ -1522,6 +1577,15 @@ func (t *translator) funcCall(f *pg.FuncCall) (*Node, error) {
 // built-ins: NVL2 and DECODE become CASE, the variance family and
 // BOOL_AND / BOOL_OR become SUM / COUNT / MIN / MAX arithmetic.
 func rewriteFunc(nd *Node) (*Node, error) {
+	for {
+		if n, ok := strings.CutPrefix(nd.Name, ignoreNullsPrefix); ok {
+			nd.Name, nd.IgnoreNulls = n, true
+		} else if n, ok := strings.CutPrefix(nd.Name, fromLastPrefix); ok {
+			nd.Name, nd.FromLast = n, true
+		} else {
+			break
+		}
+	}
 	agg := func(name string, distinct bool, arg *Node) *Node {
 		return &Node{Kind: NFunc, Name: name, Distinct: distinct, Args: []*Node{arg}, Over: nd.Over}
 	}
@@ -1593,10 +1657,6 @@ func rewriteFunc(nd *Node) (*Node, error) {
 			m = "max"
 		}
 		return bin("=", agg(m, false, as01), lit(types.IntValue(1))), nil
-	case "median":
-		if nd.Over != nil {
-			return nil, errUnsupported("MEDIAN as a window function")
-		}
 	}
 	return nd, nil
 }

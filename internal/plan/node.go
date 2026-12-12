@@ -94,6 +94,13 @@ type WinCall struct {
 	End    string `json:"end"`
 	EndN   int64  `json:"end_n,omitempty"`
 	Name   string `json:"name,omitempty"`
+	// IgnoreNulls skips NULL values (FIRST_VALUE, LAST_VALUE, NTH_VALUE,
+	// LAG, LEAD); FromLast counts NTH_VALUE from the frame's end.
+	IgnoreNulls bool `json:"ignore_nulls,omitempty"`
+	FromLast    bool `json:"from_last,omitempty"`
+	// Collect is a collecting aggregate (LISTAGG, MEDIAN, PERCENTILE_*)
+	// over the frame: Args are its value then its WITHIN GROUP keys.
+	Collect *AggCall `json:"collect,omitempty"`
 }
 
 // StateTypes returns the partial-state column types of an aggregate.

@@ -116,7 +116,9 @@ func (s *Session) insert(ctx context.Context, st *sql.Insert) (*types.Result, er
 			return nil, err
 		}
 		var rows [][]types.Value
-		if st.Query != nil {
+		if st.DefaultValues {
+			pos, rows = []int{}, [][]types.Value{{}}
+		} else if st.Query != nil {
 			r, _, err := s.query(ctx, st.Query, false)
 			if err != nil {
 				return nil, err
@@ -457,6 +459,12 @@ func (s *Session) markRows(ctx context.Context, tx *txState, t *txTable, where *
 			return 0, nil, errors.New("WHERE clause must be boolean")
 		}
 	}
+	return s.markRowsFn(ctx, tx, t, pred, nil, collect)
+}
+
+// markRowsFn is markRows with a bound predicate and an optional filter
+// that narrows each scanned batch further.
+func (s *Session) markRowsFn(ctx context.Context, tx *txState, t *txTable, pred *expr.Expr, filter func(*vector.Batch) *vector.Batch, collect func(*vector.Batch) (*vector.Batch, error)) (int64, []*vector.Batch, error) {
 	m := t.m.Clone()
 	var (
 		mu      sync.Mutex
@@ -478,6 +486,11 @@ func (s *Session) markRows(ctx context.Context, tx *txState, t *txTable, where *
 		var n int64
 		var mine []*vector.Batch
 		err = exec.ScanFile(s.e.Cat, s.e.Cat.Objects, m, f, pred, func(off int, b *vector.Batch) error {
+			if filter != nil {
+				if b = filter(b); b.Count() == 0 {
+					return nil
+				}
+			}
 			for k := 0; k < b.Count(); k++ {
 				dv.Set(off + b.Row(k))
 			}
@@ -536,6 +549,13 @@ func (s *Session) delete(ctx context.Context, st *sql.Delete) (*types.Result, er
 		if err := writable(t.m); err != nil {
 			return nil, err
 		}
+		if len(st.Using) > 0 || (st.Where != nil && st.Where.HasSubquery()) {
+			n, _, err := s.markJoined(ctx, tx, t, st.Alias, st.Using, st.Where, nil)
+			if err != nil {
+				return nil, err
+			}
+			return msg("DELETE %d", n), nil
+		}
 		n, _, err := s.markRows(ctx, tx, t, st.Where, nil)
 		if err != nil {
 			return nil, err
@@ -552,6 +572,22 @@ func (s *Session) update(ctx context.Context, st *sql.Update) (*types.Result, er
 		}
 		if err := writable(t.m); err != nil {
 			return nil, err
+		}
+		if len(st.From) > 0 || (st.Where != nil && st.Where.HasSubquery()) || setsHaveSubquery(st.Sets) {
+			n, newRows, err := s.markJoined(ctx, tx, t, st.Alias, st.From, st.Where, st.Sets)
+			if err != nil {
+				return nil, err
+			}
+			if n > 0 {
+				files, err := s.e.Cat.WriteFiles(t.m, newRows, s.e.writeOpts())
+				if err != nil {
+					return nil, err
+				}
+				if err := tx.addFiles(t, files); err != nil {
+					return nil, err
+				}
+			}
+			return msg("UPDATE %d", n), nil
 		}
 		sets := make([]*expr.Expr, len(t.m.Schema.Cols))
 		for _, sc := range st.Sets {

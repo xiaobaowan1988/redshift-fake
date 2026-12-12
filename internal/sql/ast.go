@@ -110,6 +110,10 @@ type Node struct {
 	// BY ...), or inside the call).
 	Order       []OrderItem
 	WithinGroup bool
+	// IgnoreNulls and FromLast modify FIRST_VALUE, LAST_VALUE, NTH_VALUE,
+	// LAG and LEAD.
+	IgnoreNulls bool
+	FromLast    bool
 }
 
 // String renders the node back to SQL (used for naming and matching).
@@ -292,6 +296,12 @@ type FromItem struct {
 	Sub   *Select // derived table or CTE reference
 	Cols  []string
 	Using []string // JOIN ... USING (cols)
+	// Natural is NATURAL JOIN: Using becomes the common column names
+	// when the query is bound.
+	Natural bool
+	// Pivot is a PIVOT or UNPIVOT applied to the derived table Sub; the
+	// binder expands it once Sub's columns are known.
+	Pivot *Pivot
 }
 
 type OrderItem struct {
@@ -335,6 +345,8 @@ type Select struct {
 	// to the combined result.
 	SetOp *SetOp
 	Text  string
+
+	qualify *Node // QUALIFY condition, until wrapQualify
 }
 
 type ColDef struct {
@@ -440,6 +452,8 @@ type Insert struct {
 	Cols  []string
 	Rows  [][]*Node
 	Query *Select
+	// DefaultValues is INSERT ... DEFAULT VALUES: one row of defaults.
+	DefaultValues bool
 }
 
 type Copy struct {
@@ -453,6 +467,8 @@ type Copy struct {
 
 type Delete struct {
 	Table string
+	Alias string
+	Using []FromItem // DELETE ... USING
 	Where *Node
 }
 
@@ -463,7 +479,9 @@ type SetClause struct {
 
 type Update struct {
 	Table string
+	Alias string
 	Sets  []SetClause
+	From  []FromItem // UPDATE ... FROM
 	Where *Node
 }
 

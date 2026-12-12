@@ -93,7 +93,7 @@ func ParseType(s string) (Type, error) {
 	switch strings.ToLower(s) {
 	case "int64", "int", "integer", "bigint", "smallint", "int8", "int4", "int2", "oid", "xid", "regproc", "regtype", "regclass_oid":
 		return Int64, nil
-	case "float64", "float", "double", "real", "decimal", "numeric", "float8", "float4":
+	case "float64", "float", "double", "double precision", "real", "decimal", "numeric", "float8", "float4":
 		return Float64, nil
 	case "string", "varchar", "text", "char", "character", "bpchar", "name", "character varying", "nvarchar", "nchar",
 		// TIME / TIMETZ are kept as 'HH:MM:SS' text; VARBYTE as hexadecimal text

@@ -233,6 +233,8 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 		return s.drop(ctx, st)
 	case *sql.CreateSchema:
 		return s.createSchema(ctx, st)
+	case *sql.Merge:
+		return s.merge(ctx, st)
 	case *sql.AlterTable:
 		return s.alterTable(ctx, st)
 	case *sql.Truncate:

@@ -29,6 +29,7 @@ type rsMeta struct {
 	interleave bool
 	identity   []string // IDENTITY columns
 	top        int      // SELECT TOP n (-1 = none)
+	pivots     []pivotText
 }
 
 const approxCountMarker = "rsf_approximate_count"
@@ -93,6 +94,18 @@ func prelex(src string) (string, *rsMeta, error) {
 		isCreateTable = i < len(toks) && toks[i].lower == "table"
 	}
 	sym := func(k int, s string) bool { return k < len(toks) && toks[k].text == s }
+	// MERGE ... REMOVE DUPLICATES (Redshift's simplified MERGE): replace
+	// matched target rows by the source rows and insert the others.
+	if n := len(toks); n > 2 && toks[0].lower == "merge" {
+		e := n
+		if toks[e-1].text == ";" {
+			e--
+		}
+		if e >= 2 && toks[e-2].lower == "remove" && toks[e-1].lower == "duplicates" {
+			repl[e-2] = "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (__rsf_remove_duplicates)"
+			drop[e-1] = true
+		}
+	}
 	// matching returns the index of the ')' closing the '(' at k.
 	matching := func(k int) int {
 		d := 0
@@ -299,6 +312,43 @@ func prelex(src string) (string, *rsMeta, error) {
 		case t.lower == "notnull" && j > 0 && (toks[j-1].text == "," || toks[j-1].text == "." || toks[j-1].lower == "select" || toks[j-1].text == "("):
 			// PG_TABLE_DEF.notnull: a column name, not the NOTNULL operator
 			repl[j] = `"notnull"`
+		case (t.lower == "ignore" || t.lower == "respect") && j+1 < len(toks) && toks[j+1].lower == "nulls" && j > 0:
+			// IGNORE | RESPECT NULLS, inside the call (FIRST_VALUE(x IGNORE
+			// NULLS)) or after it (LAG(x) IGNORE NULLS OVER ...): the
+			// function name gets a marker prefix.
+			drop[j], drop[j+1] = true, true
+			if t.lower == "ignore" {
+				if f := windowCallName(toks, j); f >= 0 {
+					if r, ok := repl[f]; ok {
+						repl[f] = ignoreNullsPrefix + r
+					} else {
+						repl[f] = ignoreNullsPrefix + toks[f].text
+					}
+				}
+			}
+			j++
+		case t.lower == "from" && j+1 < len(toks) && (toks[j+1].lower == "first" || toks[j+1].lower == "last") && j > 0 && toks[j-1].text == ")":
+			// NTH_VALUE(x, n) FROM FIRST | FROM LAST
+			if f := windowCallName(toks, j); f >= 0 && toks[f].lower == "nth_value" {
+				drop[j], drop[j+1] = true, true
+				if toks[j+1].lower == "last" {
+					if r, ok := repl[f]; ok {
+						repl[f] = fromLastPrefix + r
+					} else {
+						repl[f] = fromLastPrefix + toks[f].text
+					}
+				}
+				j++
+			}
+		case t.text == "(" && sym(j+1, "+") && sym(j+2, ")") && j > 0 && (toks[j-1].tok == pg.Token_IDENT || toks[j-1].text[0] == '"'):
+			// Oracle-style outer join marker: col(+) -> __rsf_outer(col)
+			k := j - 1
+			for k >= 2 && toks[k-1].text == "." {
+				k -= 2
+			}
+			repl[k] = "__rsf_outer(" + toks[k].text
+			drop[j], drop[j+1] = true, true
+			j += 2
 		case t.lower == "listagg" && sym(j+1, "(") && j+2 < len(toks) && toks[j+2].lower == "distinct":
 			// PostgreSQL rejects DISTINCT with WITHIN GROUP; Redshift allows it
 			repl[j] = listaggDistinctMarker
@@ -363,6 +413,50 @@ func prelex(src string) (string, *rsMeta, error) {
 		}
 	}
 	// Rebuild the text, keeping the original spacing between kept tokens.
+	if err := prelexPivot(src, toks, drop, repl, m); err != nil {
+		return "", nil, err
+	}
+	// QUALIFY cond becomes WINDOW __rsf_qualify AS (PARTITION BY (cond)),
+	// which sits in the same place of a query; the translator turns it
+	// into a filter over the windowed query.
+	suffix := ""
+	for j, t := range toks {
+		if t.lower != "qualify" || t.text[0] == '"' {
+			continue
+		}
+		depth, e := 0, len(toks)
+	scan:
+		for k := j + 1; k < len(toks); k++ {
+			switch toks[k].text {
+			case "(":
+				depth++
+			case ")":
+				if depth == 0 {
+					e = k
+					break scan
+				}
+				depth--
+			case ";":
+				e = k
+				break scan
+			}
+			if depth == 0 {
+				switch toks[k].lower {
+				case "order", "limit", "offset", "union", "intersect", "except", "minus", "fetch":
+					e = k
+					break scan
+				}
+			}
+		}
+		repl[j] = "WINDOW __rsf_qualify AS (PARTITION BY ("
+		if e == len(toks) {
+			suffix += "))"
+		} else if r, ok := repl[e]; ok {
+			repl[e] = ")) " + r
+		} else {
+			repl[e] = ")) " + toks[e].text
+		}
+	}
 	var sb strings.Builder
 	prev := 0
 	for j, t := range toks {
@@ -381,6 +475,7 @@ func prelex(src string) (string, *rsMeta, error) {
 		prev = t.end
 	}
 	sb.WriteString(src[prev:])
+	sb.WriteString(suffix)
 	return sb.String(), m, nil
 }
 
@@ -390,4 +485,57 @@ func identName(s string) string {
 		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
 	}
 	return strings.ToLower(s)
+}
+
+const (
+	ignoreNullsPrefix = "rsf_ignulls_"
+	fromLastPrefix    = "rsf_fromlast_"
+)
+
+// windowCallName finds the function name token of the call that a clause
+// at token j belongs to: the call whose parentheses enclose j, or the
+// call that ends right before j.
+func windowCallName(toks []ptok, j int) int {
+	k := j - 1
+	if k >= 2 && (toks[k].lower == "first" || toks[k].lower == "last") && toks[k-1].lower == "from" {
+		k -= 2 // NTH_VALUE(...) FROM LAST IGNORE NULLS
+	}
+	if k < 0 {
+		return -1
+	}
+	if toks[k].text != ")" {
+		// inside the parentheses: find the unmatched '('
+		d := 0
+		for ; k >= 0; k-- {
+			switch toks[k].text {
+			case ")":
+				d++
+			case "(":
+				if d == 0 {
+					if k > 0 {
+						return k - 1
+					}
+					return -1
+				}
+				d--
+			}
+		}
+		return -1
+	}
+	d := 0
+	for ; k >= 0; k-- {
+		switch toks[k].text {
+		case ")":
+			d++
+		case "(":
+			d--
+			if d == 0 {
+				if k > 0 {
+					return k - 1
+				}
+				return -1
+			}
+		}
+	}
+	return -1
 }

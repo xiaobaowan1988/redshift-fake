@@ -240,6 +240,9 @@ func (t *translator) createFunction(f *pg.CreateFunctionStmt) (Stmt, error) {
 // node types.
 func (t *translator) ddlStmt(n *pg.Node) (Stmt, bool, error) {
 	switch x := n.Node.(type) {
+	case *pg.Node_MergeStmt:
+		s, err := t.merge(x.MergeStmt)
+		return s, true, err
 	case *pg.Node_CreateSchemaStmt:
 		if len(x.CreateSchemaStmt.SchemaElts) > 0 {
 			return nil, true, errUnsupported("CREATE SCHEMA with schema elements")
@@ -319,4 +322,84 @@ func dropNames(d *pg.DropStmt) []string {
 		}
 	}
 	return out
+}
+
+// Merge is MERGE INTO target USING source ON cond WHEN MATCHED THEN
+// UPDATE SET ... | DELETE WHEN NOT MATCHED THEN INSERT [(cols)] VALUES (...).
+type Merge struct {
+	Table, Alias string
+	Source       FromItem
+	On           *Node
+	Update       []SetClause // WHEN MATCHED THEN UPDATE
+	Delete       bool        // WHEN MATCHED THEN DELETE
+	Insert       bool        // WHEN NOT MATCHED THEN INSERT
+	InsertCols   []string
+	InsertVals   []*Node
+	// RemoveDuplicates is MERGE ... REMOVE DUPLICATES: matched rows are
+	// replaced by the source rows, and all source rows are inserted.
+	RemoveDuplicates bool
+}
+
+func (*Merge) stmt() {}
+
+func (t *translator) merge(m *pg.MergeStmt) (Stmt, error) {
+	if len(m.ReturningList) > 0 {
+		return nil, errUnsupported("MERGE ... RETURNING")
+	}
+	if err := t.pushWith(m.WithClause); err != nil {
+		return nil, err
+	}
+	out := &Merge{Table: rangeVarName(m.Relation)}
+	if m.Relation.Alias != nil {
+		out.Alias = m.Relation.Alias.Aliasname
+	}
+	src, err := t.fromItem(m.SourceRelation, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(src) != 1 {
+		return nil, errUnsupported("MERGE with a join as source")
+	}
+	out.Source = src[0]
+	if out.On, err = t.expr(m.JoinCondition); err != nil {
+		return nil, err
+	}
+	for _, w := range m.MergeWhenClauses {
+		c := w.GetMergeWhenClause()
+		if c.Condition != nil {
+			return nil, errUnsupported("MERGE WHEN ... AND condition")
+		}
+		switch {
+		case c.MatchKind == pg.MergeMatchKind_MERGE_WHEN_MATCHED && c.CommandType == pg.CmdType_CMD_UPDATE:
+			for _, tg := range c.TargetList {
+				rt := tg.GetResTarget()
+				e, err := t.expr(rt.Val)
+				if err != nil {
+					return nil, err
+				}
+				out.Update = append(out.Update, SetClause{Col: rt.Name, Expr: e})
+			}
+		case c.MatchKind == pg.MergeMatchKind_MERGE_WHEN_MATCHED && c.CommandType == pg.CmdType_CMD_DELETE:
+			out.Delete = true
+		case c.MatchKind == pg.MergeMatchKind_MERGE_WHEN_NOT_MATCHED_BY_TARGET && c.CommandType == pg.CmdType_CMD_INSERT:
+			out.Insert = true
+			for _, tg := range c.TargetList {
+				out.InsertCols = append(out.InsertCols, tg.GetResTarget().Name)
+			}
+			for _, v := range c.Values {
+				e, err := t.expr(v)
+				if err != nil {
+					return nil, err
+				}
+				out.InsertVals = append(out.InsertVals, e)
+			}
+			if len(out.InsertVals) == 1 && out.InsertVals[0].Kind == NCol && out.InsertVals[0].Name == "__rsf_remove_duplicates" {
+				out.RemoveDuplicates, out.InsertVals = true, nil
+			}
+		case c.CommandType == pg.CmdType_CMD_NOTHING:
+		default:
+			return nil, errUnsupported("this MERGE action")
+		}
+	}
+	return out, nil
 }

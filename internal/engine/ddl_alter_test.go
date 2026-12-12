@@ -107,3 +107,199 @@ func TestAlterTableAndSchemas(t *testing.T) {
 		t.Fatal("dropped function still callable")
 	}
 }
+
+func TestUpdateFromDeleteUsing(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s,
+		`create table t (id int, v int, s varchar(5))`,
+		`insert into t values (1, 10, 'a'), (2, 20, 'b'), (2, 20, 'b'), (3, 30, null)`,
+		`create table u (id int, w int)`,
+		`insert into u values (2, 5), (3, 7)`,
+		`update t set v = t.v + u.w from u where t.id = u.id`,
+	)
+	if got := rsRows(t, s, `select id, v from t order by id, v`); got != "1,10;2,25;2,25;3,37" {
+		t.Fatalf("update from: %s", got)
+	}
+	rsExec(t, s, `update t x set s = 'z' where x.id in (select id from u where w > 6)`)
+	if got := rsRows(t, s, `select id, s from t where s = 'z'`); got != "3,z" {
+		t.Fatalf("update with subquery: %s", got)
+	}
+	rsExec(t, s, `update t set v = (select max(w) from u where u.id = t.id) where id = 2`)
+	if got := rsRows(t, s, `select v from t where id = 2`); got != "5;5" {
+		t.Fatalf("correlated set: %s", got)
+	}
+	rsExec(t, s, `delete from t using u where t.id = u.id and u.w = 5`)
+	if got := rsRows(t, s, `select id from t order by id`); got != "1;3" {
+		t.Fatalf("delete using: %s", got)
+	}
+	rsExec(t, s, `delete from t where not exists (select 1 from u where u.id = t.id)`)
+	if got := rsRows(t, s, `select id from t`); got != "3" {
+		t.Fatalf("delete not exists: %s", got)
+	}
+}
+
+func TestMerge(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s,
+		`create table tgt (id int, v varchar(5))`,
+		`insert into tgt values (1, 'a'), (2, 'b')`,
+		`create table src (id int, v varchar(5))`,
+		`insert into src values (2, 'B'), (3, 'C')`,
+		`merge into tgt using src s on tgt.id = s.id when matched then update set v = s.v when not matched then insert (id, v) values (s.id, s.v)`,
+	)
+	if got := rsRows(t, s, `select id, v from tgt order by id`); got != "1,a;2,B;3,C" {
+		t.Fatalf("merge: %s", got)
+	}
+	rsExec(t, s, `insert into src values (4, 'D')`, `merge into tgt t using src on t.id = src.id when matched then delete when not matched then insert values (src.id, src.v)`)
+	if got := rsRows(t, s, `select id, v from tgt order by id`); got != "1,a;4,D" {
+		t.Fatalf("merge delete: %s", got)
+	}
+	rsExec(t, s, `update src set v = lower(v)`, `merge into tgt using src on tgt.id = src.id remove duplicates`)
+	if got := rsRows(t, s, `select id, v from tgt order by id`); got != "1,a;2,b;3,c;4,d" {
+		t.Fatalf("merge remove duplicates: %s", got)
+	}
+	rsExec(t, s, `create table dv (id int identity(1,1), s varchar(5) default 'x')`, `insert into dv default values`, `insert into dv default values`)
+	if got := rsRows(t, s, `select id, s from dv order by id`); got != "1,x;2,x" {
+		t.Fatalf("default values: %s", got)
+	}
+}
+
+func TestGroupingSets(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s, `create table g (a varchar(3), b varchar(3), x int)`,
+		`insert into g values ('p', 'u', 1), ('p', 'v', 2), ('q', 'u', 4)`)
+	cases := []struct{ q, want string }{
+		{`select a, b, sum(x) from g group by rollup (a, b) order by a nulls last, b nulls last`, "p,u,1;p,v,2;p,NULL,3;q,u,4;q,NULL,4;NULL,NULL,7"},
+		{`select a, b, sum(x) as s from g group by cube (a, b) order by a nulls last, b nulls last`, "p,u,1;p,v,2;p,NULL,3;q,u,4;q,NULL,4;NULL,u,5;NULL,v,2;NULL,NULL,7"},
+		{`select a, b, count(*) from g group by grouping sets ((a), (b), ()) order by a nulls last, b nulls last`, "p,NULL,2;q,NULL,1;NULL,u,2;NULL,v,1;NULL,NULL,3"},
+		{`select a, grouping(a), sum(x) from g group by rollup(a) order by 2, 1`, "p,0,3;q,0,4;NULL,1,7"},
+		{`select a, sum(x) from g group by a, rollup(b) having sum(x) > 3 order by 1, 2`, "q,4;q,4"},
+		{`select a, grouping(a) from g group by a order by a`, "p,0;q,0"},
+	}
+	for _, c := range cases {
+		if got := rsRows(t, s, c.q); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+}
+
+func TestQualify(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s, `create table q (g int, x int)`, `insert into q values (1, 5), (1, 7), (2, 3), (2, 9), (2, 1)`)
+	cases := []struct{ q, want string }{
+		{`select g, x, row_number() over (partition by g order by x desc) as rn from q qualify rn = 1 order by g`, "1,7,1;2,9,1"},
+		{`select * from q qualify row_number() over (partition by g order by x) = 1 order by q.g`, "1,5;2,1"},
+		{`select g, x from q where x > 1 qualify count(*) over (partition by g) > 1 order by x limit 3`, "2,3;1,5;1,7"},
+		{`select g from (select g, x from q qualify x = max(x) over (partition by g)) t order by g`, "1;2"},
+	}
+	for _, c := range cases {
+		if got := rsRows(t, s, c.q); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+}
+
+func TestNaturalAndOuterPlus(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s, `create table na (id int, a varchar(3))`, `insert into na values (1, 'x'), (2, 'y')`,
+		`create table nb (id int, b int)`, `insert into nb values (1, 10), (3, 30)`)
+	cases := []struct{ q, want string }{
+		{`select * from na natural join nb`, "1,x,10"},
+		{`select id, a, b from na natural left join nb order by id`, "1,x,10;2,y,NULL"},
+		{`select na.id, b from na, nb where na.id = nb.id(+) order by 1`, "1,10;2,NULL"},
+		{`select na.id, b from nb, na where nb.id(+) = na.id and na.a <> 'z' order by 1`, "1,10;2,NULL"},
+		{`select na.id, b from na, nb where na.id = nb.id(+) and nb.b(+) > 20 order by 1`, "1,NULL;2,NULL"},
+	}
+	for _, c := range cases {
+		if got := rsRows(t, s, c.q); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+}
+
+func TestWindowExtras(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s, `create table w (g int, o int, x int)`,
+		`insert into w values (1, 1, null), (1, 2, 5), (1, 3, null), (1, 4, 7), (2, 1, 3), (2, 2, null)`)
+	cases := []struct{ q, want string }{
+		{`select o, first_value(x ignore nulls) over (partition by g order by o rows between unbounded preceding and unbounded following) from w where g = 1 order by o`, "1,5;2,5;3,5;4,5"},
+		{`select o, last_value(x ignore nulls) over (partition by g order by o rows between unbounded preceding and current row) from w where g = 1 order by o`, "1,NULL;2,5;3,5;4,7"},
+		{`select o, lag(x) ignore nulls over (partition by g order by o) from w where g = 1 order by o`, "1,NULL;2,NULL;3,5;4,5"},
+		{`select o, lead(x, 1) ignore nulls over (order by g, o) from w order by g, o`, "1,5;2,7;3,7;4,3;1,NULL;2,NULL"},
+		{`select o, nth_value(x, 2) over (partition by g order by o rows between unbounded preceding and unbounded following) from w where g = 1 order by o`, "1,5;2,5;3,5;4,5"},
+		{`select o, nth_value(x, 2) from last ignore nulls over (partition by g order by o rows between unbounded preceding and unbounded following) from w where g = 1 order by o`, "1,5;2,5;3,5;4,5"},
+		{`select g, o, median(x) over (partition by g) from w order by g, o`, "1,1,6;1,2,6;1,3,6;1,4,6;2,1,3;2,2,3"},
+		{`select g, o, listagg(x, '-') within group (order by o desc) over (partition by g) from w order by g, o`, "1,1,7-5;1,2,7-5;1,3,7-5;1,4,7-5;2,1,3;2,2,3"},
+		{`select g, percentile_cont(0.5) within group (order by x) over (partition by g) from w where o = 2 order by g`, "1,5;2,NULL"},
+		{`select o, sum(x) over (partition by g order by o), median(x) over (partition by g order by o rows unbounded preceding) from w where g = 1 order by o`, "1,NULL,NULL;2,5,5;3,5,5;4,12,6"},
+	}
+	for _, c := range cases {
+		if got := rsRows(t, s, c.q); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+}
+
+func TestPivot(t *testing.T) {
+	l, err := NewLocal(LocalOptions{Dir: t.TempDir(), Workers: 2, Threads: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := l.NewSession()
+	rsExec(t, s, `create table pv (region varchar(5), quarter varchar(2), amt int)`,
+		`insert into pv values ('e', 'q1', 10), ('e', 'q2', 20), ('e', 'q1', 5), ('w', 'q2', 7)`)
+	cases := []struct{ q, want string }{
+		{`select * from pv pivot (sum(amt) for quarter in ('q1', 'q2')) order by region`, "e,15,20;w,NULL,7"},
+		{`select region, q1, q2 from (select region, quarter from pv) pivot (count(*) for quarter in ('q1' as q1, 'q2' as q2)) as p order by region`, "e,2,1;w,0,1"},
+		{`select * from (select quarter, amt from pv) pivot (sum(amt) as s, max(amt) as m for quarter in ('q1' as a, 'q2' as b))`, "15,10,27,20"},
+		{`select * from (select 1 as id, 10 as a, 20 as b, null::int as c) unpivot (val for col in (a, b, c)) order by col`, "1,a,10;1,b,20"},
+		{`select id, col, val from (select 1 as id, 10 as a, null::int as c) unpivot include nulls (val for col in (a as x, c)) order by col`, "1,c,NULL;1,x,10"},
+	}
+	for _, c := range cases {
+		if got := rsRows(t, s, c.q); got != c.want {
+			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
+		}
+	}
+	r, err := s.Execute(context.Background(), `select * from pv pivot (sum(amt) for quarter in ('q1', 'q2'))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, c := range r[0].Columns {
+		names = append(names, c.Name)
+	}
+	if strings.Join(names, ",") != "region,q1,q2" {
+		t.Fatalf("pivot columns: %v", names)
+	}
+}

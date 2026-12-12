@@ -227,6 +227,23 @@ func (b *builder) resolveFrom(sel *sql.Select) error {
 				defer func() { b.sp.views-- }()
 			}
 		}
+		if f.Pivot != nil {
+			sb := newBuilder(b.ctx, b.res, b.opts, b.sp, nil)
+			root, err := sb.build(f.Sub)
+			if err != nil {
+				return err
+			}
+			var cols []string
+			for _, c := range root.Out {
+				cols = append(cols, c.Name)
+			}
+			x, err := sql.ExpandPivot(f.Pivot, f.Sub, cols)
+			if err != nil {
+				return err
+			}
+			f.Sub, f.Pivot = x, nil
+			sel.From[fi].Sub, sel.From[fi].Pivot = x, nil
+		}
 		if f.Sub != nil {
 			sb := newBuilder(b.ctx, b.res, b.opts, b.sp, nil)
 			root, err := sb.build(f.Sub)
@@ -264,6 +281,24 @@ func (b *builder) resolveFrom(sel *sql.Select) error {
 		}
 		b.rels = append(b.rels, r)
 		b.sp.rels = append(b.sp.rels, r)
+		if f.Natural && len(f.Using) == 0 {
+			left := map[string]bool{}
+			for _, o := range b.rels[first : len(b.rels)-1] {
+				for _, c := range o.cols {
+					left[strings.ToLower(c.Name)] = true
+				}
+			}
+			for _, c := range r.cols {
+				if left[strings.ToLower(c.Name)] {
+					f.Using = append(f.Using, strings.ToLower(c.Name))
+				}
+			}
+			sel.From[fi].Using = f.Using
+			r.hidden = sql.UsingHidden(f)
+			if len(f.Using) == 0 {
+				sel.From[fi].On = &sql.Node{Kind: sql.NLit, Val: types.BoolValue(true)}
+			}
+		}
 		if len(f.Using) > 0 && f.On == nil {
 			on, err := sql.UsingOn(sel.From, fi, func(j int) string { return b.rels[first+j].alias },
 				func(j int, c string) bool {
@@ -388,7 +423,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 				}
 				found = true
 				for _, c := range r.cols {
-					if r.hidden[strings.ToLower(c.Name)] {
+					if r.hidden[strings.ToLower(c.Name)] || strings.HasPrefix(c.Name, sql.HiddenPrefix) {
 						continue
 					}
 					items = append(items, item{node: &sql.Node{Kind: sql.NCol, Table: r.alias, Name: c.Name}, name: c.Name})

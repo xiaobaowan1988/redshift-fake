@@ -205,6 +205,37 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 		if f.Func == "lag" {
 			off = -off
 		}
+		if f.IgnoreNulls {
+			step := 1
+			if off < 0 {
+				step = -1
+			}
+			for i := 0; i < n; i++ {
+				j, left := i, off*step
+				if left == 0 {
+					out.Append(castTo(val(args[0], i), f.T))
+					continue
+				}
+				for left > 0 {
+					j += step
+					if j < 0 || j >= n {
+						break
+					}
+					if !args[0].IsNull(int(rows[j])) {
+						left--
+					}
+				}
+				switch {
+				case left == 0:
+					out.Append(castTo(val(args[0], j), f.T))
+				case len(args) > 2:
+					out.Append(castTo(val(args[2], i), f.T))
+				default:
+					out.AppendNull()
+				}
+			}
+			return
+		}
 		for i := 0; i < n; i++ {
 			j := i + off
 			switch {
@@ -296,17 +327,60 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 		}
 		return max(s, 0), min(e, n-1)
 	}
-	switch f.Func {
-	case "first_value", "last_value":
+	if f.Collect != nil {
+		ps, pe := -1, -1
+		var last types.Value
 		for i := 0; i < n; i++ {
 			s, e := frame(i)
-			switch {
-			case s > e:
+			if s != ps || e != pe {
+				ps, pe = s, e
+				items := make([][]types.Value, 0, max(e-s+1, 0))
+				for j := s; j <= e; j++ {
+					it := make([]types.Value, len(args))
+					for c, a := range args {
+						it[c] = val(a, j)
+					}
+					if !it[0].Null {
+						items = append(items, it)
+					}
+				}
+				last = f.Collect.CollectValue(items)
+			}
+			out.Append(castTo(last, f.T))
+		}
+		return
+	}
+	switch f.Func {
+	case "first_value", "last_value", "nth_value":
+		// nth: the k-th row of the frame (k = 1 for FIRST_VALUE), counted
+		// from the end for LAST_VALUE and NTH_VALUE ... FROM LAST,
+		// skipping NULLs with IGNORE NULLS.
+		k := 1
+		if f.Func == "nth_value" {
+			k = int(f.Args[1].Val.I)
+		}
+		fromEnd := f.Func == "last_value" || f.FromLast
+		for i := 0; i < n; i++ {
+			s, e := frame(i)
+			got := -1
+			left := k
+			for x := 0; x <= e-s; x++ {
+				j := s + x
+				if fromEnd {
+					j = e - x
+				}
+				if f.IgnoreNulls && args[0].IsNull(int(rows[j])) {
+					continue
+				}
+				if left--; left == 0 {
+					got = j
+					break
+				}
+			}
+			if got < 0 {
 				out.AppendNull()
-			case f.Func == "first_value":
-				out.Append(val(args[0], s))
-			default:
-				out.Append(val(args[0], e))
+			} else {
+				out.Append(val(args[0], got))
 			}
 		}
 		return
