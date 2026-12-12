@@ -46,6 +46,38 @@ func TestCodegenMatchesInterpreter(t *testing.T) {
 	if _, err := s.Execute(ctx, `DELETE FROM f WHERE a = 5`); err != nil {
 		t.Fatal(err)
 	}
+	// Join build sides: a small dimension (broadcast) and one with string keys.
+	if _, err := s.Execute(ctx, `CREATE TABLE dim (k INT, name VARCHAR, w DOUBLE)`); err != nil {
+		t.Fatal(err)
+	}
+	var drows [][]types.Value
+	for i := 0; i < 400; i++ {
+		name := types.StringValue(fmt.Sprintf("n%d", i%37))
+		if i%29 == 0 {
+			name = types.NullValue(types.String)
+		}
+		k := types.IntValue(int64(i))
+		if i%50 == 7 {
+			k = types.NullValue(types.Int64)
+		}
+		drows = append(drows, []types.Value{k, name, types.FloatValue(float64(i) / 4)})
+		if i%5 == 0 { // duplicate keys
+			drows = append(drows, []types.Value{k, types.StringValue("dup"), types.FloatValue(1)})
+		}
+	}
+	if err := l.Load(ctx, "dim", drows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Execute(ctx, `CREATE TABLE sdim (d VARCHAR, label VARCHAR)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Load(ctx, "sdim", [][]types.Value{
+		{types.StringValue("1"), types.StringValue("one")}, {types.StringValue("3"), types.StringValue("three")},
+		{types.StringValue("3"), types.StringValue("tres")}, {types.StringValue("6"), types.StringValue("six")},
+		{types.NullValue(types.String), types.StringValue("none")},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	queries := []string{
 		`SELECT count(*), sum(a), sum(b), min(a), max(b), avg(a), avg(b), count(b) FROM f`,
 		`SELECT sum(a * 2 + c), min(b / 3), max(a % 7) FROM f WHERE c BETWEEN 10 AND 200 AND b > 0`,
@@ -58,6 +90,22 @@ func TestCodegenMatchesInterpreter(t *testing.T) {
 		`SELECT a % 7, e, count(b), sum(b) FROM f WHERE c < 300 GROUP BY a % 7, e ORDER BY 1, 2`,
 		`SELECT CASE WHEN b IS NULL THEN NULL ELSE c % 3 END k, count(*) FROM f GROUP BY 1 ORDER BY 1`,
 		`SELECT a, count(*) FROM f WHERE b > 500 GROUP BY a HAVING count(*) > 20 ORDER BY a`,
+		// strings: GROUP BY keys, filters, IN, count
+		`SELECT d, count(*), sum(a), avg(b) FROM f GROUP BY d ORDER BY d`,
+		`SELECT count(*), sum(b) FROM f WHERE d = '3' OR d > '5'`,
+		`SELECT d, e, count(d) FROM f WHERE d IN ('1', '2', '4') AND d <> '2' GROUP BY d, e ORDER BY 1, 2`,
+		`SELECT CAST(a AS DOUBLE) / 4 k, count(*) FROM f WHERE a < 0 GROUP BY 1 ORDER BY 1`,
+		// DISTINCT aggregates
+		`SELECT count(DISTINCT d), count(DISTINCT a), sum(DISTINCT c), avg(DISTINCT a), count(*) FROM f`,
+		`SELECT c % 10, count(DISTINCT a), sum(DISTINCT b), count(*), max(a) FROM f WHERE b > 100 GROUP BY 1 ORDER BY 1`,
+		`SELECT d, count(DISTINCT e), count(DISTINCT c % 13) FROM f GROUP BY d ORDER BY d`,
+		// inner joins probed from the generated loop
+		`SELECT count(*), sum(dim.w), sum(f.a) FROM f JOIN dim ON f.c = dim.k`,
+		`SELECT dim.name, count(*), sum(f.b) FROM f JOIN dim ON f.c = dim.k WHERE f.a > 0 GROUP BY dim.name ORDER BY 1`,
+		`SELECT sdim.label, count(*), min(f.a) FROM f JOIN sdim ON f.d = sdim.d GROUP BY sdim.label ORDER BY 1`,
+		`SELECT count(*), sum(f.a) FROM f JOIN dim ON f.c = dim.k AND f.d <> dim.name WHERE dim.w > 10`,
+		`SELECT sdim.label, dim.name, count(*) FROM f JOIN dim ON f.c = dim.k JOIN sdim ON f.d = sdim.d WHERE dim.k < 100 GROUP BY 1, 2 ORDER BY 1, 2`,
+		`SELECT count(*) FROM f JOIN dim ON f.c = dim.k AND f.a = dim.k`,
 	}
 	for _, q := range queries {
 		s.Settings.Codegen = false
@@ -100,13 +148,13 @@ func TestCodegenMatchesInterpreter(t *testing.T) {
 		}
 	}
 	close(done)
-	// Not eligible: GROUP BY and strings.
+	// Not eligible: min/max over strings, outer joins.
 	s.Settings.Codegen = true
-	if _, err := s.Query(ctx, `SELECT d, sum(a) FROM f GROUP BY d`); err != nil || s.Last.Codegen {
-		t.Fatalf("GROUP BY must not use codegen: %v", err)
+	if _, err := s.Query(ctx, `SELECT max(d) FROM f`); err != nil || s.Last.Codegen {
+		t.Fatalf("max over strings must not use codegen: %v", err)
 	}
-	if _, err := s.Query(ctx, `SELECT count(*) FROM f WHERE d = '3'`); err != nil || s.Last.Codegen {
-		t.Fatalf("string filter must not use codegen: %v", err)
+	if _, err := s.Query(ctx, `SELECT count(dim.w) FROM f LEFT JOIN dim ON f.c = dim.k`); err != nil || s.Last.Codegen {
+		t.Fatalf("outer join must not use codegen: %v", err)
 	}
 	// Compile cache: a second compiler on the same directory compiles nothing.
 	c2 := New(c.Dir)

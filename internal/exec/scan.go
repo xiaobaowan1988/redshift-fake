@@ -68,7 +68,10 @@ type scanSource struct {
 	env    *Env
 	n      *plan.Node
 	opened []*openFile
-	kernel Kernel // set for a compiled (codegen) pipeline
+	kernel Kernel       // set for a compiled (codegen) pipeline
+	joins  []*joinBuild // hash tables the kernel probes
+	jt     []JoinTable  // their kernel view (built on first use)
+	jtOnce sync.Once
 }
 
 func newScanSource(env *Env, n *plan.Node) *scanSource { return &scanSource{env: env, n: n} }
@@ -341,22 +344,58 @@ func (s *scanSource) runKernel(env *Env, of *openFile, rg int, emit func(*vector
 	env.Stats.RowsScanned.Add(int64(n))
 	env.Stats.CodegenBatches.Add(1)
 	env.Stats.CodegenUsed.Store(true)
-	out, err := s.kernel.Run(cols, n, deleted)
+	s.jtOnce.Do(func() {
+		for _, jb := range s.joins {
+			ht := jb.st.ht
+			s.jt = append(s.jt, JoinTable{Cols: ht.data.Vecs, Keys: ht.keys, Hashes: ht.hashes, Heads: ht.heads, Next: ht.next, Mask: ht.mask})
+		}
+	})
+	out, err := s.kernel.Run(cols, n, deleted, s.jt)
 	if err != nil {
 		return err
 	}
 	return emit(out)
 }
 
-// compileCodegenAgg replaces Scan->(Filter|Project)*->HashAgg with a
-// compiled kernel per RowGroup feeding a state-merging aggregation.
+// compileCodegenAgg replaces Scan->(Filter|Project|inner Join)*->HashAgg
+// with a compiled kernel per RowGroup feeding a state-merging aggregation.
+// The build sides of the fused joins are compiled as ordinary pipelines
+// into in-memory hash tables the kernel probes. It returns nil when the
+// build sides may not fit in memory (the interpreter can spill them).
 func compileCodegenAgg(env *Env, n *plan.Node, k Kernel) (*pipeBuilder, error) {
+	var joins []*plan.Node
 	scan := n.Inputs[0]
 	for scan.Kind != plan.KScan {
+		if scan.Kind == plan.KJoin {
+			joins = append(joins, scan)
+		}
 		scan = scan.Inputs[0]
+	}
+	if env.MemBudget > 0 {
+		var est float64
+		for _, j := range joins {
+			b := j.Inputs[1]
+			est += b.EstRows * float64(8*len(b.Types())+16)
+		}
+		if est > float64(env.MemBudget)/2 {
+			return nil, nil
+		}
 	}
 	src := newScanSource(env, scan)
 	src.kernel = k
+	var deps []*pipeline
+	// Nearest the scan first, the kernel's numbering.
+	for i := len(joins) - 1; i >= 0; i-- {
+		j := joins[i]
+		build, err := compile(env, j.Inputs[1])
+		if err != nil {
+			return nil, err
+		}
+		jb := newJoinBuild(env, j)
+		jb.noSpill = true
+		deps = append(deps, &pipeline{src: build.src, ops: build.ops, sink: jb, ordered: build.ordered, deps: build.deps})
+		src.joins = append(src.joins, jb)
+	}
 	m := *n
 	if n.AggMode == plan.AggPartial {
 		m.AggMode = plan.AggMerge
@@ -370,6 +409,6 @@ func compileCodegenAgg(env *Env, n *plan.Node, k Kernel) (*pipeBuilder, error) {
 		m.Groups[i] = expr.Col(i, g.T, "")
 	}
 	agg := newAggBreaker(env, &m)
-	ap := &pipeline{src: src, sink: agg}
+	ap := &pipeline{src: src, sink: agg, deps: deps}
 	return &pipeBuilder{src: agg, deps: []*pipeline{ap}}, nil
 }

@@ -332,6 +332,10 @@ func (t *aggTable) addStates(b *vector.Batch) {
 			s1 = b.Vecs[col+1]
 		}
 		col += len(st)
+		if a.call.Distinct {
+			t.addDistinct(a, s0, gids)
+			continue
+		}
 		for k := 0; k < n; k++ {
 			gi := gids[k]
 			switch a.call.Func {
@@ -385,42 +389,84 @@ func (t *aggTable) mergeTable(o *aggTable) {
 	t.addStates(o.stateBatch())
 }
 
-// stateBatch renders the table as partial-state rows.
+// stateBatch renders the table as partial-state rows: one per group and,
+// for DISTINCT aggregates, one more per distinct value (that value in the
+// aggregate's state column, neutral states in the others).
 func (t *aggTable) stateBatch() *vector.Batch {
 	ng := len(t.keys)
-	out := &vector.Batch{N: ng}
+	type extra struct {
+		g  int32
+		ai int
+		v  types.Value
+	}
+	var extras []extra
+	for ai := range t.states {
+		a := &t.states[ai]
+		if !a.call.Distinct {
+			continue
+		}
+		for g := range ng {
+			for _, v := range a.dset[g] {
+				extras = append(extras, extra{int32(g), ai, v})
+			}
+		}
+	}
+	total := ng + len(extras)
+	group := func(r int) int32 {
+		if r < ng {
+			return int32(r)
+		}
+		return extras[r-ng].g
+	}
+	out := &vector.Batch{N: total}
 	for c, gt := range t.groupT {
-		bl := vector.NewBuilder(gt, ng)
-		for g := 0; g < ng; g++ {
-			bl.Append(t.groupVals[g][c])
+		bl := vector.NewBuilder(gt, total)
+		for r := range total {
+			bl.Append(t.groupVals[group(r)][c])
 		}
 		out.Vecs = append(out.Vecs, bl.Build())
 	}
 	for ai := range t.states {
 		a := &t.states[ai]
 		st := a.call.StateTypes()
-		b0 := vector.NewBuilder(st[0], ng)
+		b0 := vector.NewBuilder(st[0], total)
 		var b1 *vector.Builder
 		if len(st) > 1 {
-			b1 = vector.NewBuilder(st[1], ng)
+			b1 = vector.NewBuilder(st[1], total)
 		}
-		for g := 0; g < ng; g++ {
-			switch a.call.Func {
-			case "count":
+		for r := range total {
+			if r >= ng {
+				e := extras[r-ng]
+				switch {
+				case e.ai == ai:
+					b0.Append(e.v)
+				case a.call.Distinct || (a.call.Func != "count" && a.call.Func != "sum" && a.call.Func != "avg"):
+					b0.AppendNull()
+				case a.call.Func == "count":
+					b0.AppendInt(0)
+				default:
+					b0.Append(types.Value{Type: st[0]})
+					b1.AppendInt(0)
+				}
+				continue
+			}
+			g := r
+			switch {
+			case a.call.Distinct:
+				b0.AppendNull()
+			case a.call.Func == "count":
 				b0.AppendInt(a.cnt[g])
-			case "sum", "avg":
+			case a.call.Func == "sum" || a.call.Func == "avg":
 				if st[0] == types.Float64 {
 					b0.AppendFloat(a.f[g])
 				} else {
 					b0.AppendInt(a.i[g])
 				}
 				b1.AppendInt(a.cnt[g])
+			case a.cnt[g] == 0:
+				b0.AppendNull()
 			default:
-				if a.cnt[g] == 0 {
-					b0.AppendNull()
-				} else {
-					b0.Append(a.value(int32(g), st[0]))
-				}
+				b0.Append(a.value(int32(g), st[0]))
 			}
 		}
 		out.Vecs = append(out.Vecs, b0.Build())
@@ -521,7 +567,7 @@ func (l *aggLocal) Push(b *vector.Batch) error {
 	} else {
 		l.t.addRaw(b)
 	}
-	if l.limit > 0 && l.t.size > l.limit && len(l.ab.n.Groups) > 0 && !l.t.hasDistinct() {
+	if l.limit > 0 && l.t.size > l.limit && len(l.ab.n.Groups) > 0 {
 		// Over budget: write the partial states to disk partitions and
 		// start a fresh table.
 		if err := l.ab.spillTable(l.t); err != nil {

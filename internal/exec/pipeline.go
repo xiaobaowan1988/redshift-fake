@@ -204,7 +204,10 @@ func compile(env *Env, n *plan.Node) (*pipeBuilder, error) {
 	case plan.KAgg:
 		if n.Codegen && env.Codegen != nil {
 			if k := env.Codegen.Lookup(n); k != nil {
-				return compileCodegenAgg(env, n, k)
+				pb, err := compileCodegenAgg(env, n, k)
+				if err != nil || pb != nil {
+					return pb, err
+				}
 			}
 		}
 		in, err := compile(env, n.Inputs[0])

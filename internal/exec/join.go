@@ -131,6 +131,7 @@ type joinBuild struct {
 
 	st      *joinState
 	spilled *graceJoin // set when the build side exceeded the memory budget
+	noSpill bool       // probed by a compiled kernel: always in memory
 }
 
 func newJoinBuild(env *Env, n *plan.Node) *joinBuild { return &joinBuild{env: env, n: n} }
@@ -181,7 +182,7 @@ func buildFacts(n *plan.Node, rows []*vector.Batch) (int, bool) {
 func (j *joinBuild) finish(env *Env) error {
 	notePeak(env, j.size)
 	total, hasNull := buildFacts(j.n, j.rows)
-	if env.MemBudget > 0 && j.size > env.MemBudget {
+	if env.MemBudget > 0 && j.size > env.MemBudget && !j.noSpill {
 		g, err := newGraceJoin(env, j.n, j.rows, total, hasNull)
 		if err != nil {
 			return err

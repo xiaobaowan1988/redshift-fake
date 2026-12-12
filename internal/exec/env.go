@@ -103,10 +103,21 @@ type CodegenRunner interface {
 	Lookup(agg any) Kernel
 }
 
-// Kernel is a compiled pipeline: it consumes whole column chunks and
-// returns one partial-state batch.
+// Kernel is a compiled pipeline: it consumes whole column chunks, probing
+// the hash tables of the inner joins fused into it (nearest the scan
+// first), and returns one partial-state batch.
 type Kernel interface {
-	Run(cols []*vector.Vector, n int, deleted []byte) (*vector.Batch, error)
+	Run(cols []*vector.Vector, n int, deleted []byte, joins []JoinTable) (*vector.Batch, error)
+}
+
+// JoinTable is a built join hash table as a kernel reads it.
+type JoinTable struct {
+	Cols   []*vector.Vector // build rows
+	Keys   []*vector.Vector // build key values
+	Hashes []uint64         // per build row (vector.HashRows of Keys)
+	Heads  []int32          // bucket -> first build row, -1 = empty
+	Next   []int32          // build row -> next row in its bucket
+	Mask   uint64
 }
 
 // Env is everything a fragment instance needs to run.

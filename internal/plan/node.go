@@ -91,6 +91,10 @@ type WinCall struct {
 
 // StateTypes returns the partial-state column types of an aggregate.
 func (a AggCall) StateTypes() []types.Type {
+	if a.Distinct {
+		// one distinct value per state row (compiled kernels' output)
+		return []types.Type{a.InT}
+	}
 	switch a.Func {
 	case "count":
 		return []types.Type{types.Int64}

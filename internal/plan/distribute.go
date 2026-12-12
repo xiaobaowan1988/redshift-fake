@@ -300,15 +300,6 @@ func (b *builder) manifestOf(scan *Node) *catalog.Manifest {
 	return &catalog.Manifest{}
 }
 
-func hasDistinct(aggs []AggCall) bool {
-	for _, a := range aggs {
-		if a.Distinct {
-			return true
-		}
-	}
-	return false
-}
-
 func (b *builder) distributeAgg(n *Node, single bool) *Node {
 	in := n.Inputs[0]
 	g := len(n.Groups)
@@ -344,20 +335,9 @@ func (b *builder) distributeAgg(n *Node, single bool) *Node {
 			return n
 		}
 	}
-	if hasDistinct(n.Aggs) {
-		// DISTINCT aggregates need every value of a group in one place:
-		// no two-phase aggregation, redistribute the raw rows instead.
-		if g > 0 {
-			n.Inputs[0] = b.exchange(in, ExHash, n.Groups)
-			n.Dist = Dist{Kind: DistHash, Keys: append([]int(nil), n.OutIDs[:g]...)}
-		} else {
-			n.Inputs[0] = b.exchange(in, ExGather, nil)
-			n.Dist = Dist{Kind: DistSingle}
-		}
-		return n
-	}
 	// Two-phase aggregation: partial on each worker, redistribute the
-	// (much smaller) partial states, merge.
+	// (much smaller) partial states, merge. DISTINCT aggregates send each
+	// worker's distinct values per group as state rows.
 	partial := &Node{Kind: KAgg, AggMode: AggPartial, Inputs: []*Node{in}, Groups: n.Groups, Aggs: n.Aggs,
 		Limit: -1, EstRows: n.EstRows * float64(b.opts.Workers), Dist: in.Dist}
 	for i, e := range n.Groups {
