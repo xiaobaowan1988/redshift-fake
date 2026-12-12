@@ -1,0 +1,266 @@
+package format
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"math"
+	"strings"
+	"sync/atomic"
+
+	"github.com/parquet-go/parquet-go"
+	pqformat "github.com/parquet-go/parquet-go/format"
+
+	"github.com/xiaobaowan1988/redshift-fake/internal/storage"
+	"github.com/xiaobaowan1988/redshift-fake/internal/types"
+	"github.com/xiaobaowan1988/redshift-fake/internal/vector"
+)
+
+func init() {
+	Register("parquet", openParquet)
+}
+
+// parquetReader maps table columns to Parquet leaf columns by name.
+// Parquet row groups are the scan's RowGroups and their footer statistics
+// are its zone maps; only the column chunks a query needs are read.
+type parquetReader struct {
+	obj    storage.Object
+	f      *parquet.File
+	schema *types.Schema
+	leaf   []int // table column -> leaf column index (-1 = missing: NULL)
+	read   atomic.Int64
+}
+
+type countingReaderAt struct {
+	r io.ReaderAt
+	n *atomic.Int64
+}
+
+func (c countingReaderAt) ReadAt(b []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(b, off)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func openParquet(obj storage.Object, schema *types.Schema, _ Options) (FileReader, error) {
+	pr := &parquetReader{obj: obj, schema: schema}
+	f, err := parquet.OpenFile(countingReaderAt{obj, &pr.read}, obj.Size(), parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
+	if err != nil {
+		return nil, err
+	}
+	pr.f = f
+	for _, c := range schema.Cols {
+		idx := -1
+		for _, path := range [][]string{{c.Name}, {strings.ToLower(c.Name)}} {
+			if l, ok := f.Schema().Lookup(path...); ok {
+				idx = l.ColumnIndex
+				break
+			}
+		}
+		pr.leaf = append(pr.leaf, idx)
+	}
+	return pr, nil
+}
+
+func (p *parquetReader) NumRowGroups() int { return len(p.f.RowGroups()) }
+
+func (p *parquetReader) RowGroupRows(rg int) int { return int(p.f.RowGroups()[rg].NumRows()) }
+
+func (p *parquetReader) BytesRead() int64 { return p.read.Load() }
+
+func (p *parquetReader) Close() error { return p.obj.Close() }
+
+// decodeStat decodes a plain-encoded statistics value.
+func decodeStat(b []byte, phys pqformat.Type, t types.Type) (types.Value, bool) {
+	var v types.Value
+	switch phys {
+	case pqformat.Int32:
+		if len(b) != 4 {
+			return v, false
+		}
+		v = types.IntValue(int64(int32(binary.LittleEndian.Uint32(b))))
+	case pqformat.Int64:
+		if len(b) != 8 {
+			return v, false
+		}
+		v = types.IntValue(int64(binary.LittleEndian.Uint64(b)))
+	case pqformat.Float:
+		if len(b) != 4 {
+			return v, false
+		}
+		v = types.FloatValue(float64(math.Float32frombits(binary.LittleEndian.Uint32(b))))
+	case pqformat.Double:
+		if len(b) != 8 {
+			return v, false
+		}
+		v = types.FloatValue(math.Float64frombits(binary.LittleEndian.Uint64(b)))
+	case pqformat.ByteArray:
+		if t != types.String {
+			return v, false
+		}
+		v = types.StringValue(string(b))
+	default:
+		return v, false
+	}
+	c, err := types.Cast(v, t)
+	return c, err == nil
+}
+
+func (p *parquetReader) ColumnStats(rg, col int) (types.Value, types.Value, int64, bool) {
+	var none types.Value
+	leaf := p.leaf[col]
+	md := p.f.Metadata()
+	if leaf < 0 || rg >= len(md.RowGroups) || leaf >= len(md.RowGroups[rg].Columns) {
+		return none, none, 0, false
+	}
+	cm := md.RowGroups[rg].Columns[leaf].MetaData
+	st := cm.Statistics
+	lo, hi := st.MinValue, st.MaxValue
+	if len(lo) == 0 && len(hi) == 0 {
+		lo, hi = st.Min, st.Max // deprecated fields
+	}
+	if len(lo) == 0 || len(hi) == 0 {
+		return none, none, st.NullCount, false
+	}
+	t := p.schema.Cols[col].Type
+	l, ok1 := decodeStat(lo, cm.Type, t)
+	h, ok2 := decodeStat(hi, cm.Type, t)
+	return l, h, st.NullCount, ok1 && ok2
+}
+
+func (p *parquetReader) ReadColumn(rg, col int) (*vector.Vector, error) {
+	t := p.schema.Cols[col].Type
+	n := p.RowGroupRows(rg)
+	leaf := p.leaf[col]
+	if leaf < 0 {
+		return vector.Const(types.NullValue(t), n), nil
+	}
+	chunk := p.f.RowGroups()[rg].ColumnChunks()[leaf]
+	pages := chunk.Pages()
+	defer pages.Close()
+	b := vector.NewBuilder(t, n)
+	buf := make([]parquet.Value, 4096)
+	for {
+		pg, err := pages.ReadPage()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		vr := pg.Values()
+		for {
+			k, err := vr.ReadValues(buf)
+			for _, v := range buf[:k] {
+				if err := appendParquet(b, v, t); err != nil {
+					parquet.Release(pg)
+					return nil, err
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				parquet.Release(pg)
+				return nil, err
+			}
+		}
+		parquet.Release(pg)
+	}
+	if b.Len() != n {
+		return nil, fmt.Errorf("parquet column %s: read %d values, expected %d (nested columns are not supported)", p.schema.Cols[col].Name, b.Len(), n)
+	}
+	return b.Build(), nil
+}
+
+func appendParquet(b *vector.Builder, v parquet.Value, t types.Type) error {
+	if v.IsNull() {
+		b.AppendNull()
+		return nil
+	}
+	var x types.Value
+	switch v.Kind() {
+	case parquet.Boolean:
+		x = types.BoolValue(v.Boolean())
+	case parquet.Int32:
+		x = types.IntValue(int64(v.Int32()))
+	case parquet.Int64:
+		x = types.IntValue(v.Int64())
+	case parquet.Float:
+		x = types.FloatValue(float64(v.Float()))
+	case parquet.Double:
+		x = types.FloatValue(v.Double())
+	case parquet.ByteArray, parquet.FixedLenByteArray:
+		x = types.StringValue(string(v.ByteArray()))
+	default:
+		return fmt.Errorf("unsupported parquet kind %v", v.Kind())
+	}
+	c, err := types.Cast(x, t)
+	if err != nil {
+		return err
+	}
+	b.Append(c)
+	return nil
+}
+
+// WriteParquet writes rows as a Parquet file with optional (nullable)
+// columns and the given number of rows per row group (data lake export,
+// tests).
+func WriteParquet(w io.Writer, schema *types.Schema, rows [][]types.Value, rowGroupRows int) error {
+	g := parquet.Group{}
+	for _, c := range schema.Cols {
+		var node parquet.Node
+		switch c.Type {
+		case types.Int64:
+			node = parquet.Int(64)
+		case types.Float64:
+			node = parquet.Leaf(parquet.DoubleType)
+		case types.Bool:
+			node = parquet.Leaf(parquet.BooleanType)
+		default:
+			node = parquet.String()
+		}
+		g[c.Name] = parquet.Optional(node)
+	}
+	ps := parquet.NewSchema("table", g)
+	idx := make([]int, len(schema.Cols))
+	for i, c := range schema.Cols {
+		l, _ := ps.Lookup(c.Name)
+		idx[i] = l.ColumnIndex
+	}
+	pw := parquet.NewWriter(w, ps, parquet.PageBufferSize(1<<20))
+	if rowGroupRows <= 0 {
+		rowGroupRows = 1 << 16
+	}
+	for start := 0; start < len(rows); start += rowGroupRows {
+		end := min(start+rowGroupRows, len(rows))
+		batch := make([]parquet.Row, 0, end-start)
+		for _, r := range rows[start:end] {
+			pr := make(parquet.Row, len(r))
+			for i, v := range r {
+				var pv parquet.Value
+				switch {
+				case v.Null:
+					pv = parquet.NullValue().Level(0, 0, idx[i])
+				case v.Type == types.Int64:
+					pv = parquet.Int64Value(v.I).Level(0, 1, idx[i])
+				case v.Type == types.Float64:
+					pv = parquet.DoubleValue(v.F).Level(0, 1, idx[i])
+				case v.Type == types.Bool:
+					pv = parquet.BooleanValue(v.I != 0).Level(0, 1, idx[i])
+				default:
+					pv = parquet.ByteArrayValue([]byte(v.S)).Level(0, 1, idx[i])
+				}
+				pr[idx[i]] = pv
+			}
+			batch = append(batch, pr)
+		}
+		if _, err := pw.WriteRows(batch); err != nil {
+			return err
+		}
+		if err := pw.Flush(); err != nil {
+			return err
+		}
+	}
+	return pw.Close()
+}
