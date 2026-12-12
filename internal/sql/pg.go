@@ -1843,7 +1843,10 @@ func rewriteFunc(nd *Node) (*Node, error) {
 		if pop {
 			den, minN = n, 0
 		}
-		v := bin("/", bin("-", q, bin("/", bin("*", s, s), n)), den)
+		nz := func(x *Node) *Node { // NULLIF(x, 0): no division by zero
+			return caseWhen(bin("=", x, lit(types.IntValue(0))), lit(types.NullValue(types.Unknown)), x)
+		}
+		v := bin("/", bin("-", q, bin("/", bin("*", s, s), nz(n))), nz(den))
 		v = fn("greatest", v, lit(types.FloatValue(0)))
 		if strings.HasPrefix(nd.Name, "stddev") {
 			v = fn("sqrt", v)

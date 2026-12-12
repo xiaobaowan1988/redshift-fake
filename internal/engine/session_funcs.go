@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
 	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
@@ -232,39 +233,71 @@ func (v *txView) SessionFunc(name string, args []*expr.Expr) (*expr.Expr, bool, 
 		}
 		vals, ok := constStrings(args)
 		if !ok {
-			return nil, true, fmt.Errorf("set_config requires constant arguments")
+			// computed per row (e.g. over a table's columns): the calls
+			// reach the session through a statement-scoped callback; as
+			// with constants, the last call wins when the statement ends
+			tok := s.registerDynamicSets()
+			return &expr.Expr{Kind: expr.KFunc, Name: "rsf_set_config", T: types.String,
+				Args: []*expr.Expr{str(tok), expr.Cast(args[0], types.String), expr.Cast(args[1], types.String),
+					expr.Cast(args[2], types.Bool)}}, true, nil
 		}
+		local := boolArg(vals[2])
 		if vals[0] == "\x00" {
 			return nil, true, fmt.Errorf("SET requires parameter name")
 		}
-		pname := strings.ToLower(vals[0])
 		val := vals[1]
 		if val == "\x00" {
 			val = "default"
 		}
-		local := boolArg(vals[2])
-		// validate now (unknown WLM queue, bad booleans, ...) on a copy
-		probe := &Session{e: s.e, Settings: s.Settings, Params: map[string]string{}}
-		if _, err := probe.set(&sql.Set{Name: pname, Value: val}); err != nil {
+		out, err := s.setConfig(vals[0], val, local)
+		if err != nil {
 			return nil, true, err
 		}
-		out, ok := probe.paramValue(pname)
-		if !ok || val == "default" {
-			if d, ok := defaultParams()[pname]; ok {
-				out = d
-			} else if !ok {
-				out = val
-			}
-		}
-		if local && (s.tx == nil || !s.tx.explicit) {
-			// outside a transaction block a local setting ends with the
-			// statement: nothing to change
-			return str(out), true, nil
-		}
-		s.queueSet(pendingSet{name: pname, value: val, local: local})
 		return str(out), true, nil
 	}
 	return nil, false, nil
+}
+
+// setConfig validates a set_config call, queues it for the end of the
+// statement and returns the value it reports.
+func (s *Session) setConfig(name, val string, local bool) (string, error) {
+	pname := strings.ToLower(name)
+	// validate now (unknown WLM queue, bad booleans, ...) on a copy
+	probe := &Session{e: s.e, Settings: s.Settings, Params: map[string]string{}}
+	if _, err := probe.set(&sql.Set{Name: pname, Value: val}); err != nil {
+		return "", err
+	}
+	out, ok := probe.paramValue(pname)
+	if !ok || val == "default" {
+		if d, ok := defaultParams()[pname]; ok {
+			out = d
+		} else if !ok {
+			out = val
+		}
+	}
+	if local && (s.tx == nil || !s.tx.explicit) {
+		// outside a transaction block a local setting ends with the
+		// statement: nothing to change
+		return out, nil
+	}
+	s.queueSet(pendingSet{name: pname, value: val, local: local})
+	return out, nil
+}
+
+var dynSetSeq atomic.Int64
+
+// registerDynamicSets makes set_config calls of the running statement
+// reachable from rsf_set_config (evaluated by the executors, possibly on
+// several goroutines); applyPendingSets unregisters it.
+func (s *Session) registerDynamicSets() string {
+	tok := fmt.Sprintf("setcfg-%d", dynSetSeq.Add(1))
+	expr.DynamicSets.Store(tok, func(name, val string, local bool) (string, error) {
+		s.dynMu.Lock()
+		defer s.dynMu.Unlock()
+		return s.setConfig(name, val, local)
+	})
+	s.dynTokens = append(s.dynTokens, tok)
+	return tok
 }
 
 type pendingSet struct {
@@ -285,8 +318,14 @@ func (s *Session) queueSet(p pendingSet) {
 // applyPendingSets makes the set_config calls of a finished statement
 // take effect (ok) or drops them (the statement failed).
 func (s *Session) applyPendingSets(ok bool) {
+	for _, tok := range s.dynTokens {
+		expr.DynamicSets.Delete(tok)
+	}
+	s.dynTokens = nil
+	s.dynMu.Lock()
 	ps := s.pendingSets
 	s.pendingSets = nil
+	s.dynMu.Unlock()
 	if !ok {
 		return
 	}

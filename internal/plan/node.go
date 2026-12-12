@@ -119,7 +119,7 @@ func (a AggCall) StateTypes() []types.Type {
 		if a.InT.IsDecimal() {
 			return []types.Type{a.T, types.Int64} // the exact sum
 		}
-		if a.InT == types.Float64 || a.Func == "avg" {
+		if a.InT == types.Float64 || a.T == types.Float64 {
 			return []types.Type{types.Float64, types.Int64}
 		}
 		return []types.Type{types.Int64, types.Int64}

@@ -1013,7 +1013,12 @@ func windowRef(w *sql.Node, rows [][]types.Value, bind func(*sql.Node) (*expr.Ex
 	switch w.Name {
 	case "row_number", "rank", "dense_rank", "ntile", "count":
 		t = types.Int64
-	case "percent_rank", "cume_dist", "avg":
+	case "avg":
+		t = types.Float64
+		if len(args) == 1 && args[0].T == types.Int64 {
+			t = types.Int64
+		}
+	case "percent_rank", "cume_dist":
 		t = types.Float64
 	default:
 		if len(args) == 0 {
@@ -1280,6 +1285,13 @@ func windowValue(w *sql.Node, t types.Type, args, order []*expr.Expr, rows [][]t
 		}
 		return types.FloatValue(f)
 	case "avg":
+		if t == types.Int64 {
+			var s int64
+			for _, v := range nn {
+				s += v.I
+			}
+			return types.IntValue(s / int64(len(nn)))
+		}
 		var f float64
 		for _, v := range nn {
 			f += v.AsFloat()

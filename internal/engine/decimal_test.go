@@ -51,6 +51,9 @@ func TestDecimal(t *testing.T) {
 	want(`select a + c, a * c, a / c, a * f from d where id = 1`, "3.25,2.50,0.6250000000000,0.625")
 	want(`select sum(a), avg(a), min(a), max(a), sum(b), count(distinct a), sum(distinct a) from d`,
 		"3.76,1.88,1.25,2.51,1234567890123456789012345678.1123456788,2,3.76")
+	// AVG of an integer is a BIGINT, the quotient truncated
+	want(`select avg(c), avg(id) filter (where id < 3), avg(distinct c), avg(f) from d`, "3,1,3,1.5")
+	want(`select avg(id) over (order by id rows between current row and 1 following) from d order by id`, "1;2;3")
 	want(`select sum(a) over (order by id rows unbounded preceding), avg(a) over () from d order by id`,
 		"1.25,1.88;3.76,1.88;3.76,1.88")
 	want(`select id from d where a > 1.3 and a < 3 and b > 1e3`, "2")
@@ -60,6 +63,16 @@ func TestDecimal(t *testing.T) {
 	want(`select a, count(*) from d group by a order by a nulls first`, "NULL,1;1.25,1;2.51,1")
 	fails(`insert into d (id, a) values (9, 123456789.5)`, "Numeric data overflow")
 	fails(`update d set a = a * 1000000000 where id = 1`, "Numeric data overflow")
+
+	// division by zero is an error for every numeric type; CASE and AND
+	// evaluate a guarded division only where the guard holds
+	fails(`select 1 / 0`, "division by zero")
+	fails(`select 7 % 0`, "division by zero")
+	fails(`select 1.5::float / 0`, "division by zero")
+	fails(`select c / (id - 1) from d`, "division by zero")
+	want(`select id, case when id - 1 <> 0 then 10 / (id - 1) else -1 end, nullif(id - 1, 0) from d order by id`, "1,-1,NULL;2,10,1;3,5,2")
+	want(`select count(*) from d where id - 1 <> 0 and 10 / (id - 1) > 6`, "1")
+	want(`select stddev_samp(c), var_pop(c) from d where id = 1`, "NULL,0")
 
 	// declared types in the catalog and CTAS
 	rsExec(t, s, `create table d2 as select a * 2 as a2, sum(b) as sb from d group by a`)

@@ -213,6 +213,8 @@ func (a *aggState) distinctValue(g int32) types.Value {
 		}
 	}
 	switch {
+	case a.call.Func == "avg" && a.call.T == types.Int64:
+		return types.IntValue(si / int64(len(set)))
 	case a.call.Func == "avg":
 		return types.FloatValue(sf / float64(len(set)))
 	case a.call.T == types.Float64:
@@ -296,7 +298,7 @@ func updateRaw(a *aggState, v *vector.Vector, gids []int32, noGroup bool) {
 			for _, x := range v.I64[:n] {
 				s += x
 			}
-			if fn == "sum" {
+			if fn == "sum" || a.call.T == types.Int64 {
 				a.i[0] += s
 			} else {
 				a.f[0] += float64(s)
@@ -335,9 +337,12 @@ func updateRaw(a *aggState, v *vector.Vector, gids []int32, noGroup bool) {
 				a.i[g] += v.I64[k]
 			}
 		case "avg":
-			if v.Type == types.Float64 {
+			switch {
+			case v.Type == types.Float64:
 				a.f[g] += v.F64[k]
-			} else {
+			case a.call.T == types.Int64:
+				a.i[g] += v.I64[k]
+			default:
 				a.f[g] += float64(v.I64[k])
 			}
 		case "min", "max":
@@ -638,6 +643,8 @@ func (t *aggTable) finalBatch() *vector.Batch {
 				bl.AppendNull()
 			case a.d != nil && (a.call.Func == "sum" || a.call.Func == "avg"):
 				bl.Append(a.decResult(g))
+			case a.call.Func == "avg" && a.call.T == types.Int64:
+				bl.AppendInt(a.i[g] / a.cnt[g])
 			case a.call.Func == "avg":
 				bl.AppendFloat(a.f[g] / float64(a.cnt[g]))
 			default:

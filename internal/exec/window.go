@@ -461,6 +461,8 @@ func computeWindow(f plan.WinCall, rows []int32, peerStart, peerEnd []int, rk *v
 			case sumD != nil:
 				d := new(big.Int).Sub(sumD[e+1], sumD[s])
 				out.Append(types.MustDecimal(f.T, d.Quo(d, big.NewInt(c))))
+			case f.T == types.Int64:
+				out.AppendInt((sumI[e+1] - sumI[s]) / c)
 			default:
 				out.AppendFloat((sumF[e+1] - sumF[s]) / float64(c))
 			}

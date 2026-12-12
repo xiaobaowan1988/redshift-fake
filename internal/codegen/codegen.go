@@ -493,6 +493,11 @@ func (g *gen) expr(e *expr.Expr) (val, error) {
 			if t != e.Args[1].T {
 				return val{}, errors.New("mixed types")
 			}
+			if d := e.Args[1]; d.Kind != expr.KConst || d.Val.Null || d.Val.AsFloat() == 0 {
+				// a zero divisor is an error, which kernels cannot raise:
+				// the interpreter evaluates it
+				return val{}, errors.New("division by a non-constant")
+			}
 			g.emit("%s = %s || %s || %s == 0;", x.n, a.n, b.n, b.v)
 			switch {
 			case t == types.Float64 && e.Op == expr.Div:
@@ -727,7 +732,7 @@ func Generate(agg *plan.Node) (*Generated, error) {
 		case "count":
 			g.emit("io[%d] += !%s;", 2*j, x.n)
 		case "sum", "avg":
-			if t == types.Float64 || a.Func == "avg" {
+			if t == types.Float64 || a.T == types.Float64 {
 				g.emit("if (!%s) { fo[%d] += %s; io[%d]++; }", x.n, j, x.v, 2*j)
 			} else {
 				g.emit("if (!%s) { io[%d] += %s; io[%d]++; }", x.n, 2*j+1, x.v, 2*j)

@@ -82,7 +82,7 @@ func TestCodegenMatchesInterpreter(t *testing.T) {
 		`SELECT count(*), sum(a), sum(b), min(a), max(b), avg(a), avg(b), count(b) FROM f`,
 		`SELECT sum(a * 2 + c), min(b / 3), max(a % 7) FROM f WHERE c BETWEEN 10 AND 200 AND b > 0`,
 		`SELECT count(*), sum(b) FROM f WHERE (a > 100 OR b IS NULL) AND NOT (c = 4) AND e`,
-		`SELECT sum(a), count(*) FROM f WHERE a IN (1, 2, 3, 100) OR a / 0 > 1`,
+		`SELECT sum(a), count(*) FROM f WHERE a IN (1, 2, 3, 100) OR a / 3 > 1000`,
 		`SELECT max(a), min(b) FROM f WHERE c > 1000`,
 		`SELECT sum(b * a), avg(c) FROM f WHERE b IS NOT NULL AND -a < 50`,
 		// GROUP BY: hash table in the generated code

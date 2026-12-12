@@ -306,6 +306,26 @@ func init() {
 			}
 			return types.BoolValue(ok)
 		}},
+		// rsf_set_config(token, name, value, is_local): SET_CONFIG over
+		// computed arguments, through the statement's session callback.
+		"rsf_set_config": {min: 4, max: 4, nullOK: true, volatile: true, typ: fixed(types.String), eval: func(_ *Expr, a []types.Value) types.Value {
+			f, ok := DynamicSets.Load(a[0].String())
+			if !ok {
+				panic(RuntimeError("set_config with computed arguments must run in the session's process"))
+			}
+			if a[1].Null {
+				panic(RuntimeError("SET requires parameter name"))
+			}
+			val := "default"
+			if !a[2].Null {
+				val = a[2].String()
+			}
+			out, err := f.(func(string, string, bool) (string, error))(a[1].String(), val, a[3].True())
+			if err != nil {
+				panic(RuntimeError(err.Error()))
+			}
+			return types.StringValue(out)
+		}},
 		"current_aws_account": {max: 0, typ: fixed(types.String), eval: strFn(func([]types.Value) string { return AWSAccount })},
 	}
 	for k, v := range more {
@@ -638,3 +658,7 @@ func privObjectKey(name string) string {
 	}
 	return strings.Join(parts, ".")
 }
+
+// DynamicSets maps a statement's token to its session's set_config
+// callback (see rsf_set_config).
+var DynamicSets sync.Map

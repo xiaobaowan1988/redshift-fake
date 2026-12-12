@@ -114,16 +114,23 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
   （`WITH GRANT OPTION`、`GRANT OPTION FOR`、`CASCADE`），`ALTER DEFAULT PRIVILEGES [FOR USER u] [IN SCHEMA s]`，
   `ALTER TABLE|VIEW|SCHEMA|FUNCTION|PROCEDURE … OWNER TO`，`SET SESSION AUTHORIZATION`。非超级用户的每条语句都检查权限
   （`permission denied for relation t`）；视图按视图所有者的权限读取底表，`SECURITY DEFINER` 存储过程以所有者身份运行。
-  `HAS_TABLE|COLUMN|SCHEMA|DATABASE|FUNCTION|LANGUAGE_PRIVILEGE`、`PG_GET_USERBYID`，系统视图 `PG_USER`、`PG_USER_INFO`、`PG_GROUP`、`PG_ROLES`、
+  `HAS_TABLE|COLUMN|SCHEMA|DATABASE|FUNCTION|LANGUAGE_PRIVILEGE`（参数可以是常量，也可以是 `pg_class.oid`、`relname`、`nspname` 等列，逐行判断）、`PG_GET_USERBYID`，系统视图 `PG_USER`、`PG_USER_INFO`、`PG_GROUP`、`PG_ROLES`、
   `SVL_USER_INFO`、`SVV_ROLES`、`SVV_USER_GRANTS`、`SVV_ROLE_GRANTS`、`SVV_RELATION|COLUMN|SCHEMA|DATABASE|FUNCTION|LANGUAGE_PRIVILEGES`、
   `SVV_DEFAULT_PRIVILEGES`、`SVV_SYSTEM_PRIVILEGES`，以及 `pg_class.relacl / relowner`、`pg_tables.tableowner` 等所有者与 ACL 列；
   普通用户在 `STL_QUERY` 中只看到自己的查询（`SYSLOG ACCESS UNRESTRICTED` 除外）。
-- 会话：`CURRENT_SETTING(name [, missing_ok])` 读当前会话参数，`SET_CONFIG(name, value, is_local)` 在语句成功后修改会话（`is_local` 到事务结束为止）；
+- 会话：`CURRENT_SETTING(name [, missing_ok])` 读当前会话参数，`SET_CONFIG(name, value, is_local)`（参数可为常量或逐行计算的值）在语句成功后修改会话（`is_local` 到事务结束为止）；
   `CURRENT_USER / SESSION_USER / CURRENT_USER_ID / CURRENT_SCHEMA / CURRENT_SCHEMAS(bool)` 反映会话；`SLICE_NUM()` 返回存放该行的 slice
   （与 `STV_TBL_PERM` 一致）；`CURRENT_AWS_ACCOUNT()` 取环境变量 `RSF_AWS_ACCOUNT`。
+- 精确数值：`NUMERIC / DECIMAL(p,s)`（p ≤ 38）是 128 位定点数，带小数点的字面量是其位数的 `NUMERIC`（带指数的是 `DOUBLE PRECISION`）；
+  `+ - * / %` 按 Redshift 的结果精度与小数位规则计算（`INTEGER / SMALLINT` 列按 `NUMERIC(10,0) / (5,0)` 参与），超出精度报 `Numeric data overflow`；
+  转换按"四舍五入、远离零"舍入（`1.5::int` 得 2）；`SUM` 得 `NUMERIC(38,s)`，`AVG` 得 `NUMERIC(38,s)`，整数的 `AVG` 得截断的 `BIGINT`；
+  `ROUND / TRUNC / CEIL / FLOOR / ABS / MOD` 保持 numeric 类型。任何数值类型除以零都报 `division by zero`（`CASE WHEN x <> 0 THEN y / x END` 只在条件成立的行上计算）。
+  Parquet 的 `DECIMAL` 逻辑类型（UNLOAD 写出、COPY / 外部表读入）、Iceberg 的 `decimal(p, s)`、ORC 的 decimal、JSON UNLOAD 的数值与
+  PG 协议的 numeric（文本与二进制，结果与参数）都保持精确。
 - 列类型：保存声明的类型（`SMALLINT / INTEGER / BIGINT / REAL / DOUBLE PRECISION / NUMERIC(p,s)`（缺省 (18,0)）/ `VARCHAR(n)`（缺省 256）/ `CHAR(n)` / `TIMESTAMPTZ` …），
   写入时检查整数范围、按 `NUMERIC` 的精度和小数位舍入并检查溢出、`REAL` 按单精度保存、按字节检查字符长度（`value too long for type character varying(5)`；
-  COPY 记为 `String length exceeds DDL length` 的加载错误，`TRUNCATECOLUMNS` 时截断）；显式 `CAST` 同样遵守这些类型。
+  COPY 记为 `String length exceeds DDL length` 的加载错误，`TRUNCATECOLUMNS` 时截断）；显式 `CAST` 同样遵守这些类型
+  （不带修饰的 `::numeric / ::varchar / ::char` 即 `numeric(18,0) / varchar(256) / char(1)`）。
   `PG_TABLE_DEF`、`information_schema.columns`、`pg_attribute`（`format_type`）、`SVV_COLUMNS`、`SHOW TABLE` 报告声明的类型，
   PG 协议按声明类型返回列（int2 / int4 / float4 / numeric / bpchar / timestamptz，文本与二进制格式）；CTAS、视图与物化视图保留直接引用列的类型。
 - 其它：`BEGIN/COMMIT/ROLLBACK/ABORT`、`EXPLAIN [ANALYZE|VERBOSE]`、`PREPARE / EXECUTE / DEALLOCATE`、`SHOW …`、`SET / RESET …`（`query_group` 不匹配队列时走默认队列）、
@@ -184,7 +191,7 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 以下是仍然存在的限制（使用时会得到明确的错误，或安静地回退到解释执行）：
 
 - 协议层不提供 TLS（SSLRequest 一律回 `N`）、不支持 `COPY FROM STDIN / TO STDOUT` 子协议与函数调用协议；
-  未声明类型的参数在 ParameterDescription 中报告为 OID 0（驱动按值类型编码），numeric 的二进制参数格式不支持。
+  未声明类型的参数在 ParameterDescription 中报告为 OID 0（驱动按值类型编码）。
 
 - 代码生成只覆盖以扫描表为探测侧的内连接；外连接、半 / 反连接，字符串上的 `min/max`、字符串 `CASE` 和 `LIKE` 等表达式，以及构建侧可能超出内存预算的连接仍走向量化解释器（结果一致）。
 - 外部表不支持 ARRAY / MAP（Parquet 的 repeated 字段）列；ORC 的嵌套 list / map 以 JSON 文本读入。
@@ -196,9 +203,8 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 - `TIME / TIMETZ` 以文本保存，`VARBYTE` 以十六进制文本保存，`HLLSKETCH` 以 JSON 文本保存，`GEOMETRY / GEOGRAPHY` 以十六进制 EWKB 文本保存
   （系统目录里显示为 varchar；`'POINT(1 2)'::geometry` 保留原文本，各 ST_ 函数都能读入）。HLL 的哈希函数 Redshift 未公开，因此同一数据得到的草图与 Redshift 不逐位相同（基数估计的精度相同），
   Redshift 导出的草图之间可以照常合并和求基数，但不要与本引擎生成的草图混合合并；草图总以稀疏 JSON 输出，不转换为 dense 形式（其二进制布局同样未公开）。
-- `NUMERIC` 以双精度浮点保存：按声明的小数位舍入，但超过约 15 位有效数字时会损失精度（Redshift 用 64 / 128 位定点数）；
-  不带精度的 `::numeric / ::varchar` 转换不做舍入或截断（带精度的转换会）。`HAS_*_PRIVILEGE` 的参数是表的列（如 `pg_class.oid`）而非常量时总返回 true。
-  `SET_CONFIG` 的名称和值须为常量。
+- 参数为计算值的 `SET_CONFIG`（如 `select set_config(k, v, false) from t`）通过进程内回调修改会话，只能在会话所在进程执行；
+  多行调用时最后一次生效，而并行扫描下"最后一行"的次序不确定。`AVG(numeric)` 截断到参数的小数位（Redshift 文档未说明截断还是四舍五入）。
 - GEOMETRY 只支持二维平面几何；GEOGRAPHY 的球面度量只有 `ST_DistanceSphere`。
 - `WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中。
 - `ALTER COLUMN … TYPE` 只改 VARCHAR 长度（与 Redshift 一致）；`ANALYZE COMPRESSION` 返回的编码建议是启发式的。

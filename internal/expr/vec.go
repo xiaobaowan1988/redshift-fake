@@ -123,6 +123,9 @@ func decimalVec(op Op, t types.Type, n int, l, r func(int) types.Value) *vector.
 	return out.Build()
 }
 
+// errDivZero is Redshift's error for a division (or modulo) by zero.
+var errDivZero = RuntimeError("division by zero")
+
 func binVec(op Op, t types.Type, l, r *vector.Vector) *vector.Vector {
 	n := l.Len
 	if t.IsDecimal() && !op.IsCompare() {
@@ -156,6 +159,9 @@ func binVec(op Op, t types.Type, l, r *vector.Vector) *vector.Vector {
 		case Div, Mod:
 			for i := range out.F64 {
 				if b[i] == 0 {
+					if !l.IsNull(i) && !r.IsNull(i) {
+						panic(errDivZero)
+					}
 					out.Nulls = setNull(out.Nulls, n, i)
 					continue
 				}
@@ -186,6 +192,9 @@ func binVec(op Op, t types.Type, l, r *vector.Vector) *vector.Vector {
 	case Div, Mod:
 		for i := range out.I64 {
 			if b[i] == 0 {
+				if !l.IsNull(i) && !r.IsNull(i) {
+					panic(errDivZero)
+				}
 				out.Nulls = setNull(out.Nulls, n, i)
 				continue
 			}
@@ -255,12 +264,18 @@ func binVecConst(op Op, t types.Type, l *vector.Vector, c types.Value, constLeft
 				out.F64[i] = a * b
 			case Div:
 				if b == 0 {
+					if !l.IsNull(i) {
+						panic(errDivZero)
+					}
 					out.Nulls = setNull(out.Nulls, n, i)
 				} else {
 					out.F64[i] = a / b
 				}
 			case Mod:
 				if b == 0 {
+					if !l.IsNull(i) {
+						panic(errDivZero)
+					}
 					out.Nulls = setNull(out.Nulls, n, i)
 				} else {
 					out.F64[i] = math.Mod(a, b)
@@ -285,12 +300,18 @@ func binVecConst(op Op, t types.Type, l *vector.Vector, c types.Value, constLeft
 			out.I64[i] = a * b
 		case Div:
 			if b == 0 {
+				if !l.IsNull(i) {
+					panic(errDivZero)
+				}
 				out.Nulls = setNull(out.Nulls, n, i)
 			} else {
 				out.I64[i] = a / b
 			}
 		case Mod:
 			if b == 0 {
+				if !l.IsNull(i) {
+					panic(errDivZero)
+				}
 				out.Nulls = setNull(out.Nulls, n, i)
 			} else {
 				out.I64[i] = a % b
@@ -415,31 +436,51 @@ func caseVec(e *Expr, b *vector.Batch) *vector.Vector {
 	for i := range chosen {
 		chosen[i] = -1
 	}
-	remaining := n
-	for w := 0; w < nb && remaining > 0; w++ {
-		c := EvalVec(e.Args[2*w], b)
-		for i := 0; i < n; i++ {
-			if chosen[i] < 0 && !c.IsNull(i) && c.I64[i] != 0 {
+	// rows restricts b to some of its live rows (by position), so that a
+	// branch or a later condition is evaluated only where it applies (a
+	// division guarded by WHEN x <> 0 must not see x = 0)
+	rows := func(pos []int) *vector.Batch {
+		if len(pos) == n {
+			return b
+		}
+		sel := make([]int32, len(pos))
+		for j, p := range pos {
+			sel[j] = int32(b.Row(p))
+		}
+		return &vector.Batch{Vecs: b.Vecs, N: b.N, Sel: sel}
+	}
+	open := make([]int, n)
+	for i := range open {
+		open[i] = i
+	}
+	for w := 0; w < nb && len(open) > 0; w++ {
+		c := EvalVec(e.Args[2*w], rows(open))
+		rest := open[:0:0]
+		for j, i := range open {
+			if !c.IsNull(j) && c.I64[j] != 0 {
 				chosen[i] = w
-				remaining--
+			} else {
+				rest = append(rest, i)
 			}
 		}
+		open = rest
 	}
 	vals := make([]*vector.Vector, nb+1)
+	at := make([]int, n) // row -> position in its branch's vector
 	for w := 0; w <= nb; w++ {
 		arg := e.Args[len(e.Args)-1]
 		if w < nb {
 			arg = e.Args[2*w+1]
 		}
-		used := false
-		for _, c := range chosen {
+		var pos []int
+		for i, c := range chosen {
 			if c == w || (w == nb && c < 0) {
-				used = true
-				break
+				at[i] = len(pos)
+				pos = append(pos, i)
 			}
 		}
-		if used {
-			vals[w] = castVec(EvalVec(arg, b), e.T)
+		if len(pos) > 0 {
+			vals[w] = castVec(EvalVec(arg, rows(pos)), e.T)
 		}
 	}
 	out := vector.NewBuilder(e.T, n)
@@ -451,7 +492,7 @@ func caseVec(e *Expr, b *vector.Batch) *vector.Vector {
 			out.AppendNull()
 			continue
 		}
-		out.AppendFrom(vals[c], i)
+		out.AppendFrom(vals[c], at[i])
 	}
 	return out.Build()
 }

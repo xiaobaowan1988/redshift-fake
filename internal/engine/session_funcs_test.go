@@ -50,6 +50,24 @@ func TestSessionFunctions(t *testing.T) {
 	if got := rsRows(t, s, `select current_setting('application_name')`); got != "probe" {
 		t.Errorf("after commit: %s", got)
 	}
+	// set_config over computed arguments: per row, the last call wins
+	rsExec(t, s, `create table cfg (k varchar(30), v varchar(30), n int)`,
+		`insert into cfg values ('application_name', 'from_table', 1), ('statement_timeout', '5000', 2)`)
+	if got := rsRows(t, s, `select set_config(k, case when n = 1 then v || '_' || n else v end, false) from cfg order by n`); got != "from_table_1;5000" {
+		t.Errorf("computed set_config: %s", got)
+	}
+	if got := rsRows(t, s, `select current_setting('application_name'), current_setting('statement_timeout')`); got != "from_table_1,5000" {
+		t.Errorf("after computed set_config: %s", got)
+	}
+	if _, err := s.Execute(t.Context(), `select set_config(k, v, false) from cfg where n = 1 and 1.0 / (n - 1) = 0`); err == nil {
+		t.Error("failing statement: want an error")
+	}
+	if _, err := s.Execute(t.Context(), `select set_config('enable_result_cache_for_session', v, false) from cfg`); err == nil {
+		t.Error("invalid computed value: want an error")
+	}
+	if got := rsRows(t, s, `select current_setting('application_name')`); got != "from_table_1" {
+		t.Errorf("after failed statements: %s", got)
+	}
 	// SLICE_NUM() is the slice that stores the row: the same as STV_TBL_PERM
 	got := rsRows(t, s, `select slice_num(), count(*) from sl group by 1 order by 1`)
 	want := rsRows(t, s, `select slice, rows from stv_tbl_perm where name = 'sl' and rows > 0 order by 1`)

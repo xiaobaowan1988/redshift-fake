@@ -132,6 +132,8 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 			switch {
 			case n.Name == "count":
 				spec.t = types.Int64
+			case n.Name == "avg" && spec.arg.T == types.Int64:
+				spec.t = types.Int64
 			case n.Name == "avg":
 				spec.t = types.Float64
 			default:
@@ -294,6 +296,8 @@ func aggregateRows(ctx context.Context, sel *sql.Select, rows [][]types.Value, m
 				v = types.IntValue(st.sumI[i])
 			case a.fn == "sum":
 				v = types.FloatValue(st.sumF[i])
+			case a.fn == "avg" && a.t == types.Int64:
+				v = types.IntValue(st.sumI[i] / st.cnt[i])
 			case a.fn == "avg":
 				v = types.FloatValue(st.sumF[i] / float64(st.cnt[i]))
 			default:

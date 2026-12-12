@@ -561,12 +561,12 @@ func binScalar(op Op, t types.Type, a, b types.Value) types.Value {
 			return types.FloatValue(x * y)
 		case Div:
 			if y == 0 {
-				return types.NullValue(t)
+				panic(errDivZero)
 			}
 			return types.FloatValue(x / y)
 		case Mod:
 			if y == 0 {
-				return types.NullValue(t)
+				panic(errDivZero)
 			}
 			return types.FloatValue(math.Mod(x, y))
 		}
@@ -581,12 +581,12 @@ func binScalar(op Op, t types.Type, a, b types.Value) types.Value {
 		return types.IntValue(x * y)
 	case Div:
 		if y == 0 {
-			return types.NullValue(t)
+			panic(errDivZero)
 		}
 		return types.IntValue(x / y)
 	case Mod:
 		if y == 0 {
-			return types.NullValue(t)
+			panic(errDivZero)
 		}
 		return types.IntValue(x % y)
 	}

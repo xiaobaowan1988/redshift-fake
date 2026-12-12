@@ -1295,9 +1295,12 @@ func (b *builder) bindAgg(n *sql.Node) (*expr.Expr, error) {
 				return nil, fmt.Errorf("avg requires a numeric argument")
 			}
 			call.T = types.Float64
-			if arg.T.IsDecimal() {
+			switch {
+			case arg.T.IsDecimal():
 				// NUMERIC(38, s), the argument's scale
 				call.T = types.Decimal(types.MaxDecimalPrecision, arg.T.Scale())
+			case arg.T == types.Int64:
+				call.T = types.Int64 // BIGINT, the quotient truncated
 			}
 		default:
 			call.T = arg.T

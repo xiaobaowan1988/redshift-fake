@@ -162,6 +162,10 @@ type Session struct {
 	// pendingSets are set_config calls of the running statement, applied
 	// once it succeeds (a statement is planned more than once).
 	pendingSets []pendingSet
+	// dynTokens name the statement's rsf_set_config callbacks; dynMu
+	// guards pendingSets while executors call them.
+	dynTokens []string
+	dynMu     sync.Mutex
 	// stored procedure state: call nesting, and whether COMMIT is allowed
 	callDepth int
 	callCanTx bool
