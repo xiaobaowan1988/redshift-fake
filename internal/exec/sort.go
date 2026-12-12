@@ -88,6 +88,16 @@ func (s *sortBreaker) sortRows(batches []*vector.Batch) *vector.Batch {
 
 func compareRows(ka []*vector.Vector, spec []plan.SortKey, i int, kb []*vector.Vector, j int) int {
 	for c, k := range spec {
+		if ni, nj := ka[c].IsNull(i), kb[c].IsNull(j); ni || nj {
+			switch {
+			case ni && nj:
+				continue
+			case ni == k.NullsFirst:
+				return -1
+			default:
+				return 1
+			}
+		}
 		r := vector.CompareAt(ka[c], i, kb[c], j)
 		if r != 0 {
 			if k.Desc {

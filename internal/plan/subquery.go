@@ -524,8 +524,8 @@ func (b *builder) bindWindow(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 		if rangeOff && !e.T.IsNumeric() {
 			return nil, fmt.Errorf("RANGE with an offset requires a numeric ORDER BY key")
 		}
-		order = append(order, SortKey{Expr: e, Desc: o.Desc})
-		spec += fmt.Sprintf("o:%s:%v;", exprKey(e), o.Desc)
+		order = append(order, SortKey{Expr: e, Desc: o.Desc, NullsFirst: o.NullsFirst()})
+		spec += fmt.Sprintf("o:%s:%v:%v;", exprKey(e), o.Desc, o.NullsFirst())
 	}
 	if rangeOff && len(order) != 1 {
 		return nil, fmt.Errorf("RANGE with an offset requires exactly one ORDER BY key")

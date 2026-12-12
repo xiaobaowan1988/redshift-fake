@@ -34,6 +34,9 @@ func writable(m *catalog.Manifest) error {
 	if m.MV != nil {
 		return fmt.Errorf("cannot modify materialized view %s directly", m.Name)
 	}
+	if m.View != nil {
+		return fmt.Errorf("cannot modify view %s", m.Name)
+	}
 	return nil
 }
 
@@ -53,6 +56,19 @@ func targetCols(m *catalog.Manifest, cols []string) ([]int, error) {
 		}
 	}
 	return out, nil
+}
+
+// checkNotNull enforces NOT NULL (and primary key) columns on a full row.
+func checkNotNull(m *catalog.Manifest, row []types.Value) error {
+	if m.Constraints == nil {
+		return nil
+	}
+	for i, c := range m.Schema.Cols {
+		if row[i].Null && m.Constraints.IsNotNull(c.Name) {
+			return fmt.Errorf("null value in column %q of relation %q violates not-null constraint", c.Name, m.Name)
+		}
+	}
+	return nil
 }
 
 // buildRows converts value rows in target-column order into a full-width
@@ -77,6 +93,9 @@ func buildRows(m *catalog.Manifest, pos []int, rows [][]types.Value) (*vector.Ba
 				return nil, fmt.Errorf("column %s: %w", m.Schema.Cols[p].Name, err)
 			}
 			fr[p] = v
+		}
+		if err := checkNotNull(m, fr); err != nil {
+			return nil, err
 		}
 		full[r] = fr
 	}
@@ -115,6 +134,9 @@ func (s *Session) insert(ctx context.Context, st *sql.Insert) (*types.Result, er
 				}
 				rows = append(rows, row)
 			}
+		}
+		if pos, rows, err = s.fillDefaults(ctx, t.m, pos, rows); err != nil {
+			return nil, err
 		}
 		b, err := buildRows(t.m, pos, rows)
 		if err != nil {

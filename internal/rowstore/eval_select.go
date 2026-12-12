@@ -350,14 +350,18 @@ func (ev *evaluator) substRow(n *sql.Node, outer resolver, evalX func(*sql.Node)
 }
 
 func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
+	if sel.SetOp != nil {
+		return ev.evalSetOp(sel)
+	}
 	ctx := ev.ctx
 	// ---- FROM: combined schema with "alias.col" names ----
 	type relInfo struct {
-		alias string
-		t     *Table
-		off   int
-		join  string
-		on    *sql.Node
+		alias  string
+		t      *Table
+		off    int
+		join   string
+		on     *sql.Node
+		hidden map[string]bool
 	}
 	var rels []relInfo
 	var cols []types.Column
@@ -367,7 +371,16 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		rels = append(rels, relInfo{alias: alias, t: t, off: len(cols), join: f.Join, on: f.On})
+		rels = append(rels, relInfo{alias: alias, t: t, off: len(cols), join: f.Join, on: f.On, hidden: sql.UsingHidden(f)})
+		if len(f.Using) > 0 {
+			i := len(rels) - 1
+			on, err := sql.UsingOn(sel.From, i, func(j int) string { return rels[j].alias },
+				func(j int, c string) bool { return rels[j].t.Schema.Index(c) >= 0 })
+			if err != nil {
+				return nil, err
+			}
+			rels[i].on = on
+		}
 		for _, c := range t.Schema.Cols {
 			cols = append(cols, types.Column{Name: alias + "." + c.Name, Type: c.Type})
 		}
@@ -398,6 +411,9 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 			found := ""
 			for _, r := range rels {
 				if r.t.Schema.Index(name) >= 0 {
+					if n.Table == "" && r.hidden[strings.ToLower(name)] {
+						continue // merged USING column: the other side's copy
+					}
 					if found != "" {
 						return nil, fmt.Errorf("column reference %q is ambiguous", name)
 					}
@@ -673,6 +689,9 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 					continue
 				}
 				for _, c := range r.t.Schema.Cols {
+					if r.hidden[strings.ToLower(c.Name)] {
+						continue
+					}
 					items = append(items, item{&sql.Node{Kind: sql.NCol, Table: r.alias, Name: c.Name}, c.Name})
 				}
 			}
@@ -900,13 +919,14 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 	// ---- ORDER BY ----
 	if len(sel.OrderBy) > 0 {
 		type key struct {
-			out  int // output column, or -1
-			e    *expr.Expr
-			desc bool
+			out        int // output column, or -1
+			e          *expr.Expr
+			desc       bool
+			nullsFirst bool
 		}
 		var keys []key
 		for _, o := range sel.OrderBy {
-			k := key{out: -1, desc: o.Desc}
+			k := key{out: -1, desc: o.Desc, nullsFirst: o.NullsFirst()}
 			if o.Expr.Kind == sql.NLit && o.Expr.Val.Type == types.Int64 {
 				if o.Expr.Val.I < 1 || int(o.Expr.Val.I) > len(items) {
 					return nil, fmt.Errorf("ORDER BY position %d is not in select list", o.Expr.Val.I)
@@ -941,17 +961,14 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 				} else {
 					x, y = k.e.Eval(out[a].ctx), k.e.Eval(out[b].ctx)
 				}
-				c := types.Compare(x, y)
-				if k.desc {
-					c = -c
-				}
-				if c != 0 {
+				if c := types.OrderCompare(x, y, k.desc, k.nullsFirst); c != 0 {
 					return c < 0
 				}
 			}
 			return false
 		})
 	}
+	out = out[min(sel.Offset, len(out)):]
 	if sel.Limit >= 0 && len(out) > sel.Limit {
 		out = out[:sel.Limit]
 	}
@@ -1030,11 +1047,8 @@ func windowRef(w *sql.Node, rows [][]types.Value, bind func(*sql.Node) (*expr.Ex
 	}
 	cmp := func(a, b int) int {
 		for k, o := range order {
-			c := types.Compare(o.Eval(rows[a]), o.Eval(rows[b]))
-			if w.Over.OrderBy[k].Desc {
-				c = -c
-			}
-			if c != 0 {
+			ob := w.Over.OrderBy[k]
+			if c := types.OrderCompare(o.Eval(rows[a]), o.Eval(rows[b]), ob.Desc, ob.NullsFirst()); c != 0 {
 				return c
 			}
 		}
@@ -1170,16 +1184,21 @@ func windowValue(w *sql.Node, t types.Type, args, order []*expr.Expr, rows [][]t
 			if kind == sql.Preceding {
 				t = cur - float64(off)
 			}
+			// As in PostgreSQL, NULL keys lie beyond every value on the
+			// side they sort to.
+			nullsFirst := w.Over.OrderBy[0].NullsFirst()
 			if isStart { // first row with key >= t
 				for j := 0; j < n; j++ {
-					if k, ok := key(j); ok && k >= t {
+					k, ok := key(j)
+					if (ok && k >= t) || (!ok && !nullsFirst) {
 						return j
 					}
 				}
 				return n
 			}
 			for j := n - 1; j >= 0; j-- { // last row with key <= t
-				if k, ok := key(j); ok && k <= t {
+				k, ok := key(j)
+				if (ok && k <= t) || (!ok && nullsFirst) {
 					return j
 				}
 			}
@@ -1301,4 +1320,130 @@ func stripSubs(n *sql.Node) *sql.Node {
 		c.Args[i] = stripSubs(a)
 	}
 	return &c
+}
+
+// evalSetOp evaluates UNION [ALL] / INTERSECT / EXCEPT row by row.
+func (ev *evaluator) evalSetOp(sel *sql.Select) (*types.Result, error) {
+	so := sel.SetOp
+	l, err := ev.eval(so.Left)
+	if err != nil {
+		return nil, err
+	}
+	r, err := ev.eval(so.Right)
+	if err != nil {
+		return nil, err
+	}
+	if len(l.Columns) != len(r.Columns) {
+		return nil, fmt.Errorf("each %s query must have the same number of columns", strings.ToUpper(so.Op))
+	}
+	res := &types.Result{}
+	for i, c := range l.Columns {
+		a, b := c.Type, r.Columns[i].Type
+		t := a
+		switch {
+		case a == b && a == types.Unknown:
+			t = types.String
+		case a == b:
+		case a == types.Unknown:
+			t = b
+		case b == types.Unknown:
+		case a.IsNumeric() && b.IsNumeric():
+			t = types.Float64
+		default:
+			return nil, fmt.Errorf("%s types %s and %s cannot be matched", strings.ToUpper(so.Op), a, b)
+		}
+		res.Columns = append(res.Columns, types.Column{Name: c.Name, Type: t})
+	}
+	conv := func(row []types.Value) []types.Value {
+		out := make([]types.Value, len(row))
+		for i, v := range row {
+			t := res.Columns[i].Type
+			switch {
+			case v.Null:
+				out[i] = types.NullValue(t)
+			case t == types.Float64 && v.Type == types.Int64:
+				out[i] = types.FloatValue(float64(v.I))
+			default:
+				out[i] = v
+			}
+		}
+		return out
+	}
+	key := func(row []types.Value) string {
+		var kb []byte
+		for _, v := range row {
+			kb = types.AppendKey(kb, v)
+		}
+		return string(kb)
+	}
+	var rows [][]types.Value
+	switch {
+	case so.Op == "union" && so.All:
+		for _, row := range l.Rows {
+			rows = append(rows, conv(row))
+		}
+		for _, row := range r.Rows {
+			rows = append(rows, conv(row))
+		}
+	case so.Op == "union":
+		seen := map[string]bool{}
+		for _, row := range append(append([][]types.Value{}, l.Rows...), r.Rows...) {
+			c := conv(row)
+			if k := key(c); !seen[k] {
+				seen[k] = true
+				rows = append(rows, c)
+			}
+		}
+	default:
+		right := map[string]bool{}
+		for _, row := range r.Rows {
+			right[key(conv(row))] = true
+		}
+		seen := map[string]bool{}
+		for _, row := range l.Rows {
+			c := conv(row)
+			k := key(c)
+			if seen[k] || right[k] != (so.Op == "intersect") {
+				continue
+			}
+			seen[k] = true
+			rows = append(rows, c)
+		}
+	}
+	type okey struct {
+		col              int
+		desc, nullsFirst bool
+	}
+	var keys []okey
+	for _, o := range sel.OrderBy {
+		col := -1
+		if o.Expr.Kind == sql.NLit && o.Expr.Val.Type == types.Int64 && o.Expr.Val.I >= 1 && int(o.Expr.Val.I) <= len(res.Columns) {
+			col = int(o.Expr.Val.I) - 1
+		} else if o.Expr.Kind == sql.NCol && o.Expr.Table == "" {
+			for i, c := range res.Columns {
+				if strings.EqualFold(c.Name, o.Expr.Name) {
+					col = i
+					break
+				}
+			}
+		}
+		if col < 0 {
+			return nil, fmt.Errorf("ORDER BY on a set operation result must name a result column: %s", o.Expr)
+		}
+		keys = append(keys, okey{col, o.Desc, o.NullsFirst()})
+	}
+	sort.SliceStable(rows, func(a, b int) bool {
+		for _, k := range keys {
+			if c := types.OrderCompare(rows[a][k.col], rows[b][k.col], k.desc, k.nullsFirst); c != 0 {
+				return c < 0
+			}
+		}
+		return false
+	})
+	rows = rows[min(sel.Offset, len(rows)):]
+	if sel.Limit >= 0 && len(rows) > sel.Limit {
+		rows = rows[:sel.Limit]
+	}
+	res.Rows = rows
+	return res, nil
 }

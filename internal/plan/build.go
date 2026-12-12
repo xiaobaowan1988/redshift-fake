@@ -33,8 +33,9 @@ type Options struct {
 // idSpace is shared by a query's builders (the main query, its derived
 // tables and subqueries) so column ids are unique across the whole plan.
 type idSpace struct {
-	cols []colInfo
-	rels []*rel
+	cols  []colInfo
+	rels  []*rel
+	views int // view expansion depth
 }
 
 type rel struct {
@@ -51,6 +52,7 @@ type rel struct {
 	// domain is the correlation domain of a subquery planned in domain
 	// mode: the distinct values of the outer columns it references.
 	domain bool
+	hidden map[string]bool // columns SELECT * skips (merged by USING)
 }
 
 type colInfo struct {
@@ -195,8 +197,35 @@ func splitAnd(n *sql.Node) []*sql.Node {
 }
 
 func (b *builder) resolveFrom(sel *sql.Select) error {
-	for _, f := range sel.From {
-		r := &rel{alias: f.Alias, table: f.Table, ids: map[int]int{}, join: f.Join}
+	first := len(b.rels)
+	for fi, f := range sel.From {
+		r := &rel{alias: f.Alias, table: f.Table, ids: map[int]int{}, join: f.Join, hidden: sql.UsingHidden(f)}
+		if f.Sub == nil {
+			// a view expands into a derived table
+			m, _, err := b.res.Table(b.ctx, f.Table)
+			if err == nil && m.View != nil {
+				if b.sp.views > 32 {
+					return fmt.Errorf("view %s: too many levels of view expansion", f.Table)
+				}
+				q, err := sql.ParseSelect(m.View.SQL)
+				if err != nil {
+					return fmt.Errorf("view %s: %w", f.Table, err)
+				}
+				f.Sub = q
+				if len(f.Cols) == 0 {
+					f.Cols = m.View.Cols
+				}
+				if f.Alias == "" {
+					f.Alias = f.Table
+					if _, t, ok := strings.Cut(f.Table, "."); ok {
+						f.Alias = t
+					}
+				}
+				r.alias = f.Alias
+				b.sp.views++
+				defer func() { b.sp.views-- }()
+			}
+		}
 		if f.Sub != nil {
 			sb := newBuilder(b.ctx, b.res, b.opts, b.sp, nil)
 			root, err := sb.build(f.Sub)
@@ -234,6 +263,21 @@ func (b *builder) resolveFrom(sel *sql.Select) error {
 		}
 		b.rels = append(b.rels, r)
 		b.sp.rels = append(b.sp.rels, r)
+		if len(f.Using) > 0 && f.On == nil {
+			on, err := sql.UsingOn(sel.From, fi, func(j int) string { return b.rels[first+j].alias },
+				func(j int, c string) bool {
+					for _, col := range b.rels[first+j].cols {
+						if strings.EqualFold(col.Name, c) {
+							return true
+						}
+					}
+					return false
+				})
+			if err != nil {
+				return err
+			}
+			sel.From[fi].On = on // Using stays: it hides the merged columns
+		}
 	}
 	return nil
 }
@@ -256,6 +300,9 @@ func (b *builder) boolPred(n *sql.Node, where string) (*expr.Expr, error) {
 }
 
 func (b *builder) build(sel *sql.Select) (*Node, error) {
+	if sel.SetOp != nil {
+		return b.buildSetOp(sel)
+	}
 	if err := b.resolveFrom(sel); err != nil {
 		return nil, err
 	}
@@ -340,6 +387,9 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 				}
 				found = true
 				for _, c := range r.cols {
+					if r.hidden[strings.ToLower(c.Name)] {
+						continue
+					}
 					items = append(items, item{node: &sql.Node{Kind: sql.NCol, Table: r.alias, Name: c.Name}, name: c.Name})
 				}
 			}
@@ -418,7 +468,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 	// Correlation with the enclosing query (subquery builders only).
 	correlated := len(b.corrPreds) > 0
 	if correlated {
-		if sel.Limit >= 0 {
+		if sel.Limit >= 0 || sel.Offset > 0 {
 			return nil, corrErr("LIMIT")
 		}
 		if aggregate {
@@ -471,8 +521,9 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 	}
 	// ORDER BY: output alias/ordinal, else an expression (hidden column).
 	type orderRef struct {
-		pos  int // index into items, or -1-k for hidden column k
-		desc bool
+		pos        int // index into items, or -1-k for hidden column k
+		desc       bool
+		nullsFirst bool
 	}
 	var orders []orderRef
 	var hidden []*expr.Expr
@@ -480,7 +531,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		b.winOK = true
 		for _, o := range sel.OrderBy {
 			if i := aliasOf(o.Expr); i >= 0 {
-				orders = append(orders, orderRef{pos: i, desc: o.Desc})
+				orders = append(orders, orderRef{pos: i, desc: o.Desc, nullsFirst: o.NullsFirst()})
 				continue
 			}
 			e, err := b.bind(o.Expr, postMode)
@@ -500,7 +551,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 				pos = -1 - len(hidden)
 				hidden = append(hidden, e)
 			}
-			orders = append(orders, orderRef{pos: pos, desc: o.Desc})
+			orders = append(orders, orderRef{pos: pos, desc: o.Desc, nullsFirst: o.NullsFirst()})
 		}
 		b.winOK = false
 	}
@@ -659,19 +710,9 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 			p = visible + (-1 - p)
 		}
 		id := root.OutIDs[p]
-		sortKeys = append(sortKeys, SortKey{Expr: expr.Col(id, root.Out[p].Type, root.Out[p].Name), Desc: o.desc})
+		sortKeys = append(sortKeys, SortKey{Expr: expr.Col(id, root.Out[p].Type, root.Out[p].Name), Desc: o.desc, NullsFirst: o.nullsFirst})
 	}
-	switch {
-	case len(b.doms) > 0 && sel.Limit >= 0:
-		// LIMIT per outer row: number the rows of each domain value.
-		root = b.domainLimit(root, sortKeys, sel.Limit)
-	case len(b.doms) > 0:
-		// a subquery's row order is irrelevant
-	case len(orders) > 0:
-		root = &Node{Kind: KSort, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Keys: sortKeys, Limit: sel.Limit, EstRows: root.EstRows}
-	case sel.Limit >= 0:
-		root = &Node{Kind: KLimit, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Limit: sel.Limit, EstRows: min(root.EstRows, float64(sel.Limit))}
-	}
+	root = b.orderLimit(root, sortKeys, sel.Limit, sel.Offset)
 	if len(hidden) > 0 {
 		p := &Node{Kind: KProject, Inputs: []*Node{root}, EstRows: root.EstRows, Limit: -1}
 		for i := 0; i < visible; i++ {
@@ -682,6 +723,35 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		root = p
 	}
 	return root, nil
+}
+
+// orderLimit adds ORDER BY / LIMIT / OFFSET above root.
+func (b *builder) orderLimit(root *Node, sortKeys []SortKey, limit, offset int) *Node {
+	limited := limit >= 0 || offset > 0
+	top := limit
+	if limit >= 0 {
+		top = limit + offset
+	}
+	switch {
+	case len(b.doms) > 0 && limited:
+		// LIMIT per outer row: number the rows of each domain value.
+		return b.domainLimit(root, sortKeys, limit, offset)
+	case len(b.doms) > 0:
+		// a subquery's row order is irrelevant
+		return root
+	case len(sortKeys) > 0:
+		root = &Node{Kind: KSort, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Keys: sortKeys, Limit: top, EstRows: root.EstRows}
+		if offset == 0 {
+			return root
+		}
+	case !limited:
+		return root
+	}
+	est := root.EstRows
+	if limit >= 0 {
+		est = min(est, float64(limit))
+	}
+	return &Node{Kind: KLimit, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Limit: limit, Offset: offset, EstRows: est}
 }
 
 // splitCorrEq splits a correlated conjunct inner = outer.
@@ -770,6 +840,9 @@ func (b *builder) lookup(qual, name string, alloc bool) (int, error) {
 	for ri, r := range b.rels {
 		if r.domain || (qual != "" && r.alias != qual) {
 			continue
+		}
+		if qual == "" && r.hidden[strings.ToLower(name)] {
+			continue // merged USING column: resolved on the other side
 		}
 		for ci, c := range r.cols {
 			if strings.EqualFold(c.Name, name) {

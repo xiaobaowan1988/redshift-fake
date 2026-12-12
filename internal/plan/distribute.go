@@ -124,6 +124,20 @@ func (b *builder) distribute(n *Node) *Node {
 				n.Dist.Keys = append(n.Dist.Keys, found)
 			}
 		}
+	case KUnion:
+		n.Dist = Dist{Kind: DistAny}
+		anySingle := false
+		for _, in := range n.Inputs {
+			anySingle = anySingle || in.Dist.Kind == DistSingle
+		}
+		if anySingle {
+			for i, in := range n.Inputs {
+				if in.Dist.Kind != DistSingle {
+					n.Inputs[i] = b.exchange(in, ExGather, nil)
+				}
+			}
+			n.Dist = Dist{Kind: DistSingle}
+		}
 	case KJoin:
 		b.distributeJoin(n, N, single)
 	case KAgg:
@@ -145,7 +159,10 @@ func (b *builder) distribute(n *Node) *Node {
 			n.Dist = in.Dist
 			return n
 		}
-		local := &Node{Kind: KLimit, Inputs: []*Node{in}, Limit: n.Limit, Out: n.Out, OutIDs: n.OutIDs, EstRows: n.EstRows, Dist: in.Dist}
+		local := in
+		if n.Limit >= 0 {
+			local = &Node{Kind: KLimit, Inputs: []*Node{in}, Limit: n.Limit + n.Offset, Out: n.Out, OutIDs: n.OutIDs, EstRows: n.EstRows, Dist: in.Dist}
+		}
 		n.Inputs = []*Node{b.exchange(local, ExGather, nil)}
 		n.Dist = Dist{Kind: DistSingle}
 	}
@@ -428,7 +445,7 @@ func finalizeNode(n *Node) error {
 		n.WinPartition = remapAll(n.WinPartition, m, &err)
 		keys := make([]SortKey, len(n.Keys))
 		for i, k := range n.Keys {
-			keys[i] = SortKey{Expr: remap(k.Expr, m, &err), Desc: k.Desc}
+			keys[i] = SortKey{Expr: remap(k.Expr, m, &err), Desc: k.Desc, NullsFirst: k.NullsFirst}
 		}
 		n.Keys = keys
 		fs := make([]WinCall, len(n.WinFuncs))
@@ -454,7 +471,7 @@ func finalizeNode(n *Node) error {
 		m := posMap(n.Inputs[0].OutIDs)
 		keys := make([]SortKey, len(n.Keys))
 		for i, k := range n.Keys {
-			keys[i] = SortKey{Expr: remap(k.Expr, m, &err), Desc: k.Desc}
+			keys[i] = SortKey{Expr: remap(k.Expr, m, &err), Desc: k.Desc, NullsFirst: k.NullsFirst}
 		}
 		n.Keys = keys
 	case KExchange:

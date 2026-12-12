@@ -83,6 +83,47 @@ type External struct {
 }
 
 // MVDef describes a materialized view.
+// ViewDef is a (non-materialized) view: its query, expanded at plan time.
+type ViewDef struct {
+	SQL  string   `json:"sql"`
+	Cols []string `json:"cols,omitempty"` // column aliases
+}
+
+// Constraints holds a table's declared constraints.
+type Constraints struct {
+	NotNull     []string          `json:"not_null,omitempty"`
+	PrimaryKey  []string          `json:"primary_key,omitempty"`
+	Unique      [][]string        `json:"unique,omitempty"`
+	ForeignKeys []ForeignKey      `json:"foreign_keys,omitempty"`
+	Defaults    map[string]string `json:"defaults,omitempty"` // column -> SQL expression
+	Identity    []string          `json:"identity,omitempty"`
+}
+
+type ForeignKey struct {
+	Cols     []string `json:"cols"`
+	RefTable string   `json:"ref_table"`
+	RefCols  []string `json:"ref_cols,omitempty"`
+}
+
+// IsNotNull reports whether column c is declared NOT NULL (primary key
+// columns are implicitly NOT NULL).
+func (c *Constraints) IsNotNull(col string) bool {
+	if c == nil {
+		return false
+	}
+	for _, n := range c.NotNull {
+		if n == col {
+			return true
+		}
+	}
+	for _, n := range c.PrimaryKey {
+		if n == col {
+			return true
+		}
+	}
+	return false
+}
+
 type MVDef struct {
 	SQL string `json:"sql"`
 	// Bases records the manifest key of each base table at refresh time;
@@ -117,8 +158,13 @@ type Manifest struct {
 	Files     []DataFile   `json:"files"`
 	External  *External    `json:"external,omitempty"`
 	MV        *MVDef       `json:"mv,omitempty"`
-	Stats     *TableStats  `json:"stats,omitempty"`
-	Seq       int64        `json:"seq"`
+	View      *ViewDef     `json:"view,omitempty"`
+	// Constraints are recorded for the optimizer and the catalog views;
+	// like Redshift, only NOT NULL is enforced.
+	Constraints *Constraints `json:"constraints,omitempty"`
+	Temp        bool         `json:"temp,omitempty"`
+	Stats       *TableStats  `json:"stats,omitempty"`
+	Seq         int64        `json:"seq"`
 	// ReadOnly is set on manifests resolved through a datashare.
 	ReadOnly bool `json:"-"`
 }

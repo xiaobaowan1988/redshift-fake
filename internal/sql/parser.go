@@ -249,56 +249,6 @@ func (p *parser) qualifiedName() (string, error) {
 	return n, nil
 }
 
-// Parse parses one statement.
-func Parse(src string) (Stmt, error) {
-	stmts, err := ParseMulti(src)
-	if err != nil {
-		return nil, err
-	}
-	if len(stmts) != 1 {
-		return nil, fmt.Errorf("expected one statement, got %d", len(stmts))
-	}
-	return stmts[0], nil
-}
-
-// ParseMulti parses a ';'-separated script.
-func ParseMulti(src string) ([]Stmt, error) {
-	toks, err := lex(src)
-	if err != nil {
-		return nil, err
-	}
-	p := &parser{src: src, toks: toks}
-	var out []Stmt
-	for {
-		for p.acceptSym(";") {
-		}
-		if p.peek().kind == tEOF {
-			return out, nil
-		}
-		s, err := p.statement()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-		if !p.acceptSym(";") && p.peek().kind != tEOF {
-			return nil, p.errf("unexpected trailing input")
-		}
-	}
-}
-
-// ParseSelect parses a single SELECT.
-func ParseSelect(src string) (*Select, error) {
-	s, err := Parse(src)
-	if err != nil {
-		return nil, err
-	}
-	sel, ok := s.(*Select)
-	if !ok {
-		return nil, fmt.Errorf("not a SELECT statement")
-	}
-	return sel, nil
-}
-
 func (p *parser) statement() (Stmt, error) {
 	switch {
 	case p.isSelectStart():
@@ -318,6 +268,8 @@ func (p *parser) statement() (Stmt, error) {
 		return p.insert()
 	case p.acceptKw("copy"):
 		return p.copyStmt()
+	case p.acceptKw("unload"):
+		return p.unloadStmt()
 	case p.acceptKw("delete"):
 		if err := p.expectKw("from"); err != nil {
 			return nil, err
@@ -744,6 +696,64 @@ func (p *parser) insert() (Stmt, error) {
 		}
 	}
 	return ins, nil
+}
+
+// unloadStmt parses UNLOAD ('query') TO 'path' [options]. Options other
+// than FORMAT, HEADER and DELIMITER (IAM_ROLE, ALLOWOVERWRITE, PARALLEL,
+// ...) are accepted and ignored.
+func (p *parser) unloadStmt() (Stmt, error) {
+	if err := p.expectSym("("); err != nil {
+		return nil, err
+	}
+	q := p.next()
+	if q.kind != tString {
+		return nil, p.errf("expected query string")
+	}
+	if err := p.expectSym(")"); err != nil {
+		return nil, err
+	}
+	if err := p.expectKw("to"); err != nil {
+		return nil, err
+	}
+	path := p.next()
+	if path.kind != tString {
+		return nil, p.errf("expected path string")
+	}
+	sel, err := ParseSelect(q.text)
+	if err != nil {
+		return nil, fmt.Errorf("UNLOAD query: %w", err)
+	}
+	u := &Unload{Query: sel, Path: path.text, Format: "csv", Delimiter: "|"}
+	for p.peek().kind != tEOF && !p.isSym(";") {
+		switch {
+		case p.acceptKw("format"):
+			p.acceptKw("as")
+			u.Format = strings.ToLower(p.next().text)
+			if u.Format == "csv" {
+				u.Delimiter = ","
+			}
+		case p.acceptKw("csv"):
+			u.Format, u.Delimiter = "csv", ","
+		case p.acceptKw("parquet"):
+			u.Format = "parquet"
+		case p.acceptKw("header"):
+			u.Header = true
+		case p.acceptKw("delimiter"):
+			p.acceptKw("as")
+			u.Delimiter = p.next().text
+		case p.acceptKw("parallel"):
+			p.next()
+		default:
+			t := p.next() // IAM_ROLE 'x', CREDENTIALS 'x', ALLOWOVERWRITE, ...
+			if t.kind == tIdent && p.peek().kind == tString {
+				p.next()
+			}
+		}
+	}
+	if u.Format != "csv" && u.Format != "parquet" {
+		return nil, fmt.Errorf("UNLOAD: unsupported format %s", u.Format)
+	}
+	return u, nil
 }
 
 func (p *parser) copyStmt() (Stmt, error) {

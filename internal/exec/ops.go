@@ -3,7 +3,7 @@ package exec
 import (
 	"errors"
 	"io"
-	"sync/atomic"
+	"sync"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
 	"github.com/xiaobaowan1988/redshift-fake/internal/plan"
@@ -59,16 +59,21 @@ func (p *projectOp) Close() error { return p.next.Close() }
 
 // ---- Limit ----
 
-type limitState struct{ remaining atomic.Int64 }
+// limitState is shared by a LIMIT's per-thread operators: first skip rows
+// (OFFSET), then pass at most remaining rows (-1 = no limit).
+type limitState struct {
+	mu        sync.Mutex
+	skip      int64
+	remaining int64
+}
 
 type limitOp struct {
 	st   *limitState
 	next Op
 }
 
-func limitFactory(n int) opFactory {
-	st := &limitState{}
-	st.remaining.Store(int64(n))
+func limitFactory(n, offset int) opFactory {
+	st := &limitState{skip: int64(offset), remaining: int64(n)}
 	return func(next Op) Op { return &limitOp{st: st, next: next} }
 }
 
@@ -77,27 +82,32 @@ func (l *limitOp) Push(b *vector.Batch) error {
 	if c == 0 {
 		return nil
 	}
-	after := l.st.remaining.Add(-c)
-	take := c
-	if after < 0 {
-		take = c + after
+	st := l.st
+	st.mu.Lock()
+	skip := min(st.skip, c)
+	st.skip -= skip
+	take := c - skip
+	if st.remaining >= 0 {
+		take = min(take, st.remaining)
+		st.remaining -= take
 	}
-	if take <= 0 {
-		return errStop
-	}
-	if take < c {
-		cut := *b
-		sel := make([]int32, take)
-		for k := range sel {
-			sel[k] = int32(b.Row(k))
+	done := st.remaining == 0
+	st.mu.Unlock()
+	if take > 0 {
+		if take < c {
+			cut := *b
+			sel := make([]int32, take)
+			for k := range sel {
+				sel[k] = int32(b.Row(int(skip) + k))
+			}
+			cut.Sel = sel
+			b = &cut
 		}
-		cut.Sel = sel
-		b = &cut
+		if err := l.next.Push(b); err != nil {
+			return err
+		}
 	}
-	if err := l.next.Push(b); err != nil {
-		return err
-	}
-	if after <= 0 {
+	if done {
 		return errStop
 	}
 	return nil

@@ -21,7 +21,7 @@ const (
 	NIn       // Args[0] IN Args[1:]
 	NLike     // Args[0] LIKE Args[1]
 	NCast     // Args[0] AS TypeName
-	NParam    // unused placeholder
+	NParam    // $n placeholder: Val.I = n
 	NSubquery // scalar subquery: Sub
 	NExists   // EXISTS (Sub)
 )
@@ -106,6 +106,10 @@ type Node struct {
 	TypeName   string
 	Sub        *Select // NSubquery, NExists, NIn over a subquery
 	Over       *Window // window function call
+	// Order is an aggregate's ORDER BY (LISTAGG(...) WITHIN GROUP (ORDER
+	// BY ...), or inside the call).
+	Order       []OrderItem
+	WithinGroup bool
 }
 
 // String renders the node back to SQL (used for naming and matching).
@@ -121,6 +125,8 @@ func (n *Node) String() string {
 		return n.Name
 	case NLit:
 		return n.Val.SQL()
+	case NParam:
+		return fmt.Sprintf("$%d", n.Val.I)
 	case NBin:
 		return fmt.Sprintf("(%s %s %s)", n.Args[0], n.Op, n.Args[1])
 	case NUnary:
@@ -284,11 +290,33 @@ type FromItem struct {
 	Join  string  // "", inner, left, right, full, cross ("" = first item or comma)
 	Sub   *Select // derived table or CTE reference
 	Cols  []string
+	Using []string // JOIN ... USING (cols)
 }
 
 type OrderItem struct {
 	Expr *Node
 	Desc bool
+	// Nulls is "first", "last" or "" (default: last for ASC, first for
+	// DESC, as in Redshift and PostgreSQL).
+	Nulls string
+}
+
+// NullsFirst reports where NULLs sort for this item.
+func (o OrderItem) NullsFirst() bool {
+	switch o.Nulls {
+	case "first":
+		return true
+	case "last":
+		return false
+	}
+	return o.Desc
+}
+
+// SetOp is a UNION / INTERSECT / EXCEPT of two queries.
+type SetOp struct {
+	Op          string // union, intersect, except
+	All         bool
+	Left, Right *Select
 }
 
 type Select struct {
@@ -300,7 +328,12 @@ type Select struct {
 	Having   *Node
 	OrderBy  []OrderItem
 	Limit    int // -1 = none
-	Text     string
+	Offset   int
+	// SetOp, when set, makes this query a set operation: Items, From,
+	// Where, GroupBy and Having are empty; OrderBy / Limit / Offset apply
+	// to the combined result.
+	SetOp *SetOp
+	Text  string
 }
 
 type ColDef struct {
@@ -314,9 +347,46 @@ type CreateTable struct {
 	DistStyle   string // EVEN, KEY, ALL
 	DistKey     string
 	SortKey     []string
+	Interleaved bool
 	IfNotExists bool
+	Temp        bool
 	As          *Select // CREATE TABLE ... AS SELECT
+	// Constraints are recorded for the optimizer and the catalog views;
+	// like Redshift, only NOT NULL is enforced.
+	NotNull     []string
+	PrimaryKey  []string
+	Unique      [][]string
+	ForeignKeys []ForeignKey
+	Identity    []string
+	Defaults    map[string]*Node
 }
+
+type ForeignKey struct {
+	Cols     []string
+	RefTable string
+	RefCols  []string
+}
+
+// CreateView is CREATE [OR REPLACE] VIEW name [(cols)] AS query.
+type CreateView struct {
+	Name    string
+	Cols    []string
+	Query   *Select
+	Replace bool
+}
+
+// Unload is UNLOAD ('query') TO 'path' [options].
+type Unload struct {
+	Query     *Select
+	Path      string
+	Format    string // csv, parquet
+	Header    bool
+	Delimiter string
+}
+
+// Noop is a statement accepted for compatibility that does nothing
+// (e.g. SET TRANSACTION ..., DISCARD ALL).
+type Noop struct{ What string }
 
 type CreateExternalTable struct {
 	Name     string
@@ -334,7 +404,7 @@ type CreateMaterializedView struct {
 type RefreshMaterializedView struct{ Name string }
 
 type Drop struct {
-	What     string // table, view
+	What     string // table, view (materialized), plainview
 	Name     string
 	IfExists bool
 }
@@ -426,3 +496,49 @@ func (*Set) stmt()                     {}
 func (*CreateDatashare) stmt()         {}
 func (*AlterDatashare) stmt()          {}
 func (*CreateDatabaseFromShare) stmt() {}
+func (*CreateView) stmt()              {}
+func (*Unload) stmt()                  {}
+func (*Noop) stmt()                    {}
+
+// UsingOn turns FROM item i's JOIN ... USING (cols) into its ON condition:
+// each column is matched with the one earlier FROM item that has it.
+// alias(j) names item j; has(j, c) reports whether item j has column c.
+func UsingOn(from []FromItem, i int, alias func(j int) string, has func(j int, c string) bool) (*Node, error) {
+	f := from[i]
+	on := f.On
+	for k := len(f.Using) - 1; k >= 0; k-- {
+		c := f.Using[k]
+		left := -1
+		for j := 0; j < i; j++ {
+			if has(j, c) {
+				if left >= 0 {
+					return nil, fmt.Errorf("common column name %q appears more than once in left table", c)
+				}
+				left = j
+			}
+		}
+		if left < 0 || !has(i, c) {
+			return nil, fmt.Errorf("column %q specified in USING clause does not exist in both tables", c)
+		}
+		eq := &Node{Kind: NBin, Op: "=", Args: []*Node{{Kind: NCol, Table: alias(left), Name: c}, {Kind: NCol, Table: alias(i), Name: c}}}
+		if on == nil {
+			on = eq
+		} else {
+			on = &Node{Kind: NBin, Op: "AND", Args: []*Node{eq, on}}
+		}
+	}
+	return on, nil
+}
+
+// UsingHidden returns the columns of FROM item i that SELECT * leaves out
+// because a USING join merged them with the left side's.
+func UsingHidden(f FromItem) map[string]bool {
+	if len(f.Using) == 0 || f.Join == "full" {
+		return nil
+	}
+	m := map[string]bool{}
+	for _, c := range f.Using {
+		m[strings.ToLower(c)] = true
+	}
+	return m
+}

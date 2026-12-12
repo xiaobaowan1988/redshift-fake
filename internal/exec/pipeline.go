@@ -184,7 +184,7 @@ func compile(env *Env, n *plan.Node) (*pipeBuilder, error) {
 		if err != nil {
 			return nil, err
 		}
-		pb.ops = append(pb.ops, limitFactory(n.Limit))
+		pb.ops = append(pb.ops, limitFactory(n.Limit, n.Offset))
 		return pb, nil
 	case plan.KJoin:
 		build, err := compile(env, n.Inputs[1])
@@ -225,6 +225,18 @@ func compile(env *Env, n *plan.Node) (*pipeBuilder, error) {
 		w := newWindowBreaker(env, n)
 		wp := &pipeline{src: in.src, ops: in.ops, sink: w, ordered: in.ordered, deps: in.deps}
 		return &pipeBuilder{src: w, deps: []*pipeline{wp}}, nil
+	case plan.KUnion:
+		// Every input pipeline feeds one buffer the union then reads.
+		buf := &unionBuffer{}
+		var deps []*pipeline
+		for _, in := range n.Inputs {
+			pb, err := compile(env, in)
+			if err != nil {
+				return nil, err
+			}
+			deps = append(deps, &pipeline{src: pb.src, ops: pb.ops, sink: buf, ordered: pb.ordered, deps: pb.deps})
+		}
+		return &pipeBuilder{src: buf, deps: deps}, nil
 	case plan.KSort:
 		in, err := compile(env, n.Inputs[0])
 		if err != nil {
@@ -258,6 +270,22 @@ func (m *materialized) morsels(env *Env) ([]morsel, error) {
 	}
 	return ms, nil
 }
+
+// unionBuffer collects the rows of every input of a UnionAll.
+type unionBuffer struct{ materialized }
+
+type unionLocal struct{ u *unionBuffer }
+
+func (l unionLocal) Push(b *vector.Batch) error {
+	if b.Count() > 0 {
+		l.u.add(b.Compact())
+	}
+	return nil
+}
+func (l unionLocal) Close() error { return nil }
+
+func (u *unionBuffer) local() Op             { return unionLocal{u} }
+func (u *unionBuffer) finish(env *Env) error { return nil }
 
 // ---- result collection ----
 

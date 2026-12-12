@@ -354,7 +354,7 @@ func matchMV(q, mv *sql.Select, name string, m *catalog.Manifest) *sql.Select {
 		if r == nil {
 			return nil
 		}
-		out.OrderBy = append(out.OrderBy, sql.OrderItem{Expr: r, Desc: o.Desc})
+		out.OrderBy = append(out.OrderBy, sql.OrderItem{Expr: r, Desc: o.Desc, Nulls: o.Nulls})
 	}
 	out.Text = fmt.Sprintf("/* rewritten from %s */ %s", name, q.Text)
 	return out

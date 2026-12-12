@@ -48,6 +48,11 @@ func manifestFromDDL(st *sql.CreateTable, cols []types.Column) (*catalog.Manifes
 			return nil, fmt.Errorf("SORTKEY column %q does not exist", k)
 		}
 	}
+	c, err := constraintsFromDDL(st, cols)
+	if err != nil {
+		return nil, err
+	}
+	m.Constraints, m.Temp = c, st.Temp
 	return m, nil
 }
 
@@ -157,13 +162,20 @@ func (s *Session) drop(ctx context.Context, st *sql.Drop) (*types.Result, error)
 			return nil, err
 		}
 		isMV := t.m.MV != nil
+		isView := t.m.View != nil
 		if st.What == "view" && !isMV {
 			return nil, fmt.Errorf("%s is not a materialized view", st.Name)
 		}
-		if st.What == "table" && isMV {
-			return nil, fmt.Errorf("%s is a materialized view; use DROP MATERIALIZED VIEW", st.Name)
+		if st.What == "plainview" && !isView {
+			return nil, fmt.Errorf("%s is not a view", st.Name)
+		}
+		if st.What == "table" && (isMV || isView) {
+			return nil, fmt.Errorf("%s is a view; use DROP VIEW or DROP MATERIALIZED VIEW", st.Name)
 		}
 		tx.drop(t)
+		if isView {
+			return msg("DROP VIEW"), nil
+		}
 		if isMV {
 			return msg("DROP MATERIALIZED VIEW"), nil
 		}

@@ -40,6 +40,7 @@ type Engine struct {
 	Config  Config
 	WLM     *WLM
 	Codegen exec.CodegenRunner
+	ident   identities
 
 	cache   *resultCache
 	queryID atomic.Int64
@@ -137,13 +138,28 @@ type Session struct {
 	Settings Settings
 	tx       *txState
 	Last     *QueryInfo
+	// Params holds run-time parameters set with SET that the engine does
+	// not interpret (search_path, datestyle, application_name, ...).
+	Params map[string]string
 	// OnResult, if set, is called after each statement of a script.
 	OnResult func(r *types.Result, elapsed time.Duration)
 }
 
 // NewSession opens a session with default settings.
 func (e *Engine) NewSession() *Session {
-	return &Session{e: e, Settings: Settings{JoinReorder: true, Codegen: e.Codegen != nil, ResultCache: true, MVRewrite: true}}
+	return &Session{e: e, Settings: Settings{JoinReorder: true, Codegen: e.Codegen != nil, ResultCache: true, MVRewrite: true},
+		Params: defaultParams()}
+}
+
+// defaultParams are the run-time parameters a fresh session reports.
+func defaultParams() map[string]string {
+	return map[string]string{
+		"server_version": "8.0.2", "server_encoding": "UTF8", "client_encoding": "UTF8",
+		"datestyle": "ISO, MDY", "timezone": "UTC", "search_path": "$user, public",
+		"standard_conforming_strings": "on", "integer_datetimes": "on", "intervalstyle": "postgres",
+		"is_superuser": "on", "application_name": "", "extra_float_digits": "0",
+		"max_identifier_length": "127", "statement_timeout": "0",
+	}
 }
 
 // Execute runs a script of one or more statements.
@@ -232,6 +248,12 @@ func (s *Session) exec(ctx context.Context, st sql.Stmt) (*types.Result, error) 
 		return s.show(ctx, st.What)
 	case *sql.Set:
 		return s.set(st)
+	case *sql.Noop:
+		return msg("%s", st.What), nil
+	case *sql.CreateView:
+		return s.createView(ctx, st)
+	case *sql.Unload:
+		return s.unload(ctx, st)
 	case *sql.CreateDatashare:
 		if err := s.e.Cat.CreateDatashare(ctx, st.Name); err != nil {
 			return nil, err
@@ -295,7 +317,17 @@ func (s *Session) set(st *sql.Set) (*types.Result, error) {
 	case "threads":
 		s.Settings.Threads, err = strconv.Atoi(st.Value)
 	default:
-		return nil, fmt.Errorf("unknown setting %q", st.Name)
+		// Parameters the engine does not interpret are kept for SHOW and
+		// current_setting(), so drivers and tools can set them freely.
+		if st.Value == "default" {
+			if v, ok := defaultParams()[st.Name]; ok {
+				s.Params[st.Name] = v
+			} else {
+				delete(s.Params, st.Name)
+			}
+		} else {
+			s.Params[st.Name] = st.Value
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -551,6 +583,8 @@ func (s *Session) show(ctx context.Context, what string) (*types.Result, error) 
 				kind = "external " + m.External.Format
 			case m.MV != nil:
 				kind = "materialized view"
+			case m.View != nil:
+				kind = "view"
 			}
 			var del int64
 			for _, f := range m.Files {
@@ -600,7 +634,22 @@ func (s *Session) show(ctx context.Context, what string) (*types.Result, error) 
 		add("query_memory", st.MemBudget)
 		return r, nil
 	}
-	return nil, fmt.Errorf("unknown SHOW %s (try tables, queues, queries, workers, settings)", what)
+	if what == "all" {
+		r := &types.Result{Columns: []types.Column{{Name: "name", Type: types.String}, {Name: "setting", Type: types.String}}}
+		names := make([]string, 0, len(s.Params))
+		for k := range s.Params {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			r.Rows = append(r.Rows, []types.Value{types.StringValue(k), types.StringValue(s.Params[k])})
+		}
+		return r, nil
+	}
+	if v, ok := s.Params[what]; ok {
+		return &types.Result{Columns: []types.Column{{Name: what, Type: types.String}}, Rows: [][]types.Value{{types.StringValue(v)}}}, nil
+	}
+	return nil, fmt.Errorf("unrecognized configuration parameter %q (try tables, queues, queries, workers, settings, all)", what)
 }
 
 // ---- result cache ----
@@ -649,6 +698,9 @@ func cacheKey(ctx context.Context, res *txView, sel *sql.Select) (string, error)
 		}
 		if m.External != nil {
 			return "", errors.New("external tables are not cached")
+		}
+		if m.View != nil {
+			return "", errors.New("queries over views are not cached")
 		}
 		parts = append(parts, f.Table+"@"+key)
 	}

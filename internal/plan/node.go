@@ -24,6 +24,7 @@ const (
 	KAgg      Kind = "HashAgg"
 	KSort     Kind = "Sort"
 	KLimit    Kind = "Limit"
+	KUnion    Kind = "UnionAll"
 	KWindow   Kind = "Window"
 	KExchange Kind = "Exchange" // only before fragmenting
 	KRecv     Kind = "ExchangeSource"
@@ -122,8 +123,24 @@ func (a AggCall) String() string {
 
 // SortKey is one ORDER BY key.
 type SortKey struct {
-	Expr *expr.Expr `json:"expr"`
-	Desc bool       `json:"desc,omitempty"`
+	Expr       *expr.Expr `json:"expr"`
+	Desc       bool       `json:"desc,omitempty"`
+	NullsFirst bool       `json:"nulls_first,omitempty"`
+}
+
+func (k SortKey) String() string {
+	s := k.Expr.String()
+	if k.Desc {
+		s += " DESC"
+	}
+	if k.NullsFirst != k.Desc {
+		if k.NullsFirst {
+			s += " NULLS FIRST"
+		} else {
+			s += " NULLS LAST"
+		}
+	}
+	return s
 }
 
 // DistKind describes how a node's output is spread over workers.
@@ -188,8 +205,9 @@ type Node struct {
 	WinFuncs     []WinCall    `json:"win_funcs,omitempty"`
 
 	// Sort (Limit >= 0 makes it a top-N) / Limit
-	Keys  []SortKey `json:"keys,omitempty"`
-	Limit int       `json:"limit"`
+	Keys   []SortKey `json:"keys,omitempty"`
+	Limit  int       `json:"limit"`
+	Offset int       `json:"offset,omitempty"` // Limit: rows skipped first
 
 	// Exchange / Recv
 	ExKind  ExchangeKind `json:"ex_kind,omitempty"`
@@ -301,26 +319,29 @@ func (n *Node) explain(sb *strings.Builder, depth int) {
 		}
 		keys := make([]string, len(n.Keys))
 		for i, k := range n.Keys {
-			keys[i] = k.Expr.String()
-			if k.Desc {
-				keys[i] += " DESC"
-			}
+			keys[i] = k.String()
 		}
 		fmt.Fprintf(sb, "Window partition=[%s] order=[%s] funcs=[%s]", exprList(n.WinPartition), strings.Join(keys, ", "), strings.Join(fs, ", "))
 	case KSort:
 		keys := make([]string, len(n.Keys))
 		for i, k := range n.Keys {
-			keys[i] = k.Expr.String()
-			if k.Desc {
-				keys[i] += " DESC"
-			}
+			keys[i] = k.String()
 		}
 		fmt.Fprintf(sb, "Sort [%s]", strings.Join(keys, ", "))
 		if n.Limit >= 0 {
 			fmt.Fprintf(sb, " top=%d", n.Limit)
 		}
 	case KLimit:
-		fmt.Fprintf(sb, "Limit %d", n.Limit)
+		if n.Limit >= 0 {
+			fmt.Fprintf(sb, "Limit %d", n.Limit)
+		} else {
+			sb.WriteString("Limit ALL")
+		}
+		if n.Offset > 0 {
+			fmt.Fprintf(sb, " offset=%d", n.Offset)
+		}
+	case KUnion:
+		sb.WriteString("UnionAll")
 	case KExchange:
 		fmt.Fprintf(sb, "Exchange %s", n.ExKind)
 		if len(n.ExKeys) > 0 {

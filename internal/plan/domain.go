@@ -122,7 +122,7 @@ func (b *builder) placeDomain(on [][]*expr.Expr) ([][]*expr.Expr, error) {
 
 // domainLimit applies LIMIT n per domain value: row_number() over the
 // domain columns (ordered by the ORDER BY keys) <= n.
-func (b *builder) domainLimit(root *Node, keys []SortKey, limit int) *Node {
+func (b *builder) domainLimit(root *Node, keys []SortKey, limit, offset int) *Node {
 	w := &Node{Kind: KWindow, Inputs: []*Node{root}, Keys: keys, Limit: -1, EstRows: root.EstRows}
 	for _, d := range b.doms {
 		p := -1
@@ -138,7 +138,11 @@ func (b *builder) domainLimit(root *Node, keys []SortKey, limit int) *Node {
 	w.WinFuncs = []WinCall{call}
 	w.Out = append(append([]types.Column{}, root.Out...), types.Column{Name: "_rn", Type: types.Int64})
 	w.OutIDs = append(append([]int{}, root.OutIDs...), rn)
-	pred, _ := expr.NewBin(expr.Le, b.col(rn), expr.Const(types.IntValue(int64(limit))))
+	pred, _ := expr.NewBin(expr.Gt, b.col(rn), expr.Const(types.IntValue(int64(offset))))
+	if limit >= 0 {
+		le, _ := expr.NewBin(expr.Le, b.col(rn), expr.Const(types.IntValue(int64(limit+offset))))
+		pred = expr.AndAll([]*expr.Expr{pred, le})
+	}
 	f := &Node{Kind: KFilter, Inputs: []*Node{w}, Pred: pred, Out: w.Out, OutIDs: w.OutIDs, EstRows: root.EstRows, Limit: -1}
 	p := &Node{Kind: KProject, Inputs: []*Node{f}, Out: root.Out, OutIDs: root.OutIDs, EstRows: root.EstRows, Limit: -1}
 	for i, id := range root.OutIDs {

@@ -225,6 +225,26 @@ func Compare(a, b Value) int {
 	return CmpInt(a.I, b.I)
 }
 
+// OrderCompare orders a against b for ORDER BY: desc reverses the value
+// order; nullsFirst puts NULLs before every value (otherwise after).
+func OrderCompare(a, b Value, desc, nullsFirst bool) int {
+	if a.Null || b.Null {
+		switch {
+		case a.Null && b.Null:
+			return 0
+		case a.Null == nullsFirst:
+			return -1
+		default:
+			return 1
+		}
+	}
+	c := Compare(a, b)
+	if desc {
+		return -c
+	}
+	return c
+}
+
 func CmpInt(a, b int64) int {
 	switch {
 	case a < b:
