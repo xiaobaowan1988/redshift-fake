@@ -29,6 +29,7 @@ type evaluator struct {
 	tables  map[string]*Table
 	derived map[*sql.Select]*Table
 	memo    map[string]*types.Result
+	keep    []*sql.Select // memo keys use addresses: keep them from being reused
 }
 
 // resolver maps an outer column reference to its value.
@@ -220,6 +221,7 @@ func (ev *evaluator) runSub(orig, closed *sql.Select, used []types.Value) (*type
 	if err != nil {
 		return nil, err
 	}
+	ev.keep = append(ev.keep, orig)
 	ev.memo[key] = r
 	return r, nil
 }
@@ -708,9 +710,10 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 		for i := range inSel.Items {
 			if inSel.Items[i].Expr != nil {
 				inSel.Items[i].Expr, _ = inline(inSel.Items[i].Expr)
+				inSel.Items[i].Expr = stripSubs(inSel.Items[i].Expr)
 			}
 		}
-		inSel.Having = having
+		inSel.Having = stripSubs(having)
 		var err error
 		ctxRows, ctxSchema, rewrite, err = aggregateRows(ctx, &inSel, rows, m, qualify, bindOn)
 		if err != nil {
@@ -724,14 +727,46 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 		}
 		return bindOn(ctxSchema, q)
 	}
-	if aggregate && having != nil {
-		h, err := bindCtx(having)
+	// evalAgg evaluates an expression with correlated subqueries for an
+	// aggregated row: outer references resolve to grouped columns.
+	evalAgg := func(n *sql.Node, row []types.Value) (types.Value, error) {
+		evalX := func(x *sql.Node) (types.Value, error) {
+			e, err := bindCtx(x)
+			if err != nil {
+				return types.Value{}, err
+			}
+			return e.Eval(row), nil
+		}
+		res := func(qual, name string) (types.Value, bool) {
+			v, err := evalX(&sql.Node{Kind: sql.NCol, Table: qual, Name: name})
+			return v, err == nil
+		}
+		s, err := ev.substRow(n, res, evalX)
 		if err != nil {
-			return nil, err
+			return types.Value{}, err
+		}
+		return evalX(s)
+	}
+	if aggregate && having != nil {
+		var h *expr.Expr
+		if !having.HasSubquery() {
+			var err error
+			if h, err = bindCtx(having); err != nil {
+				return nil, err
+			}
 		}
 		kept := ctxRows[:0:0]
 		for _, r := range ctxRows {
-			if h.Eval(r).True() {
+			var v types.Value
+			if h != nil {
+				v = h.Eval(r)
+			} else {
+				var err error
+				if v, err = evalAgg(having, r); err != nil {
+					return nil, err
+				}
+			}
+			if v.True() {
 				kept = append(kept, r)
 			}
 		}
@@ -805,9 +840,6 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 	perRow := make([]bool, len(items))
 	for i, it := range items {
 		if it.node.HasSubquery() {
-			if aggregate {
-				return nil, fmt.Errorf("correlated subqueries in an aggregate select list are not supported")
-			}
 			perRow[i] = true
 			outExprs = append(outExprs, nil)
 			res.Columns = append(res.Columns, types.Column{Name: it.name})
@@ -829,7 +861,11 @@ func (ev *evaluator) eval(sel *sql.Select) (*types.Result, error) {
 		vals := make([]types.Value, len(outExprs))
 		for i, e := range outExprs {
 			if perRow[i] {
-				v, err := evalRow(items[i].node, r)
+				eval := evalRow
+				if aggregate {
+					eval = evalAgg
+				}
+				v, err := eval(items[i].node, r)
 				if err != nil {
 					return nil, err
 				}
@@ -1243,4 +1279,24 @@ func windowValue(w *sql.Node, t types.Type, args, order []*expr.Expr, rows [][]t
 		return best
 	}
 	return types.NullValue(t)
+}
+
+// stripSubs replaces subqueries by placeholders (keeping the operands of
+// x IN (...)), so aggregates outside them can be found and bound.
+func stripSubs(n *sql.Node) *sql.Node {
+	if n == nil || !n.HasSubquery() {
+		return n
+	}
+	if n.Sub != nil {
+		if len(n.Args) == 0 {
+			return &sql.Node{Kind: sql.NLit, Val: types.NullValue(types.Unknown)}
+		}
+		return &sql.Node{Kind: sql.NFunc, Name: "coalesce", Args: []*sql.Node{stripSubs(n.Args[0])}}
+	}
+	c := *n
+	c.Args = make([]*sql.Node, len(n.Args))
+	for i, a := range n.Args {
+		c.Args[i] = stripSubs(a)
+	}
+	return &c
 }

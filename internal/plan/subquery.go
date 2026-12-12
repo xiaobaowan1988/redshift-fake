@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/expr"
@@ -20,24 +21,39 @@ type apply struct {
 	markCond  *expr.Expr
 	nullAware bool
 	markID    int
+	dom       *Node // the subquery's correlation domain, computed from the plan it joins
 }
 
 // subResult is a planned subquery and its correlation with this query.
 type subResult struct {
-	root      *Node
-	items     []int
-	eqOuter   []*expr.Expr // equality correlation: outer side ...
-	eqInner   []*expr.Expr // ... = column of root
-	others    []*expr.Expr // other correlated conjuncts (root + outer columns)
-	aggregate bool
-	present   int
-	emptyItem *expr.Expr
+	root        *Node
+	items       []int
+	eqOuter     []*expr.Expr // equality correlation: outer side ...
+	eqInner     []*expr.Expr // ... = column of root
+	others      []*expr.Expr // other correlated conjuncts (root + outer columns)
+	aggregate   bool
+	present     int
+	emptyItem   *expr.Expr
+	emptyHaving *expr.Expr
+	dom         *Node
 }
 
 func (s *subResult) correlated() bool { return len(s.eqOuter) > 0 || len(s.others) > 0 }
 
-// planSub builds a subquery with this builder as its outer query.
-func (b *builder) planSub(sel *sql.Select, exists bool) (*subResult, error) {
+// planSub builds a subquery with this builder as its outer query: first
+// with the simple decorrelation (correlated WHERE conjuncts become join
+// conditions), and when the subquery's shape needs more, in domain mode.
+// With post set the subquery is joined above this query's aggregation.
+func (b *builder) planSub(sel *sql.Select, exists bool, post *postAgg) (*subResult, error) {
+	r, err := b.planSubMode(sel, exists, post, false)
+	var ce *corrError
+	if errors.As(err, &ce) {
+		r, err = b.planSubMode(sel, exists, post, true)
+	}
+	return r, err
+}
+
+func (b *builder) planSubMode(sel *sql.Select, exists bool, post *postAgg, domain bool) (*subResult, error) {
 	if exists && !selectAggregates(sel) {
 		// EXISTS ignores the select list (and ORDER BY / LIMIT)
 		cp := *sel
@@ -46,33 +62,62 @@ func (b *builder) planSub(sel *sql.Select, exists bool) (*subResult, error) {
 		sel = &cp
 	}
 	sb := newBuilder(b.ctx, b.res, b.opts, b.sp, b)
+	sb.domainMode = domain
 	root, err := sb.build(sel)
 	if err != nil {
 		return nil, err
 	}
-	r := &subResult{root: root, items: sb.itemIDs, present: sb.presentID, emptyItem: sb.emptyItem, aggregate: sb.presentID >= 0}
-	if len(sb.corrEqs) > 0 {
+	r := &subResult{root: root, items: sb.itemIDs, present: sb.presentID, emptyItem: sb.emptyItem,
+		emptyHaving: sb.emptyHaving, aggregate: sb.presentID >= 0, dom: sb.domNode}
+	switch {
+	case len(sb.doms) > 0:
+		for _, d := range sb.doms {
+			r.eqOuter = append(r.eqOuter, nullSafe(b.col(d.outer))...)
+			r.eqInner = append(r.eqInner, nullSafe(sb.col(d.out))...)
+		}
+	case len(sb.corrEqs) > 0:
 		for _, c := range sb.corrEqs {
 			r.eqOuter = append(r.eqOuter, c.outer)
 			r.eqInner = append(r.eqInner, sb.col(c.outID))
 		}
-		return r, nil
-	}
-	remap := func(e *expr.Expr) *expr.Expr {
-		return e.Remap(func(id int) int {
-			if o, ok := sb.corrOut[id]; ok {
-				return o
-			}
-			return id
-		})
-	}
-	for _, p := range sb.corrPreds {
-		if inner, outer, ok := sb.splitCorrEq(p); ok {
-			r.eqOuter = append(r.eqOuter, outer)
-			r.eqInner = append(r.eqInner, remap(inner))
-			continue
+	default:
+		remap := func(e *expr.Expr) *expr.Expr {
+			return e.Remap(func(id int) int {
+				if o, ok := sb.corrOut[id]; ok {
+					return o
+				}
+				return id
+			})
 		}
-		r.others = append(r.others, remap(p))
+		for _, p := range sb.corrPreds {
+			if inner, outer, ok := sb.splitCorrEq(p); ok {
+				r.eqOuter = append(r.eqOuter, outer)
+				r.eqInner = append(r.eqInner, remap(inner))
+				continue
+			}
+			r.others = append(r.others, remap(p))
+		}
+	}
+	if post != nil {
+		// the subquery joins the aggregation's output: outer references
+		// must be GROUP BY columns
+		for i, e := range r.eqOuter {
+			if r.eqOuter[i], err = b.postMap(e); err != nil {
+				return nil, err
+			}
+		}
+		for i, e := range r.others {
+			if r.others[i], err = b.postMap(e); err != nil {
+				return nil, err
+			}
+		}
+		if r.dom != nil {
+			for i, e := range r.dom.Groups {
+				if r.dom.Groups[i], err = b.postMap(e); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	return r, nil
 }
@@ -102,13 +147,6 @@ func keysOf(outer, inner []*expr.Expr) (pk, bk []*expr.Expr, err error) {
 	return pk, bk, nil
 }
 
-func (b *builder) checkPost(r *subResult, post *postAgg) error {
-	if post != nil && r.correlated() {
-		return fmt.Errorf("correlated subqueries are not supported in the select list or HAVING of an aggregate query")
-	}
-	return nil
-}
-
 // topLevelSubquery turns a WHERE conjunct [NOT] EXISTS (...) or
 // x IN (...) into a semi/anti join. It reports false for other conjuncts.
 func (b *builder) topLevelSubquery(c *sql.Node) (bool, error) {
@@ -125,11 +163,15 @@ func (b *builder) topLevelSubquery(c *sql.Node) (bool, error) {
 	default:
 		return false, nil
 	}
-	r, err := b.planSub(sub, in == nil)
+	r, err := b.planSub(sub, in == nil, nil)
 	if err != nil {
 		return false, err
 	}
-	a := &apply{jt: jt, build: r.root, markID: -1}
+	if in == nil && r.aggregate {
+		// EXISTS over an ungrouped correlated aggregate: bind as a value
+		return false, nil
+	}
+	a := &apply{jt: jt, build: r.root, markID: -1, dom: r.dom}
 	outer, inner := r.eqOuter, r.eqInner
 	if in != nil {
 		x, item, err := b.inOperands(in, r, nil)
@@ -166,14 +208,30 @@ func (b *builder) inOperands(in *sql.Node, r *subResult, post *postAgg) (*expr.E
 
 // existsMark binds EXISTS (...) as a mark join's boolean column.
 func (b *builder) existsMark(sub *sql.Select, post *postAgg) (*expr.Expr, error) {
-	r, err := b.planSub(sub, true)
+	r, err := b.planSub(sub, true, post)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.checkPost(r, post); err != nil {
-		return nil, err
+	if r.aggregate {
+		// An ungrouped aggregate returns a row for every outer row unless
+		// HAVING rejects it: join the groups that exist and decide the
+		// others by HAVING over an empty group.
+		a := &apply{post: post != nil, jt: JoinLeft, build: r.root, markID: -1, dom: r.dom}
+		if a.pk, a.bk, err = keysOf(r.eqOuter, r.eqInner); err != nil {
+			return nil, err
+		}
+		b.applies = append(b.applies, a)
+		for _, id := range r.root.OutIDs {
+			b.applyIDs[id] = true
+		}
+		empty := expr.Const(types.BoolValue(true))
+		if r.emptyHaving != nil {
+			empty = &expr.Expr{Kind: expr.KFunc, Name: "coalesce", T: types.Bool, Args: []*expr.Expr{r.emptyHaving, expr.Const(types.BoolValue(false))}}
+		}
+		isNull := &expr.Expr{Kind: expr.KUnary, Op: expr.IsNull, T: types.Bool, Args: []*expr.Expr{b.col(r.present)}}
+		return makeCase([]*expr.Expr{isNull}, []*expr.Expr{empty}, expr.Const(types.BoolValue(true)))
 	}
-	a := &apply{post: post != nil, jt: JoinMark, build: r.root}
+	a := &apply{post: post != nil, jt: JoinMark, build: r.root, dom: r.dom}
 	if a.pk, a.bk, err = keysOf(r.eqOuter, r.eqInner); err != nil {
 		return nil, err
 	}
@@ -195,18 +253,15 @@ func (b *builder) addMark(a *apply, name string) *expr.Expr {
 // subqueries hash on x with NULL-aware semantics; correlated ones hash on
 // the correlation and test x = item with 3-valued logic.
 func (b *builder) inMark(n *sql.Node, post *postAgg) (*expr.Expr, error) {
-	r, err := b.planSub(n.Sub, false)
+	r, err := b.planSub(n.Sub, false, post)
 	if err != nil {
-		return nil, err
-	}
-	if err := b.checkPost(r, post); err != nil {
 		return nil, err
 	}
 	x, item, err := b.inOperands(n, r, post)
 	if err != nil {
 		return nil, err
 	}
-	a := &apply{post: post != nil, jt: JoinMark, build: r.root}
+	a := &apply{post: post != nil, jt: JoinMark, build: r.root, dom: r.dom}
 	if r.correlated() {
 		if a.pk, a.bk, err = keysOf(r.eqOuter, r.eqInner); err != nil {
 			return nil, err
@@ -232,9 +287,15 @@ func (b *builder) inMark(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 // evaluated once while planning; correlated ones become a left join with
 // the subquery grouped by its correlation columns.
 func (b *builder) scalarSubquery(sub *sql.Select, post *postAgg) (*expr.Expr, error) {
-	r, err := b.planSub(sub, false)
+	r, err := b.planSub(sub, false, post)
 	if err != nil {
 		return nil, err
+	}
+	if len(r.others) > 0 {
+		// non-equality correlation: the domain keys the join instead
+		if r, err = b.planSubMode(sub, false, post, true); err != nil {
+			return nil, err
+		}
 	}
 	if len(r.items) != 1 {
 		return nil, fmt.Errorf("subquery must return only one column")
@@ -256,13 +317,7 @@ func (b *builder) scalarSubquery(sub *sql.Select, post *postAgg) (*expr.Expr, er
 		}
 		return expr.Cast(expr.Const(v), itemT), nil
 	}
-	if err := b.checkPost(r, post); err != nil {
-		return nil, err
-	}
-	if len(r.others) > 0 {
-		return nil, fmt.Errorf("unsupported correlated scalar subquery: only equality correlation is supported")
-	}
-	a := &apply{jt: JoinLeft, markID: -1}
+	a := &apply{post: post != nil, jt: JoinLeft, markID: -1, dom: r.dom}
 	item := b.col(r.items[0])
 	if r.aggregate {
 		a.build = r.root
@@ -312,6 +367,9 @@ func (b *builder) attachApplies(root *Node, post bool) *Node {
 	for _, a := range b.applies {
 		if a.post != post {
 			continue
+		}
+		if a.dom != nil {
+			a.dom.domSrc = root
 		}
 		j := &Node{Kind: KJoin, JoinType: a.jt, Inputs: []*Node{root, a.build}, ProbeKeys: a.pk, BuildKeys: a.bk,
 			Residual: a.residual, MarkCond: a.markCond, NullAware: a.nullAware, Limit: -1}
@@ -493,7 +551,13 @@ func (b *builder) windowNodes(root *Node) *Node {
 			continue
 		}
 		done[w.spec] = true
-		n := &Node{Kind: KWindow, Inputs: []*Node{root}, WinPartition: w.partition, Keys: w.order, Limit: -1, EstRows: root.EstRows}
+		// in a correlated subquery, windows are per outer row
+		var part []*expr.Expr
+		for i := range b.doms {
+			part = append(part, b.domainRef(i))
+		}
+		part = append(part, w.partition...)
+		n := &Node{Kind: KWindow, Inputs: []*Node{root}, WinPartition: part, Keys: w.order, Limit: -1, EstRows: root.EstRows}
 		n.Out = append(n.Out, root.Out...)
 		n.OutIDs = append(n.OutIDs, root.OutIDs...)
 		for _, x := range b.wins {

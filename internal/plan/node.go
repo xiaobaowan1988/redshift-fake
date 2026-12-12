@@ -197,6 +197,10 @@ type Node struct {
 	EstRows float64 `json:"est_rows,omitempty"`
 	Dist    Dist    `json:"dist"`
 	Codegen bool    `json:"codegen,omitempty"`
+
+	// domSrc: this node computes a correlation domain over a copy of
+	// domSrc (planning only).
+	domSrc *Node
 }
 
 // Types returns the output column types.

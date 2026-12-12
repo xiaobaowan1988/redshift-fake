@@ -48,6 +48,9 @@ type rel struct {
 	preds []*expr.Expr
 	est   float64 // estimated rows after local predicates
 	join  string  // FROM item join kind
+	// domain is the correlation domain of a subquery planned in domain
+	// mode: the distinct values of the outer columns it references.
+	domain bool
 }
 
 type colInfo struct {
@@ -79,14 +82,40 @@ type builder struct {
 	winOK    bool
 
 	// correlated subquery state
-	corrPreds []*expr.Expr
-	corrInner []int    // non-aggregate: inner column ids the correlation needs
-	corrEqs   []corrEq // aggregate: grouping columns matched to outer exprs
-	corrOut   map[int]int
-	presentID int
-	emptyItem *expr.Expr
-	itemIDs   []int
+	corrPreds   []*expr.Expr
+	corrInner   []int    // non-aggregate: inner column ids the correlation needs
+	corrEqs     []corrEq // aggregate: grouping columns matched to outer exprs
+	corrOut     map[int]int
+	presentID   int
+	emptyItem   *expr.Expr
+	emptyHaving *expr.Expr
+	itemIDs     []int
+
+	// Domain mode (general decorrelation): outer column references bind
+	// to columns of a domain relation holding their distinct values, which
+	// is joined into the subquery; the subquery's results are then joined
+	// back to the outer query on those columns (NULL-safe).
+	domainMode  bool
+	domRel      int
+	domNode     *Node // the domain relation's input (filled in later)
+	doms        []domCol
+	aggregating bool
 }
+
+type domCol struct {
+	outer int // id in the outer query
+	id    int // domain column id in this query
+	gid   int // its GROUP BY output id when aggregating (-1 otherwise)
+	out   int // its id in the subquery's output
+}
+
+// corrError reports a correlated subquery shape the simple decorrelation
+// does not handle; planning retries the subquery in domain mode.
+type corrError struct{ msg string }
+
+func (e *corrError) Error() string { return "unsupported correlated subquery: " + e.msg }
+
+func corrErr(format string, a ...any) error { return &corrError{fmt.Sprintf(format, a...)} }
 
 type corrEq struct {
 	outer *expr.Expr
@@ -107,7 +136,7 @@ func newBuilder(ctx context.Context, res Resolver, opts Options, sp *idSpace, ou
 		sp = &idSpace{}
 	}
 	return &builder{ctx: ctx, res: res, opts: opts, sp: sp, outer: outer, aggKey: map[string]int{},
-		applyIDs: map[int]bool{}, winKey: map[string]int{}, corrOut: map[int]int{}, presentID: -1}
+		applyIDs: map[int]bool{}, winKey: map[string]int{}, corrOut: map[int]int{}, presentID: -1, domRel: -1}
 }
 
 func (b *builder) newID(name string, t types.Type, rel, col int) int {
@@ -126,7 +155,13 @@ func (b *builder) col(id int) *expr.Expr {
 func BuildSelect(ctx context.Context, res Resolver, sel *sql.Select, opts Options) (*Node, *builder, error) {
 	b := newBuilder(ctx, res, opts, nil, nil)
 	n, err := b.build(sel)
-	return n, b, err
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := fillDomains(n); err != nil {
+		return nil, nil, err
+	}
+	return n, b, nil
 }
 
 // Plan builds a fully distributed, finalized plan.
@@ -271,7 +306,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		}
 		switch {
 		case corr && usesApply:
-			return nil, fmt.Errorf("unsupported correlated subquery: correlated condition uses a nested subquery")
+			return nil, corrErr("correlated condition uses a nested subquery")
 		case corr:
 			b.corrPreds = append(b.corrPreds, c)
 		case usesApply:
@@ -284,7 +319,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		for _, c := range on[i] {
 			for _, id := range c.Columns() {
 				if b.isOuter(id) {
-					return nil, fmt.Errorf("correlated references are not supported in JOIN ... ON")
+					return nil, corrErr("correlated reference in JOIN ... ON")
 				}
 			}
 		}
@@ -300,7 +335,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		if it.Star {
 			found := false
 			for _, r := range b.rels {
-				if it.StarTable != "" && it.StarTable != r.alias {
+				if r.domain || (it.StarTable != "" && it.StarTable != r.alias) {
 					continue
 				}
 				found = true
@@ -373,22 +408,27 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 			b.groups = append(b.groups, e)
 			b.gIDs = append(b.gIDs, b.newID(gn.String(), e.T, -1, -1))
 		}
+		// Domain columns are grouping keys: one group set per outer row.
+		b.aggregating = true
+		for i := range b.doms {
+			b.groupDomain(i)
+		}
 	}
 
 	// Correlation with the enclosing query (subquery builders only).
 	correlated := len(b.corrPreds) > 0
 	if correlated {
 		if sel.Limit >= 0 {
-			return nil, fmt.Errorf("LIMIT is not supported in correlated subqueries")
+			return nil, corrErr("LIMIT")
 		}
 		if aggregate {
 			if len(sel.GroupBy) > 0 {
-				return nil, fmt.Errorf("unsupported correlated subquery: GROUP BY with a correlated condition")
+				return nil, corrErr("GROUP BY with a correlated condition")
 			}
 			for _, p := range b.corrPreds {
 				inner, outer, ok := b.splitCorrEq(p)
 				if !ok {
-					return nil, fmt.Errorf("unsupported correlated subquery: aggregate subqueries need equality correlation (%s)", p)
+					return nil, corrErr("aggregate subqueries need equality correlation (%s)", p)
 				}
 				b.groups = append(b.groups, inner)
 				gid := b.newID(inner.String(), inner.T, -1, -1)
@@ -464,6 +504,9 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		}
 		b.winOK = false
 	}
+	if correlated && len(b.wins) > 0 {
+		return nil, corrErr("window functions")
+	}
 	if b.outer != nil {
 		check := func(es ...*expr.Expr) error {
 			for _, e := range es {
@@ -472,7 +515,7 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 				}
 				for _, id := range e.Columns() {
 					if b.isOuter(id) {
-						return fmt.Errorf("unsupported correlated subquery: outer column %s may only be referenced in WHERE", b.sp.cols[id].name)
+						return corrErr("outer column %s referenced outside WHERE", b.sp.cols[id].name)
 					}
 				}
 			}
@@ -487,22 +530,38 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 			}
 		}
 	}
-	if aggregate && correlated {
-		// value of the select item over an empty group (no correlated
-		// rows): COUNT is 0, everything else NULL
+	// A correlated aggregate without GROUP BY yields one row even when no
+	// inner row matches: remember the item's (and HAVING's) value over an
+	// empty group (COUNT is 0, everything else NULL).
+	scalarAgg := aggregate && (correlated || (len(b.doms) > 0 && len(sel.GroupBy) == 0))
+	if scalarAgg {
 		b.emptyItem = b.emptyValue(selExprs[0])
+		if having != nil {
+			b.emptyHaving = b.emptyValue(having)
+			var err error
+			b.emptyItem, err = makeCase([]*expr.Expr{b.emptyHaving}, []*expr.Expr{b.emptyItem}, expr.Const(types.NullValue(b.emptyItem.T)))
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// ---- build the operator tree ----
 	var root *Node
-	if len(b.rels) == 0 {
+	if len(b.rels) == 0 && b.domRel < 0 {
 		root = &Node{Kind: KValues, Rows: [][]types.Value{{}}, EstRows: 1, Dist: Dist{Kind: DistSingle}}
 		if len(plain) > 0 {
 			pred := expr.AndAll(plain)
 			root = &Node{Kind: KFilter, Inputs: []*Node{root}, Pred: pred, EstRows: 1, Limit: -1}
 		}
 	} else {
+		for len(on) < len(b.rels) {
+			on = append(on, nil)
+		}
 		var err error
+		if on, err = b.placeDomain(on); err != nil {
+			return nil, err
+		}
 		if root, err = b.joinTree(plain, on); err != nil {
 			return nil, err
 		}
@@ -550,7 +609,15 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 	for i := range b.corrEqs {
 		b.corrEqs[i].outID = add(b.sp.cols[b.corrEqs[i].gid].name, b.col(b.corrEqs[i].gid))
 	}
-	if aggregate && correlated {
+	for i := range b.doms {
+		d := &b.doms[i]
+		ref := b.col(d.id)
+		if d.gid >= 0 {
+			ref = b.col(d.gid)
+		}
+		d.out = add(b.sp.cols[d.id].name, ref)
+	}
+	if scalarAgg {
 		b.presentID = add("_present", expr.Const(types.BoolValue(true)))
 	}
 	visible := len(proj.Exprs)
@@ -579,21 +646,30 @@ func (b *builder) build(sel *sql.Select) (*Node, error) {
 		for i := range b.corrEqs {
 			b.corrEqs[i].outID = remapIDs[b.corrEqs[i].outID]
 		}
+		for i := range b.doms {
+			b.doms[i].out = remapIDs[b.doms[i].out]
+		}
 		root = agg
 	}
 
-	if len(orders) > 0 {
-		s := &Node{Kind: KSort, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Limit: sel.Limit, EstRows: root.EstRows}
-		for _, o := range orders {
-			p := o.pos
-			if p < 0 {
-				p = visible + (-1 - p)
-			}
-			id := root.OutIDs[p]
-			s.Keys = append(s.Keys, SortKey{Expr: expr.Col(id, root.Out[p].Type, root.Out[p].Name), Desc: o.desc})
+	var sortKeys []SortKey
+	for _, o := range orders {
+		p := o.pos
+		if p < 0 {
+			p = visible + (-1 - p)
 		}
-		root = s
-	} else if sel.Limit >= 0 {
+		id := root.OutIDs[p]
+		sortKeys = append(sortKeys, SortKey{Expr: expr.Col(id, root.Out[p].Type, root.Out[p].Name), Desc: o.desc})
+	}
+	switch {
+	case len(b.doms) > 0 && sel.Limit >= 0:
+		// LIMIT per outer row: number the rows of each domain value.
+		root = b.domainLimit(root, sortKeys, sel.Limit)
+	case len(b.doms) > 0:
+		// a subquery's row order is irrelevant
+	case len(orders) > 0:
+		root = &Node{Kind: KSort, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Keys: sortKeys, Limit: sel.Limit, EstRows: root.EstRows}
+	case sel.Limit >= 0:
 		root = &Node{Kind: KLimit, Inputs: []*Node{root}, Out: root.Out, OutIDs: root.OutIDs, Limit: sel.Limit, EstRows: min(root.EstRows, float64(sel.Limit))}
 	}
 	if len(hidden) > 0 {
@@ -688,7 +764,7 @@ func (b *builder) lookup(qual, name string, alloc bool) (int, error) {
 	found := -1
 	var fr, fc int
 	for ri, r := range b.rels {
-		if qual != "" && r.alias != qual {
+		if r.domain || (qual != "" && r.alias != qual) {
 			continue
 		}
 		for ci, c := range r.cols {
@@ -704,10 +780,16 @@ func (b *builder) lookup(qual, name string, alloc bool) (int, error) {
 	if found < 0 {
 		if b.outer != nil {
 			id, err := b.outer.lookup(qual, name, alloc)
-			if err == nil && id >= 0 && b.sp.cols[id].owner != b.outer {
-				return 0, fmt.Errorf("correlated reference %q to a query more than one level out is not supported", name)
+			if err != nil || id < 0 {
+				return id, err
 			}
-			return id, err
+			if b.sp.cols[id].owner != b.outer {
+				return 0, corrErr("reference %q to a query more than one level out", name)
+			}
+			if b.domainMode {
+				return b.domainCol(id, alloc), nil
+			}
+			return id, nil
 		}
 		if qual != "" {
 			return 0, fmt.Errorf("column %s.%s does not exist", qual, name)
@@ -771,6 +853,9 @@ func (b *builder) bind(n *sql.Node, post *postAgg) (*expr.Expr, error) {
 			return b.bindAgg(n)
 		}
 		if n.Kind == sql.NCol {
+			if e, err := b.bind(n, nil); err == nil && b.isOuter(e.Col) {
+				return nil, corrErr("outer column %s above an aggregation", n.String())
+			}
 			return nil, fmt.Errorf("column %q must appear in the GROUP BY clause or be used in an aggregate function", n.String())
 		}
 	} else if n.IsAgg() {

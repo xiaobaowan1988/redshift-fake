@@ -39,6 +39,30 @@ var advancedQueries = []string{
 	`SELECT count(*) FROM orders WHERE o_cust IN (SELECT c_id FROM customers WHERE c_tier = 1) OR o_qty = 9`,
 	`SELECT count(*) FROM customers WHERE EXISTS (SELECT 1 FROM regions WHERE r_zone = 'z3')`,
 	`SELECT count(*) FROM customers WHERE c_tier = (SELECT max(c_tier) FROM customers)`,
+	// general decorrelation: references two levels out, outer columns
+	// outside WHERE, LIMIT / GROUP BY / windows / DISTINCT in correlated
+	// subqueries, non-equality correlation, subqueries above an aggregation
+	`SELECT c_id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.o_cust = c.c_id AND EXISTS (SELECT 1 FROM regions r WHERE r.r_name = c.c_region AND r.r_zone = 'z1')) ORDER BY c_id`,
+	`SELECT c_id, (SELECT count(*) FROM orders o WHERE o.o_cust = c.c_id AND o.o_qty > (SELECT avg(o2.o_qty) FROM orders o2 WHERE o2.o_cust = c.c_id AND o2.o_day < o.o_day)) FROM customers c WHERE c_id < 60 ORDER BY 1`,
+	`SELECT c_id, (SELECT max(o_amount) + c.c_tier FROM orders WHERE o_cust = c.c_id) FROM customers c ORDER BY 1`,
+	`SELECT c_id, (SELECT r_zone || c.c_name FROM regions WHERE r_name = c.c_region) FROM customers c ORDER BY 1`,
+	`SELECT c_id, (SELECT o_id FROM orders WHERE o_cust = c_id ORDER BY o_amount DESC, o_id LIMIT 1) top FROM customers ORDER BY 1`,
+	`SELECT count(*) FROM customers c WHERE c.c_tier IN (SELECT o_qty FROM orders o WHERE o.o_cust = c.c_id ORDER BY o_day LIMIT 2)`,
+	`SELECT c_id FROM customers c WHERE EXISTS (SELECT o_status FROM orders o WHERE o.o_cust = c.c_id GROUP BY o_status HAVING count(*) > 3) ORDER BY 1`,
+	`SELECT count(*) FROM customers c WHERE c.c_tier IN (SELECT count(*) FROM orders o WHERE o.o_cust = c.c_id GROUP BY o.o_status)`,
+	`SELECT c_id, (SELECT count(*) FROM orders o WHERE o.o_cust = c.c_id AND o.o_qty > c.c_tier) FROM customers c ORDER BY 1`,
+	`SELECT c_id, (SELECT sum(o_qty) FROM orders WHERE o_day < c_tier) FROM customers ORDER BY 1`,
+	`SELECT c_id, (SELECT count(o_id) FROM regions r LEFT JOIN orders o ON o.o_cust = c.c_id AND o.o_day < 50 WHERE r.r_name = c.c_region) FROM customers c ORDER BY 1`,
+	`SELECT c_region, count(*), (SELECT r_zone FROM regions WHERE r_name = c_region) FROM customers GROUP BY c_region ORDER BY 1`,
+	`SELECT o_status, (SELECT count(*) FROM orders o2 WHERE o2.o_status = o.o_status AND o2.o_day < 10) FROM orders o GROUP BY o_status`,
+	`SELECT o_cust FROM orders o GROUP BY o_cust HAVING count(*) > (SELECT c_tier FROM customers WHERE c_id = o.o_cust) * 3 ORDER BY 1`,
+	`SELECT o_cust, count(*) FROM orders GROUP BY o_cust HAVING EXISTS (SELECT 1 FROM customers WHERE c_id = o_cust AND c_tier = 2) ORDER BY 1`,
+	`SELECT count(*) FROM customers c WHERE EXISTS (SELECT count(*) FROM orders o WHERE o.o_cust = c.c_id)`,
+	`SELECT count(*) FROM customers c WHERE NOT EXISTS (SELECT max(o_qty) FROM orders o WHERE o.o_cust = c.c_id HAVING max(o_qty) > 8)`,
+	`SELECT c_id, (SELECT count(*) FROM orders o WHERE o.o_cust = c.c_id HAVING count(*) > 20) FROM customers c ORDER BY 1`,
+	`SELECT c_id FROM customers c WHERE 2 IN (SELECT row_number() OVER (ORDER BY o_amount, o_id) FROM orders o WHERE o.o_cust = c.c_id AND o.o_qty > 5) ORDER BY 1`,
+	`SELECT count(*) FROM customers c WHERE c.c_tier IN (SELECT DISTINCT o_qty - c.c_tier FROM orders o WHERE o.o_cust = c.c_id)`,
+	`SELECT c_id, (SELECT count(*) FROM customers c2 WHERE c2.c_region = c.c_region OR (c2.c_region IS NULL AND c.c_region IS NULL)) FROM customers c WHERE c_id < 100 ORDER BY 1`,
 	// derived tables and CTEs
 	`SELECT t.c_region, t.n FROM (SELECT c_region, count(*) n FROM customers GROUP BY c_region) t WHERE t.n > 70 ORDER BY 1`,
 	`WITH big AS (SELECT o_cust, sum(o_amount) s FROM orders GROUP BY o_cust) SELECT c_name, s FROM customers JOIN big ON o_cust = c_id WHERE s > 15000 ORDER BY s DESC LIMIT 10`,
@@ -109,6 +133,8 @@ func TestAdvancedSQLErrors(t *testing.T) {
 		`SELECT sum(c_id) OVER (ORDER BY c_region RANGE 1 PRECEDING) FROM customers`:       "numeric ORDER BY",
 		`SELECT sum(c_id) OVER (ORDER BY c_tier, c_id RANGE 1 PRECEDING) FROM customers`:   "exactly one ORDER BY",
 		`SELECT * FROM (SELECT 1)`: "alias",
+		`SELECT c_id, (SELECT count(*) FROM orders o RIGHT JOIN regions r ON o.o_cust = c.c_id) FROM customers c`:      "RIGHT or FULL JOIN",
+		`SELECT o_day % 7, (SELECT count(*) FROM orders o2 WHERE o2.o_qty = o.o_qty) FROM orders o GROUP BY o_day % 7`: "ungrouped column",
 	} {
 		_, err := f.s.Query(context.Background(), q)
 		if err == nil || !strings.Contains(err.Error(), want) {
