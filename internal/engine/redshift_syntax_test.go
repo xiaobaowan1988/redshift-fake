@@ -98,6 +98,10 @@ var redshiftSyntax = []string{
 	`merge into t_gen using (select 1 as id, 'z' as v) s on t_gen.id = s.id
 		when matched then update set v = s.v
 		when not matched then insert (id, v) values (s.id, s.v)`,
+	`merge into t_gen using (select 1 as id, 'z' as v) s on t_gen.id = s.id
+		when matched and s.v = 'x' then delete
+		when matched then update set v = s.v
+		when not matched and s.id > 0 then insert (id, v) values (s.id, s.v)`,
 	`alter table tmp1 append from tmp2`,
 
 	// ---- queries ----
@@ -222,6 +226,20 @@ var redshiftSyntax = []string{
 	`drop materialized view if exists mv_sales`,
 	`drop table if exists tmp1, tmp2`,
 	`drop schema if exists sales cascade`,
+	`create or replace function f_pyfmt(a int, b varchar) returns varchar stable as $$
+  return '%s-%d' % (b, a)
+$$ language plpythonu`,
+	`select f_pyfmt(1, 'x')`,
+	`drop function f_pyfmt(int, varchar)`,
+	`select t.id, e, i from j t, t.doc.tags as e at i`,
+	`create table t_hll (g int, sk hllsketch, v int)`,
+	`insert into t_hll select 1, hll_create_sketch(1), 1`,
+	`select hll(v), hll_cardinality(hll_combine(sk)), hll_cardinality(hll_combine_sketches(hll_create_sketch(1), hll_create_sketch(2))) from t_hll`,
+	`create table t_geo (id int, geom geometry)`,
+	`insert into t_geo values (1, st_geomfromtext('POLYGON((0 0,0 1,1 1,1 0,0 0))', 4326)), (2, st_setsrid(st_makepoint(0.5, 0.5), 4326))`,
+	`select st_astext(geom), st_asewkt(geom), st_asgeojson(geom), st_geometrytype(geom), st_srid(geom), st_area(geom), st_npoints(geom) from t_geo`,
+	`select st_contains(a.geom, b.geom), st_within(b.geom, a.geom), st_distance(a.geom, b.geom), st_dwithin(a.geom, b.geom, 1) from t_geo a, t_geo b where a.id = 1 and b.id = 2`,
+	`select st_distancesphere(st_point(-122.4, 37.8), st_point(-74.0, 40.7)), st_x(st_centroid(st_geomfromtext('LINESTRING(0 0,2 0)')))`,
 	`drop function f_plus(int, int)`,
 	`drop procedure p_noop()`,
 	`drop procedure if exists p_count(varchar, int)`,

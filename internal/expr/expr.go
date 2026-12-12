@@ -778,3 +778,18 @@ func temporalArith(op Op, l, r *Expr) (*Expr, error) {
 	}
 	return nil, fmt.Errorf("operator %s is not defined for %s and %s (use DATEADD or an INTERVAL)", op, l.T.SQLName(), r.T.SQLName())
 }
+
+// EvalSafe evaluates e, returning a runtime error (division by zero, a bad
+// cast, a failing function) as an error instead of a panic.
+func (e *Expr) EvalSafe(row []types.Value) (v types.Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			re, ok := r.(RuntimeError)
+			if !ok {
+				panic(r)
+			}
+			err = re
+		}
+	}()
+	return e.Eval(row), nil
+}

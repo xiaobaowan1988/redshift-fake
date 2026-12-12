@@ -60,7 +60,7 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
 - 查询：`[WITH [RECURSIVE] cte AS (…), …] SELECT [TOP n] [DISTINCT] … FROM … WHERE … GROUP BY … HAVING … QUALIFY … ORDER BY … LIMIT n OFFSET m`；
   集合运算 `UNION [ALL] / INTERSECT / EXCEPT / MINUS`。
 - 连接：`[INNER] JOIN`、`LEFT / RIGHT / FULL [OUTER] JOIN`、`CROSS JOIN`、`NATURAL JOIN`、`JOIN … USING (…)`、逗号连接、
-  Oracle 风格的 `WHERE a.x = b.y(+)` 外连接；派生表 `(SELECT …) alias(cols)`；PartiQL 数组展开 `FROM t, t.doc.items AS it, it.lines AS l`。
+  Oracle 风格的 `WHERE a.x = b.y(+)` 外连接；派生表 `(SELECT …) alias(cols)`；PartiQL 数组展开 `FROM t, t.doc.items AS it [AT i], it.lines AS l [AT j]`。
 - 分组：`GROUP BY ROLLUP (…) / CUBE (…) / GROUPING SETS (…)` 与 `GROUPING(…)`；`PIVOT (agg(x) [AS a], … FOR col IN (v [AS a], …))`、
   `UNPIVOT [INCLUDE|EXCLUDE NULLS] (val FOR name IN (c [AS label], …))`。
 - 子查询：标量子查询、`[NOT] IN (SELECT …)`、`[NOT] EXISTS (…)`，可以出现在 SELECT / WHERE / HAVING 以及 UPDATE / DELETE 中，支持相关子查询
@@ -69,25 +69,38 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
   `NTH_VALUE … FROM LAST`），`count/sum/avg/min/max` 以及 `median / listagg … WITHIN GROUP / percentile_cont / percentile_disc … OVER (PARTITION BY … ORDER BY … [ROWS|RANGE BETWEEN … AND …])`。
 - 表达式与函数：算术、`^ |/ ||/ @ & | # ~ << >>`、比较、`[NOT] LIKE / ILIKE [ESCAPE]`、`SIMILAR TO`、`~ ~* !~ !~*`、`BETWEEN`、`CASE`、`CAST`/`::`、
   约 180 个 Redshift 函数（日期时间、字符串、正则、数学、哈希 `md5 sha1 sha2 crc32 fnv_hash`、位运算聚合 `bit_and bit_or`、SUPER / JSON、VARBYTE、系统信息）；
-  SQL 用户自定义函数（`CREATE [OR REPLACE] FUNCTION f(int, …) RETURNS … AS $$ SELECT … $$ LANGUAGE sql`，在绑定时内联）。
+  SQL 用户自定义函数（`CREATE [OR REPLACE] FUNCTION f(int, …) RETURNS … AS $$ SELECT … $$ LANGUAGE sql`，在绑定时内联）；
+  Python UDF（`LANGUAGE plpythonu`，在常驻的 python3 进程池中执行，NULL ↔ None、DATE / TIMESTAMP ↔ datetime，Python 异常使查询失败）。
+- HLLSKETCH：`HLL(x)`、`HLL_CREATE_SKETCH(x)`、`HLL_COMBINE(sketch)`（聚合），`HLL_CARDINALITY`、`HLL_COMBINE_SKETCHES`；
+  草图为 2^15 个寄存器的 HyperLogLog，文本形式为 Redshift 的稀疏 JSON（`{"logm":15,"sparse":{…}}`，也能读入 dense 形式）。
+- GEOMETRY：值以十六进制 EWKB 保存和显示，函数同时接受 WKT / EWKT / WKB / GeoJSON 文本；构造与转换 `ST_GeomFromText / FromEWKT / FromWKB / FromGeoJSON、
+  ST_Point / MakePoint / MakeLine / MakeEnvelope / MakePolygon、ST_SetSRID、ST_AsText / AsEWKT / AsBinary / AsEWKB / AsGeoJSON`，
+  访问 `ST_X / Y / SRID / GeometryType / NPoints / NumPoints / NumGeometries / GeometryN / StartPoint / EndPoint / PointN / ExteriorRing / NumInteriorRings /
+  XMin / XMax / YMin / YMax / Dimension / IsEmpty / IsClosed / IsValid`，度量 `ST_Area / Length / Perimeter / Centroid / Envelope / Distance / DWithin / DistanceSphere`，
+  谓词 `ST_Intersects / Disjoint / Contains / Within / Covers / CoveredBy / Equals / Touches`（平面二维）。
 - DDL：`CREATE [TEMP] TABLE … DISTSTYLE EVEN|KEY|ALL|AUTO DISTKEY(c) [COMPOUND|INTERLEAVED] SORTKEY(c, …)`、`CREATE TABLE … (LIKE t [INCLUDING DEFAULTS])`、
   `CREATE TABLE … AS SELECT`、`CREATE / DROP SCHEMA [CASCADE]` 与 `search_path`、`ALTER TABLE`（增删改名列、改名表、`ALTER COLUMN … TYPE / SET|DROP DEFAULT / SET|DROP NOT NULL`、
   `ADD / DROP CONSTRAINT`、`ALTER DISTSTYLE / DISTKEY / SORTKEY`（深拷贝重写）、`APPEND FROM … [IGNOREEXTRA|FILLTARGET]`）、`TRUNCATE`、`COMMENT ON TABLE|COLUMN`、
   `CREATE [OR REPLACE] VIEW [WITH NO SCHEMA BINDING]`、`CREATE / REFRESH / DROP MATERIALIZED VIEW`、`CREATE EXTERNAL TABLE … STORED AS PARQUET|CSV|ICEBERG LOCATION '…'`、
   `DROP TABLE|VIEW t1, t2, … [IF EXISTS] [CASCADE]`、`DROP FUNCTION`。
+- 存储过程：`CREATE [OR REPLACE] PROCEDURE p(IN|OUT|INOUT …) [NONATOMIC] AS $$ … $$ LANGUAGE plpgsql`、`CALL`、`DROP PROCEDURE`。
+  PL/pgSQL 由 PostgreSQL 的 PL/pgSQL 解析器解析、引擎解释执行：`DECLARE`、赋值、`IF / CASE / LOOP / WHILE / FOR i IN a..b / FOR rec IN SELECT / FOR … IN EXECUTE`、
+  `EXIT / CONTINUE [label]`、`SELECT … INTO [STRICT]`、任意 SQL（含 DDL）、`EXECUTE … [INTO] [USING]`、`PERFORM`、`GET DIAGNOSTICS ROW_COUNT`、
+  `RAISE INFO|NOTICE|WARNING|EXCEPTION`（通知经 PG 协议的 NoticeResponse 送达客户端）、`BEGIN … EXCEPTION WHEN … THEN`（`SQLERRM / SQLSTATE`）、`COMMIT / ROLLBACK`、`RETURN`、嵌套 `CALL`；
+  OUT / INOUT 参数作为单行结果返回。
 - DML：`INSERT VALUES / SELECT / DEFAULT VALUES`、`UPDATE … [FROM …]`、`DELETE [FROM] … [USING …]`、
-  `MERGE INTO … USING … ON … WHEN MATCHED THEN UPDATE|DELETE WHEN NOT MATCHED THEN INSERT` 与 `MERGE … REMOVE DUPLICATES`、
+  `MERGE INTO … USING … ON … WHEN [NOT] MATCHED [AND 条件] THEN UPDATE|DELETE|INSERT|DO NOTHING …`（多个 WHEN 子句按顺序取第一个成立的，
+  另支持 `WHEN NOT MATCHED BY SOURCE`）与 `MERGE … REMOVE DUPLICATES`、
   `COPY t FROM 'path' [CSV|PARQUET] [IGNOREHEADER] [DELIMITER 'x']`、`UNLOAD`、`VACUUM [FULL|SORT ONLY|DELETE ONLY|REINDEX] [t] [TO n PERCENT]`、
   `ANALYZE [t] [PREDICATE COLUMNS]`、`ANALYZE COMPRESSION`。
 - 其它：`BEGIN/COMMIT/ROLLBACK/ABORT`、`EXPLAIN [ANALYZE|VERBOSE]`、`PREPARE / EXECUTE / DEALLOCATE`、`SHOW …`、`SET / RESET …`（`query_group` 不匹配队列时走默认队列）、
   `GRANT / REVOKE / CREATE USER|GROUP|ROLE / ALTER DEFAULT PRIVILEGES / LOCK`（接受并忽略）、
   `CREATE DATASHARE s`、`ALTER DATASHARE s ADD TABLE t`、`CREATE DATABASE d FROM DATASHARE s`（之后用 `d.t` 访问）。
 
-`internal/engine/redshift_syntax_test.go` 是一份约 160 条的 Redshift 语法清单（覆盖以上各类），逐条执行并要求全部成功；
-存储过程（`CREATE PROCEDURE` / `CALL`，PL/pgSQL）是唯一被明确拒绝的一类。
+`internal/engine/redshift_syntax_test.go` 是一份约 175 条的 Redshift 语法清单（覆盖以上各类，包括存储过程、Python UDF、HLLSKETCH、GEOMETRY），逐条执行并要求全部成功。
 
 改写方式：`UPDATE … FROM` / `DELETE … USING` / 带子查询的 DML 先用一条连接查询找出目标行，再按整行内容匹配（内容完全相同的行无法被任何谓词区分，
-因此结果与按行号匹配相同）；`MERGE` 在一个事务里依次计算待插入行、更新 / 删除匹配行、插入；`GROUPING SETS` 展开为 `UNION ALL`；
+因此结果与按行号匹配相同）；`MERGE` 在一个事务里先用查询算出每行命中的 WHEN 子句（待插入行、待更新 / 删除的目标行），再一次性改写目标表并插入；`GROUPING SETS` 展开为 `UNION ALL`；
 `QUALIFY` 包装为对窗口结果的外层过滤；`WITH RECURSIVE` 迭代物化为会话内的临时虚拟表（最多 10000 轮）；数组展开连接到一个按最大数组长度生成的下标序列。
 
 ## 五层语法兼容流水线
@@ -140,7 +153,13 @@ Avro 容器文件由内置的最小编解码器读写（null / deflate 编码）
 - 代码生成只覆盖以扫描表为探测侧的内连接；外连接、半 / 反连接，字符串上的 `min/max`、字符串 `CASE` 和 `LIKE` 等表达式，以及构建侧可能超出内存预算的连接仍走向量化解释器（结果一致）。
 - 外部表不支持 ARRAY / MAP（Parquet 的 repeated 字段）列和 ORC 格式。
 - 相关子查询：外层列不能出现在 RIGHT / FULL JOIN 的 ON 子句里；`JOIN … ON` 中不能写子查询。
-- 不支持存储过程（PL/pgSQL `CREATE PROCEDURE` / `CALL`）与 Python UDF；SQL UDF 只能是单个 `SELECT 表达式`。
-- `TIME / TIMETZ` 以文本保存，`VARBYTE` 以十六进制文本保存；`GEOMETRY / HLLSKETCH` 类型不支持。
-- `MERGE` 不支持 `WHEN … AND 条件`；PartiQL 展开不支持 `AT 下标` 写法；`WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中。
+- SQL UDF 只能是单个 `SELECT 表达式`。存储过程不支持游标（`OPEN / FETCH / CLOSE`、refcursor）与 `GET DIAGNOSTICS` 中 `ROW_COUNT` 以外的项；
+  非原子与原子模式的执行方式相同（`COMMIT` 时提交，结束时提交，出错时回滚）。
+- Python UDF 运行在本机的 Python 3（`$RSF_PYTHON` 或 PATH 上的 `python3`）而不是 Redshift 的 Python 2.7，不支持 `CREATE LIBRARY`；
+  函数体按 `def f(参数名): 函数体` 编译，每个 Python 进程缓存编译结果。
+- `TIME / TIMETZ` 以文本保存，`VARBYTE` 以十六进制文本保存，`HLLSKETCH` 以 JSON 文本保存，`GEOMETRY / GEOGRAPHY` 以十六进制 EWKB 文本保存
+  （系统目录里显示为 varchar；`'POINT(1 2)'::geometry` 保留原文本，各 ST_ 函数都能读入）。HLL 的哈希函数与 Redshift 不同，草图只能与本引擎生成的草图合并出精确一致的结果。
+- GEOMETRY 只支持二维平面几何；`ST_Contains / Covers / Equals` 等谓词按顶点与边的覆盖判断，对自相交等非法几何不做校验；
+  不支持 `ST_Buffer / ST_Union / ST_Intersection` 等构造新几何的集合运算与 GEOGRAPHY 的球面度量（`ST_DistanceSphere` 除外）。
+- `WITH RECURSIVE` 只能出现在查询 / CTAS / INSERT SELECT 中；`MERGE` 中一个目标行匹配多个源行时由第一个源行决定（Redshift 报错）。
 - `ALTER COLUMN … TYPE` 只改 VARCHAR 长度（与 Redshift 一致）；`ANALYZE COMPRESSION` 返回的编码建议是启发式的。

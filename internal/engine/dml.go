@@ -132,7 +132,9 @@ func (s *Session) insert(ctx context.Context, st *sql.Insert) (*types.Result, er
 					if err != nil {
 						return nil, err
 					}
-					row[i] = e.Eval(nil)
+					if row[i], err = e.EvalSafe(nil); err != nil {
+						return nil, err
+					}
 				}
 				rows = append(rows, row)
 			}

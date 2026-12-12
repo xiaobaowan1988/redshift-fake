@@ -203,7 +203,11 @@ func (s *Session) fillDefaults(ctx context.Context, m *catalog.Manifest, pos []i
 				if err != nil {
 					return nil, nil, fmt.Errorf("DEFAULT for %s: %w", col.Name, err)
 				}
-				vals = append(vals, e.Eval(nil))
+				v, err := e.EvalSafe(nil)
+				if err != nil {
+					return nil, nil, err
+				}
+				vals = append(vals, v)
 			}
 		} else {
 			continue
