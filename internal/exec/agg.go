@@ -95,8 +95,17 @@ func (t *aggTable) group(key string, vals []types.Value) int32 {
 	for i := range t.states {
 		t.states[i].grow()
 	}
-	t.size += int64(len(key)*2+64) + int64(40*len(t.states))
+	t.size += groupBytes(len(key), len(t.states))
 	return g
+}
+
+// groupBytes is the memory a new group takes: the index map entry, the
+// key string, its group values and one state slot per aggregate, with the
+// slack of growing slices and maps. Measured on Go 1.24 (about 200 bytes
+// for an integer key and one aggregate, 290 with three); an estimate that
+// is too low lets aggregations overrun their memory budget.
+func groupBytes(keyLen, aggs int) int64 {
+	return 150 + 2*int64(keyLen) + 48*int64(aggs)
 }
 
 // groupIDs maps each live row's group key vectors to group ids.

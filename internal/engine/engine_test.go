@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/xiaobaowan1988/redshift-fake/internal/catalog"
 	"github.com/xiaobaowan1988/redshift-fake/internal/rowstore"
@@ -507,5 +508,47 @@ func TestWLMScaling(t *testing.T) {
 	r := f.exec(`SHOW queues`)
 	if started == 0 || !strings.Contains(r.Format(), "default") {
 		t.Fatalf("no scaling cluster started:\n%s", r.Format())
+	}
+}
+
+// Queries sent to scaling clusters run outside the queue's slots, so they
+// must not get the queue's per-slot memory: they share the scaling
+// clusters' own memory, and a session's work_mem cannot raise their share.
+func TestWLMScalingMemory(t *testing.T) {
+	f := newFixture(t, 2)
+	f.l.WLM.SetQueues([]QueueConfig{{Name: "default", Slots: 1, MemBytes: 1 << 30, Scaling: true}})
+	f.l.WLM.EnableScaling(func(ctx context.Context) (Runner, func(), error) {
+		return &LocalRunner{N: 2, Catalog: f.l.Cat, Objects: f.l.Objects, SpillDir: t.TempDir(), Label: "burst"}, func() {}, nil
+	}, 2, time.Minute)
+	f.l.WLM.SetScalingMemory(64 << 20) // 2 clusters x 4 queries: 8 MiB each
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			s := f.l.NewSession()
+			s.Settings.ResultCache = false
+			s.Settings.MemBudget = 4 << 30 // SET work_mem: may not raise a scaled query's share
+			if _, err := s.Query(context.Background(), fmt.Sprintf(`SELECT i_sku, count(*) FROM items JOIN orders ON i_order = o_id WHERE o_day > %d GROUP BY i_sku`, i)); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	scaled := 0
+	for _, q := range f.l.History() {
+		if q.Cluster != "burst" {
+			continue
+		}
+		scaled++
+		if q.MemBudget != 8<<20 {
+			t.Errorf("scaled query has memory budget %d, want %d", q.MemBudget, 8<<20)
+		}
+	}
+	if scaled == 0 {
+		t.Fatal("no query ran on a scaling cluster")
+	}
+	if info := f.l.WLM.ScalingInfo(); !strings.Contains(info, "8 MiB per query") {
+		t.Fatalf("scaling info %q", info)
 	}
 }

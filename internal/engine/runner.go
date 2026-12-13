@@ -80,11 +80,18 @@ func (r *LocalRunner) Run(ctx context.Context, qid string, workers int, frags []
 	if threads == 0 {
 		threads = r.Threads
 	}
+	// The workers of a LocalRunner share this process's memory: the
+	// query's budget is split between them rather than given to each (a
+	// worker of a real cluster has its own memory, and gets it all).
+	budget := opts.MemBudget
+	if budget > 0 && r.N > 1 {
+		budget = max(budget/int64(r.N), 1)
+	}
 	mkEnv := func(node int) *exec.Env {
 		return &exec.Env{
 			Ctx: ctx, QueryID: qid, Worker: node, Workers: r.N, Catalog: r.Catalog, Objects: r.Objects,
 			Transport: &exec.MemTransport{Nodes: r.nodes, Self: node}, Threads: threads,
-			MemBudget: opts.MemBudget, SpillDir: r.SpillDir, Stats: stats, Codegen: opts.Codegen,
+			MemBudget: budget, SpillDir: r.SpillDir, Stats: stats, Codegen: opts.Codegen,
 		}
 	}
 	cancelAll := func(err error) {

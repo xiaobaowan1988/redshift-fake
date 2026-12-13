@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -15,6 +16,10 @@ import (
 	"github.com/xiaobaowan1988/redshift-fake/internal/meta"
 	"github.com/xiaobaowan1988/redshift-fake/internal/storage"
 )
+
+// coordinatorBaseMemory is what the coordinator needs besides its scaling
+// clusters: plans, result buffers, client connections.
+const coordinatorBaseMemory = 512 << 20
 
 func init() {
 	commands["meta"] = cmdMeta
@@ -102,6 +107,7 @@ func cmdCoordinator(args []string) error {
 	tmp := fs.String("tmp", os.TempDir(), "staging / spill directory")
 	burst := fs.Int("scaling", 2, "max concurrency-scaling clusters (0 = off)")
 	burstWorkers := fs.Int("scaling-workers", 2, "workers per concurrency-scaling cluster")
+	burstMem := fs.Int64("scaling-mem", engine.DefaultScalingMemory, "memory (bytes) of all concurrency-scaling clusters together; they run inside this process")
 	listen := fs.String("listen", "", "serve PostgreSQL protocol clients on this address instead of a console")
 	sf := addServeFlags(fs)
 	fs.Parse(args)
@@ -125,6 +131,14 @@ func cmdCoordinator(args []string) error {
 		e.WLM.EnableScaling(func(context.Context) (engine.Runner, func(), error) {
 			return &engine.LocalRunner{N: *burstWorkers, Catalog: cat, Objects: objs, SpillDir: *tmp, Label: "scaling"}, func() {}, nil
 		}, *burst, 30*time.Second)
+		e.WLM.SetScalingMemory(*burstMem)
+		// Scaling clusters run in this process, so their memory is ours.
+		// Operator budgets count live data only; a soft heap limit makes
+		// the garbage collector keep the rest near it too. GOMEMLIMIT, if
+		// set, wins.
+		if os.Getenv("GOMEMLIMIT") == "" {
+			debug.SetMemoryLimit(*burstMem + coordinatorBaseMemory)
+		}
 	}
 	n, err := runner.Workers(context.Background())
 	if err != nil {

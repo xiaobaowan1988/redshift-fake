@@ -35,6 +35,13 @@ func DefaultQueues() []QueueConfig {
 	}
 }
 
+// DefaultScalingMemory is the memory shared by all concurrency-scaling
+// clusters when SetScalingMemory was not called.
+const DefaultScalingMemory = 1 << 30
+
+// scalingSlots is how many queries one scaling cluster runs at once.
+const scalingSlots = 4
+
 // ScalingFactory starts a transient cluster for concurrency scaling.
 type ScalingFactory func(ctx context.Context) (Runner, func(), error)
 
@@ -55,6 +62,7 @@ type WLM struct {
 	factory     ScalingFactory
 	maxClusters int
 	idle        time.Duration
+	scalingMem  int64 // memory of all scaling clusters together
 	clusters    []*burst
 	stop        chan struct{}
 	stopOnce    sync.Once
@@ -92,7 +100,29 @@ func (w *WLM) EnableScaling(f ScalingFactory, max int, idle time.Duration) {
 	w.scaleMu.Lock()
 	defer w.scaleMu.Unlock()
 	w.factory, w.maxClusters, w.idle = f, max, idle
+	if w.scalingMem == 0 {
+		w.scalingMem = DefaultScalingMemory
+	}
 	go w.reaper()
+}
+
+// SetScalingMemory sets the memory all concurrency-scaling clusters have
+// together. A query sent to a scaling cluster gets an equal share of it,
+// whatever the per-slot memory of the queue it overflowed from: those
+// queries run outside the queue's slots, so the queue's memory does not
+// account for them. This matters most when scaling clusters run inside
+// the coordinator process (rsf coordinator), where their memory is the
+// coordinator's own.
+func (w *WLM) SetScalingMemory(total int64) {
+	w.scaleMu.Lock()
+	defer w.scaleMu.Unlock()
+	w.scalingMem = total
+}
+
+// scalingBudget is the memory budget of one query on a scaling cluster.
+func (w *WLM) scalingBudget() int64 {
+	n := int64(max(1, w.maxClusters) * scalingSlots)
+	return max(w.scalingMem/n, 1<<20)
 }
 
 func (w *WLM) reaper() {
@@ -189,12 +219,12 @@ func (w *WLM) Admit(ctx context.Context, est float64, force string) (*Slot, erro
 	default:
 	}
 	if q.cfg.Scaling {
-		if r, rel, ok := w.burst(ctx); ok {
+		if r, rel, budget, ok := w.burst(ctx); ok {
 			q.mu.Lock()
 			q.admitted++
 			q.scaled++
 			q.mu.Unlock()
-			slot.Scaling, slot.release = r, rel
+			slot.Scaling, slot.release, slot.MemBudget = r, rel, budget
 			return slot, nil
 		}
 	}
@@ -227,11 +257,11 @@ func (w *WLM) Admit(ctx context.Context, est float64, force string) (*Slot, erro
 }
 
 // burst finds or starts a scaling cluster with spare capacity.
-func (w *WLM) burst(ctx context.Context) (Runner, func(), bool) {
+func (w *WLM) burst(ctx context.Context) (Runner, func(), int64, bool) {
 	w.scaleMu.Lock()
 	defer w.scaleMu.Unlock()
 	if w.factory == nil {
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
 	var c *burst
 	for _, x := range w.clusters {
@@ -242,13 +272,13 @@ func (w *WLM) burst(ctx context.Context) (Runner, func(), bool) {
 	}
 	if c == nil {
 		if len(w.clusters) >= w.maxClusters {
-			return nil, nil, false
+			return nil, nil, 0, false
 		}
 		r, shutdown, err := w.factory(ctx)
 		if err != nil {
-			return nil, nil, false
+			return nil, nil, 0, false
 		}
-		c = &burst{r: r, shutdown: shutdown, capacity: 4}
+		c = &burst{r: r, shutdown: shutdown, capacity: scalingSlots}
 		w.clusters = append(w.clusters, c)
 	}
 	c.busy++
@@ -257,7 +287,7 @@ func (w *WLM) burst(ctx context.Context) (Runner, func(), bool) {
 		c.busy--
 		c.lastUsed = time.Now()
 		w.scaleMu.Unlock()
-	}, true
+	}, w.scalingBudget(), true
 }
 
 // ScalingInfo describes active scaling clusters ("" if disabled).
@@ -271,7 +301,7 @@ func (w *WLM) ScalingInfo() string {
 	for _, c := range w.clusters {
 		busy += c.busy
 	}
-	return fmt.Sprintf("%d active clusters (max %d), %d running queries", len(w.clusters), w.maxClusters, busy)
+	return fmt.Sprintf("%d active clusters (max %d), %d running queries, %d MiB per query", len(w.clusters), w.maxClusters, busy, w.scalingBudget()>>20)
 }
 
 // ScalingClusters returns the number of active scaling clusters.

@@ -588,6 +588,11 @@ func (s *Session) runOnce(ctx context.Context, res *txView, sel *sql.Select, qi 
 	}
 	if s.Settings.MemBudget > 0 {
 		opts.MemBudget = s.Settings.MemBudget
+		if slot != nil && slot.Scaling != nil {
+			// A session setting may lower, not raise, the share of the
+			// scaling clusters' memory.
+			opts.MemBudget = min(opts.MemBudget, slot.MemBudget)
+		}
 	}
 	qi.MemBudget = opts.MemBudget
 	if s.Settings.Codegen {
