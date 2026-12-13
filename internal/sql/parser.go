@@ -324,6 +324,14 @@ func (p *parser) statement() (Stmt, error) {
 			if t.kind != tNumber {
 				return nil, p.errf("expected a percentage")
 			}
+			n, err := strconv.Atoi(t.text)
+			if err != nil || n < 0 || n > 100 {
+				return nil, p.errf("VACUUM threshold must be between 0 and 100 percent")
+			}
+			v.Threshold = n
+			if n == 0 {
+				v.Threshold = -1 // TO 0 PERCENT: skip the phase's check
+			}
 			if err := p.expectKw("percent"); err != nil {
 				return nil, err
 			}

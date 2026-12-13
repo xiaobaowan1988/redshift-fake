@@ -53,10 +53,10 @@ psql -h 127.0.0.1 -p 5439 -U admin -d dev
 | 2 | 1024 行向量批、SelectionVector、无分支过滤核、延迟物化、Push-based 流水线 + 线程池 morsel 并行 | `internal/vector` `internal/expr` `internal/exec` |
 | 3 | MPP：DISTKEY/EVEN/ALL 分布、按代价选择 co-located / 广播 / 单边或双边 Shuffle 的 Join、两阶段聚合（DISTINCT 聚合在 Worker 端先去重）；Worker 进程 + TCP 数据交换（独占连接池、有界队列反压） | `internal/plan/distribute.go` `internal/exec/exchange.go` `internal/cluster` |
 | 4 | 存算分离：不可变对象 + JSON Manifest；etcd 式元数据服务（CAS、TTL Lease）；目录指针 CAS 提交实现多表原子事务；Worker 租约注册，宕机后剔除重算 | `internal/storage` `internal/meta` `internal/catalog` `internal/cluster` |
-| 5 | 代码生成：Scan→Filter→Project→内连接探测→Agg 融合为一个 C 循环（GROUP BY 开放寻址哈希表，整数 / 浮点 / 字符串分组键，DISTINCT 聚合的去重集合；连接构建侧由解释器建表，生成代码用与引擎逐位一致的哈希函数直接探测），后台编译、按源码哈希缓存 `.so`，dlopen + cgo 调用 | `internal/codegen` |
-| 6 | CBO：ANALYZE（HyperLogLog NDV、等深直方图、空值率）、选择率估计、DP 连接重排；物化视图（含上卷改写）；结果缓存 | `internal/plan/cost.go` `internal/engine/mv.go` `internal/engine/dml.go` |
-| 7 | MVCC：删除向量（DELETE）、UPDATE = 打删除标记 + 追加；快照隔离事务（BEGIN/COMMIT/ROLLBACK），追加可 rebase、冲突时先提交者胜；VACUUM 合并重排 + 带宽限期的 GC | `internal/engine/txn.go` `internal/engine/dml.go` `internal/catalog` |
-| 8 | 溢写：Grace Hash Join、外排序、分区聚合；WLM 队列（短查询加速、按槽位分配内存）+ 并发扩展（临时集群直接读共享存储） | `internal/exec/spill.go` `internal/engine/wlm.go` |
+| 5 | 代码生成：Scan→Filter→Project→内连接探测→Agg 融合为一个 C 循环（GROUP BY 开放寻址哈希表，整数 / 浮点 / 字符串分组键，DISTINCT 聚合的去重集合；连接构建侧由解释器建表，生成代码用与引擎逐位一致的哈希函数直接探测），后台编译、按源码哈希缓存 `.so`（一次性命令退出前等编译完成，下次直接加载），dlopen + cgo 调用 | `internal/codegen` |
+| 6 | CBO：ANALYZE（HyperLogLog NDV、等深直方图、空值率、最常见值 MCV）、选择率估计、DP 连接重排；物化视图（含上卷改写）；结果缓存 | `internal/plan/cost.go` `internal/engine/mv.go` `internal/engine/dml.go` |
+| 7 | MVCC：删除向量（DELETE）、UPDATE = 打删除标记 + 追加；快照隔离事务（BEGIN/COMMIT/ROLLBACK），追加可 rebase、冲突时先提交者胜；VACUUM 按桶阈值（默认 95%，`TO n PERCENT`）合并重排 + 带宽限期的 GC | `internal/engine/txn.go` `internal/engine/dml.go` `internal/catalog` |
+| 8 | 溢写：Grace Hash Join、外排序、分区聚合；WLM 队列（短查询加速、按槽位分配内存）+ 并发扩展（临时集群直接读共享存储，进程内的扩展集群共用 `-scaling-mem` 内存池） | `internal/exec/spill.go` `internal/engine/wlm.go` |
 | 9 | 本地 LRU 块缓存（RMS 式冷热分层）；外部表 Parquet / CSV / Iceberg（Spectrum 式，行组统计参与剪枝）、COPY 入湖；Datashare 跨命名空间零拷贝只读共享 | `internal/storage/cache.go` `internal/format` `internal/catalog` |
 
 ## SQL 支持

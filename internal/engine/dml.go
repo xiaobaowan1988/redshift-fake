@@ -518,9 +518,59 @@ func (s *Session) update(ctx context.Context, st *sql.Update) (*types.Result, er
 
 // ---- VACUUM ----
 
-// vacuumTable rewrites files with deleted rows, and merges buckets made of
-// many small files (appends), re-sorting by the SORTKEY.
-func (s *Session) vacuumTable(ctx context.Context, tx *txState, name string) (int, int, error) {
+// DefaultVacuumThreshold is the VACUUM threshold when TO n PERCENT is not
+// given: a bucket at least this percent sorted, and with at least this
+// percent of its rows live, is left alone.
+const DefaultVacuumThreshold = 95
+
+// planBucket decides what VACUUM does to the files of one bucket.
+//
+// The largest file of a bucket is its sorted region: each write sorts its
+// own rows by the SORTKEY, and later appends land in further files. Rows
+// outside it are unsorted. A bucket is rewritten when it is less sorted
+// than the threshold (sort phase) or has fewer live rows than the
+// threshold (delete phase); DELETE ONLY and SORT ONLY run one phase, and a
+// DELETE ONLY rewrite takes only the files that have deleted rows. (DELETE
+// itself drops files whose rows are all deleted.) It returns the files to
+// rewrite.
+func planBucket(fs []catalog.DataFile, mode string, threshold int) []catalog.DataFile {
+	var total, deleted, largest int64
+	for _, f := range fs {
+		total += f.Rows
+		deleted += f.Deleted
+		largest = max(largest, f.Rows-f.Deleted)
+	}
+	live := total - deleted
+	thr := float64(threshold) / 100
+	needDelete := total > 0 && float64(live)/float64(total) < thr
+	needSort := len(fs) > 1 && live > 0 && float64(largest)/float64(live) < thr
+	switch mode {
+	case "delete only":
+		if needDelete {
+			var dirty []catalog.DataFile
+			for _, f := range fs {
+				if f.Deleted > 0 {
+					dirty = append(dirty, f)
+				}
+			}
+			return dirty
+		}
+	case "sort only", "recluster":
+		if needSort {
+			return fs
+		}
+	default: // full, reindex
+		if needDelete || needSort {
+			return fs
+		}
+	}
+	return nil
+}
+
+// vacuumTable reclaims deleted rows and re-sorts appended rows by the
+// SORTKEY, bucket by bucket, for the buckets past the threshold. It
+// returns how many files it removed and wrote.
+func (s *Session) vacuumTable(ctx context.Context, tx *txState, name, mode string, threshold int) (int, int, error) {
 	t, err := tx.table(ctx, name)
 	if err != nil {
 		return 0, 0, err
@@ -534,13 +584,7 @@ func (s *Session) vacuumTable(ctx context.Context, tx *txState, name string) (in
 	}
 	var victims []catalog.DataFile
 	for _, fs := range byBucket {
-		dirty := len(fs) > 1
-		for _, f := range fs {
-			dirty = dirty || f.Deleted > 0
-		}
-		if dirty {
-			victims = append(victims, fs...)
-		}
+		victims = append(victims, planBucket(fs, mode, threshold)...)
 	}
 	if len(victims) == 0 {
 		return 0, 0, nil
@@ -571,11 +615,18 @@ func (s *Session) vacuumTable(ctx context.Context, tx *txState, name string) (in
 	tx.removeFiles(t, m, rm)
 	m.Files = append(m.Files, files...)
 	t.change.Added = append(t.change.Added, files...)
-	return len(victims), len(files), tx.set(t, m)
+	return len(rm), len(files), tx.set(t, m)
 }
 
 func (s *Session) vacuum(ctx context.Context, st *sql.Vacuum) (*types.Result, error) {
 	var removed, added int
+	mode, threshold := st.Mode, st.Threshold
+	switch threshold {
+	case 0:
+		threshold = DefaultVacuumThreshold
+	case -1: // TO 0 PERCENT
+		threshold = 0
+	}
 	r, err := s.withTx(ctx, func(tx *txState) (*types.Result, error) {
 		names := []string{st.Table}
 		if st.Table == "" {
@@ -587,7 +638,7 @@ func (s *Session) vacuum(ctx context.Context, st *sql.Vacuum) (*types.Result, er
 			}
 		}
 		for _, n := range names {
-			r, a, err := s.vacuumTable(ctx, tx, n)
+			r, a, err := s.vacuumTable(ctx, tx, n, mode, threshold)
 			if err != nil {
 				return nil, err
 			}

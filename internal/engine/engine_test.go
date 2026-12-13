@@ -261,6 +261,82 @@ func TestAnalyzeMostCommonValues(t *testing.T) {
 	}
 }
 
+// TestVacuumThresholds checks that VACUUM leaves buckets alone that are
+// sorted and live enough, and honours TO n PERCENT and its modes.
+func TestVacuumThresholds(t *testing.T) {
+	f := newFixture(t, 2)
+	f.exec(`SET result_cache = off`)
+	f.exec(`CREATE TABLE vt (id bigint, v bigint) DISTKEY(id) SORTKEY(id)`)
+	f.exec(`INSERT INTO vt SELECT g, g % 97 FROM generate_series(1, 32000) g`)
+	vacuum := func(q string) (removed, added int) {
+		t.Helper()
+		msg := f.exec(q).Message
+		if _, err := fmt.Sscanf(msg, "VACUUM: rewrote %d files into %d", &removed, &added); err != nil {
+			t.Fatalf("%s: %q", q, msg)
+		}
+		return
+	}
+	check := func(want int64) {
+		t.Helper()
+		r := f.exec(`SELECT count(*) FROM vt`)
+		if r.Rows[0][0].I != want {
+			t.Fatalf("count %d, want %d", r.Rows[0][0].I, want)
+		}
+	}
+	// 2% deleted: under the default 95 percent, nothing to do.
+	f.exec(`DELETE FROM vt WHERE id % 50 = 0`)
+	if r, _ := vacuum(`VACUUM vt`); r != 0 {
+		t.Fatalf("VACUUM rewrote %d files of a 98%% live table", r)
+	}
+	if r, _ := vacuum(`VACUUM SORT ONLY vt TO 100 PERCENT`); r != 0 {
+		t.Fatalf("SORT ONLY rewrote %d files of a sorted table", r)
+	}
+	if r, _ := vacuum(`VACUUM DELETE ONLY vt TO 100 PERCENT`); r == 0 {
+		t.Fatal("TO 100 PERCENT left deleted rows")
+	}
+	check(31360)
+	if r, _ := vacuum(`VACUUM DELETE ONLY vt TO 100 PERCENT`); r != 0 {
+		t.Fatalf("second VACUUM rewrote %d files", r)
+	}
+
+	// 10% more deleted (3200 rows): past the default threshold.
+	f.exec(`DELETE FROM vt WHERE id % 10 = 1`)
+	if r, _ := vacuum(`VACUUM DELETE ONLY vt`); r == 0 {
+		t.Fatal("VACUUM DELETE ONLY left 10% deleted rows")
+	}
+	check(28160)
+
+	// A small append keeps the table over 95% sorted; a large one does not.
+	f.exec(`INSERT INTO vt SELECT g, 0 FROM generate_series(40001, 40100) g`)
+	if r, _ := vacuum(`VACUUM SORT ONLY vt`); r != 0 {
+		t.Fatalf("SORT ONLY rewrote %d files for a 0.4%% append", r)
+	}
+	f.exec(`INSERT INTO vt SELECT g, 0 FROM generate_series(50001, 55000) g`)
+	if r, a := vacuum(`VACUUM SORT ONLY vt`); r == 0 || a == 0 {
+		t.Fatalf("SORT ONLY rewrote %d files into %d after a 15%% append", r, a)
+	}
+	check(28160 + 100 + 5000)
+
+	// Half deleted, unsorted appends: TO 0 PERCENT still does nothing,
+	// a plain VACUUM does both phases.
+	f.exec(`INSERT INTO vt SELECT g, 0 FROM generate_series(60001, 66000) g`)
+	f.exec(`DELETE FROM vt WHERE id % 2 = 0`)
+	if r, _ := vacuum(`VACUUM vt TO 0 PERCENT`); r != 0 {
+		t.Fatalf("TO 0 PERCENT rewrote %d files", r)
+	}
+	want := f.exec(`SELECT count(*) FROM vt`).Rows[0][0].I
+	if r, _ := vacuum(`VACUUM vt`); r == 0 {
+		t.Fatal("VACUUM left a half-deleted table")
+	}
+	if r, _ := vacuum(`VACUUM vt TO 100 PERCENT`); r != 0 {
+		t.Fatalf("VACUUM after a full VACUUM rewrote %d files", r)
+	}
+	check(want)
+	if _, err := f.s.Query(context.Background(), `VACUUM vt TO 101 PERCENT`); err == nil {
+		t.Fatal("TO 101 PERCENT accepted")
+	}
+}
+
 func TestAnalyzeAndQueries(t *testing.T) {
 	f := newFixture(t, 4)
 	f.exec(`ANALYZE`)

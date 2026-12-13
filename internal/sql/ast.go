@@ -531,8 +531,9 @@ type Update struct {
 }
 
 type Vacuum struct {
-	Table string
-	Mode  string // full, sort only, delete only, reindex, recluster
+	Table     string
+	Mode      string // full, sort only, delete only, reindex, recluster
+	Threshold int    // TO n PERCENT; 0 = default (95)
 }
 
 type Analyze struct{ Table string }
