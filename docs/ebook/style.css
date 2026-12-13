@@ -1,0 +1,13 @@
+body { line-height: 1.7; text-align: justify; }
+h1 { font-size: 1.5em; margin: 1.2em 0 0.8em; page-break-before: always; }
+h2 { font-size: 1.2em; margin: 1.4em 0 0.6em; border-bottom: 1px solid #888; padding-bottom: 0.2em; }
+h3 { font-size: 1.05em; margin: 1.2em 0 0.4em; }
+p { margin: 0.5em 0; }
+pre { white-space: pre-wrap; word-wrap: break-word; font-size: 0.85em; line-height: 1.45;
+      border: 1px solid #aaa; padding: 0.5em; margin: 0.8em 0; }
+code { font-size: 0.9em; }
+blockquote { margin: 0.8em 1em; padding-left: 0.8em; border-left: 3px solid #888; }
+table { border-collapse: collapse; margin: 0.8em 0; font-size: 0.9em; }
+th, td { border: 1px solid #888; padding: 0.25em 0.4em; }
+strong { font-weight: bold; }
+.key { border: 1px solid #555; padding: 0.4em 0.7em; margin: 1em 0; }
