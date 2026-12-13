@@ -213,7 +213,7 @@ func (e *Engine) copySources(path string) ([]func() (io.ReadCloser, error), []st
 			}
 		}
 	}
-	prefix := strings.TrimPrefix(strings.TrimPrefix(path, "s3://"), "/")
+	prefix := format.ObjectKey(path)
 	objs, err := e.Cat.Objects.List(prefix)
 	if err != nil {
 		return nil, nil, err

@@ -86,7 +86,7 @@ func TestExternalTables(t *testing.T) {
 		}
 	}
 	cols := `(ev_id BIGINT, ev_cust BIGINT, ev_kind VARCHAR, ev_value DOUBLE, ev_day INT)`
-	f.exec(`CREATE EXTERNAL TABLE events ` + cols + ` STORED AS PARQUET LOCATION 'lake/events/'`)
+	f.exec(`CREATE EXTERNAL TABLE events ` + cols + ` STORED AS PARQUET LOCATION 's3://lake/events/'`)
 	f.exec(`CREATE EXTERNAL TABLE events_csv ` + cols + ` STORED AS CSV LOCATION 'lake/events_csv/' WITH HEADER`)
 	f.tables["events"] = &rowstore.Table{Schema: eventsSchema, Rows: all}
 	f.tables["events_csv"] = &rowstore.Table{Schema: eventsSchema, Rows: all}
@@ -356,7 +356,7 @@ func TestIcebergDeletesAndEvolution(t *testing.T) {
 	if err := format.WriteIcebergTable(f.l.Objects, "lake/evo", loc, format.IcebergFields(&eventsSchema), snaps, true); err != nil {
 		t.Fatal(err)
 	}
-	f.exec(`CREATE EXTERNAL TABLE evo (ev_id BIGINT, ev_cust BIGINT, kind VARCHAR, amount DOUBLE, ev_day INT) STORED AS ICEBERG LOCATION 'lake/evo/'`)
+	f.exec(`CREATE EXTERNAL TABLE evo (ev_id BIGINT, ev_cust BIGINT, kind VARCHAR, amount DOUBLE, ev_day INT) STORED AS ICEBERG LOCATION 's3://lake/evo/'`)
 	var live [][]types.Value
 	for _, r := range append(append([][]types.Value(nil), rowsA...), rowsB...) {
 		if !gone[r[0].I] && (r[1].Null || r[1].I < 1 || r[1].I > 3) {

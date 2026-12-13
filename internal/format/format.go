@@ -95,14 +95,21 @@ func Open(objs storage.ObjectStore, key, name string, schema *types.Schema, opts
 	return r, nil
 }
 
+// ObjectKey maps an s3:// URI (or a plain key prefix) to an object store
+// key: the object store stands in for S3, so "s3://bucket/p/" is the key
+// prefix "bucket/p/", as for COPY and UNLOAD.
+func ObjectKey(location string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(location, "s3://"), "/")
+}
+
 // ListFiles lists the data files of an external table location (a key
-// prefix), filtered by extension for the format. Iceberg tables are
-// resolved through their metadata instead.
+// prefix or s3:// URI), filtered by extension for the format. Iceberg
+// tables are resolved through their metadata instead.
 func ListFiles(objs storage.ObjectStore, location, name string) ([]storage.ObjectInfo, error) {
 	if strings.EqualFold(name, "iceberg") {
 		return icebergFiles(objs, location)
 	}
-	prefix := strings.TrimPrefix(location, "/")
+	prefix := ObjectKey(location)
 	all, err := objs.List(prefix)
 	if err != nil {
 		return nil, err

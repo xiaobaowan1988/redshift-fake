@@ -146,7 +146,7 @@ type icebergEntry struct {
 // location: its data files with their deleted positions, and the field
 // ids of schema's columns (when schema is given).
 func icebergTable(objs storage.ObjectStore, location string, schema *types.Schema) ([]LakeFile, error) {
-	root := strings.TrimSuffix(strings.TrimPrefix(location, "/"), "/")
+	root := strings.TrimSuffix(ObjectKey(location), "/")
 	metaKey, err := icebergMetadataKey(objs, root)
 	if err != nil {
 		return nil, err

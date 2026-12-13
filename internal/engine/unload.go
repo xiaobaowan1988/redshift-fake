@@ -133,7 +133,7 @@ func (s *Session) unload(ctx context.Context, st *sql.Unload) (*types.Result, er
 
 func (s *Session) writeUnloadFile(prefix, dir, name string, data []byte) error {
 	if strings.HasPrefix(prefix, "s3://") {
-		key := strings.TrimPrefix(strings.TrimPrefix(prefix, "s3://"), "/")
+		key := format.ObjectKey(prefix)
 		if dir != "" {
 			// partitions: <prefix>/col=v/<name> (the prefix's last part
 			// stays a file name prefix)
