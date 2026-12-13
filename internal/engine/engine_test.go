@@ -217,6 +217,50 @@ func TestQueriesMatchReference(t *testing.T) {
 	}
 }
 
+// TestAnalyzeMostCommonValues checks that ANALYZE keeps the most common
+// values of skewed columns, so an equality on a rare or a hot value is not
+// estimated as one value in NDV.
+func TestAnalyzeMostCommonValues(t *testing.T) {
+	f := newFixture(t, 3)
+	f.exec(`CREATE TABLE skew (id bigint, vip bigint, home varchar(10), code bigint)`)
+	// vip: 0.1% ones. home: north is 1 in 300, the rest east/west.
+	// code: half the rows are 7, the other half all distinct.
+	f.exec(`INSERT INTO skew SELECT g,
+		CASE WHEN g % 1000 = 0 THEN 1 ELSE 0 END,
+		CASE WHEN g % 300 = 0 THEN 'north' WHEN g % 2 = 0 THEN 'east' ELSE 'west' END,
+		CASE WHEN g % 2 = 0 THEN 7 ELSE g END
+		FROM generate_series(1, 60000) g`)
+	f.exec(`ANALYZE skew`)
+	est := func(where string) float64 {
+		t.Helper()
+		plan := f.exec(`EXPLAIN SELECT id FROM skew WHERE ` + where).Format()
+		i := strings.LastIndex(plan, "est rows=")
+		if i < 0 {
+			t.Fatalf("no estimate:\n%s", plan)
+		}
+		var n float64
+		fmt.Sscanf(plan[i+len("est rows="):], "%g", &n)
+		return n
+	}
+	actual := func(where string) float64 {
+		t.Helper()
+		return float64(f.exec(`SELECT count(*) FROM skew WHERE ` + where).Rows[0][0].I)
+	}
+	for _, where := range []string{
+		`vip = 1`, `vip = 0`, `vip <> 1`,
+		`home = 'north'`, `home = 'east'`, `home IN ('north', 'west')`, `home NOT IN ('north')`,
+		`code = 7`, `code = 12345`, `code <> 7`,
+	} {
+		e, a := est(where), actual(where)
+		if a == 0 {
+			a = 1
+		}
+		if r := e / a; r < 0.7 || r > 1.4 {
+			t.Errorf("%s: estimated %.0f rows, actual %.0f", where, e, a)
+		}
+	}
+}
+
 func TestAnalyzeAndQueries(t *testing.T) {
 	f := newFixture(t, 4)
 	f.exec(`ANALYZE`)

@@ -68,9 +68,16 @@ func (b *builder) selectivity(e *expr.Expr) float64 {
 	case e.Kind == expr.KIn:
 		if a := e.Args[0]; a.Kind == expr.KCol {
 			if st := b.colStats(a.Col); st != nil && st.NDV > 0 {
-				s := float64(len(e.Args)-1) / st.NDV
+				var s float64
+				for _, x := range e.Args[1:] {
+					if x.Kind == expr.KConst && !x.Val.Null {
+						s += eqSelectivity(st, x.Val)
+					} else {
+						s += (1 - st.NullFrac) / st.NDV
+					}
+				}
 				if e.Neg {
-					s = 1 - s
+					s = 1 - st.NullFrac - s
 				}
 				return clamp(s)
 			}
@@ -107,15 +114,12 @@ func (b *builder) cmpSelectivity(col int, op expr.Op, v types.Value) float64 {
 	nonNull := 1 - st.NullFrac
 	switch op {
 	case expr.Eq:
-		if st.NDV <= 0 || outside(st, v) {
-			return 1e-6
-		}
-		return clamp(nonNull / st.NDV)
+		return clamp(eqSelectivity(st, v))
 	case expr.Ne:
 		if st.NDV <= 0 {
 			return nonNull
 		}
-		return clamp(nonNull * (1 - 1/st.NDV))
+		return clamp(nonNull - eqSelectivity(st, v))
 	}
 	frac := fractionBelow(st, v) // P(x < v)
 	switch op {
@@ -124,6 +128,33 @@ func (b *builder) cmpSelectivity(col int, op expr.Op, v types.Value) float64 {
 	default:
 		return clamp(nonNull * (1 - frac))
 	}
+}
+
+// eqSelectivity is the fraction of rows equal to v: a most common value's
+// own frequency, or else an even share of the rows and distinct values
+// the most common values leave.
+func eqSelectivity(st *catalog.ColStats, v types.Value) float64 {
+	if st.NDV <= 0 || outside(st, v) {
+		return 1e-6
+	}
+	nonNull := 1 - st.NullFrac
+	if len(st.MCV) == 0 {
+		return nonNull / st.NDV
+	}
+	rest, least := nonNull, 1.0
+	for i, m := range st.MCV {
+		if types.Compare(m, v) == 0 {
+			return st.MCVFreq[i]
+		}
+		rest -= st.MCVFreq[i]
+		least = math.Min(least, st.MCVFreq[i])
+	}
+	others := st.NDV - float64(len(st.MCV))
+	if others < 1 {
+		// Every value was a most common one: v is (nearly) absent.
+		return 1e-6
+	}
+	return math.Min(math.Max(rest, 0)/others, least)
 }
 
 func outside(st *catalog.ColStats, v types.Value) bool {

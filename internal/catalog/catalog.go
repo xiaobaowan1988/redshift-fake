@@ -139,6 +139,11 @@ type ColStats struct {
 	Max      types.Value   `json:"max"`
 	Hist     []types.Value `json:"hist,omitempty"` // equi-depth bucket bounds
 	AvgWidth float64       `json:"avg_width"`
+	// MCV are the column's most common values, most frequent first, and
+	// MCVFreq the fraction of all rows (nulls included) holding each.
+	// Values not listed share what is left evenly.
+	MCV     []types.Value `json:"mcv,omitempty"`
+	MCVFreq []float64     `json:"mcv_freq,omitempty"`
 }
 
 // TableStats are table statistics gathered by ANALYZE.

@@ -680,6 +680,7 @@ type colAcc struct {
 	max    types.Value
 	width  int64
 	sample []types.Value
+	wts    []float64 // rows each merged sample value stands for
 	seen   int64
 	rng    *rand.Rand
 }
@@ -719,6 +720,70 @@ func (a *colAcc) add(v *vector.Vector, sel []int32, cnt int) {
 			a.sample[j] = val
 		}
 	}
+}
+
+// weighted sorts sample values together with their weights.
+type weighted struct {
+	v []types.Value
+	w []float64
+}
+
+func (s weighted) Len() int           { return len(s.v) }
+func (s weighted) Less(i, j int) bool { return types.Compare(s.v[i], s.v[j]) < 0 }
+func (s weighted) Swap(i, j int) {
+	s.v[i], s.v[j] = s.v[j], s.v[i]
+	s.w[i], s.w[j] = s.w[j], s.w[i]
+}
+
+// maxMCV is how many most common values ANALYZE keeps per column.
+const maxMCV = 10
+
+// mostCommon picks the values of a sorted, weighted sample that are
+// clearly more frequent than average: seen at least twice, and at least
+// 1.25 times as often as one value would be if all ndv were equally
+// common. A column with few distinct values keeps them all. Frequencies
+// are fractions of all rows.
+func mostCommon(sorted []types.Value, wts []float64, ndv, rows float64) ([]types.Value, []float64) {
+	if rows <= 0 || len(sorted) == 0 {
+		return nil, nil
+	}
+	var total float64
+	for _, w := range wts {
+		total += w
+	}
+	type run struct {
+		v types.Value
+		n int
+		w float64
+	}
+	var runs []run
+	for i, v := range sorted {
+		if len(runs) > 0 && types.Compare(runs[len(runs)-1].v, v) == 0 {
+			runs[len(runs)-1].n++
+			runs[len(runs)-1].w += wts[i]
+			continue
+		}
+		runs = append(runs, run{v: v, n: 1, w: wts[i]})
+	}
+	all := ndv <= maxMCV && len(runs) <= maxMCV
+	avg := total / math.Max(ndv, 1)
+	var keep []run
+	for _, r := range runs {
+		if all || (r.n >= 2 && r.w >= 1.25*avg) {
+			keep = append(keep, r)
+		}
+	}
+	sort.SliceStable(keep, func(i, j int) bool { return keep[i].w > keep[j].w })
+	if len(keep) > maxMCV {
+		keep = keep[:maxMCV]
+	}
+	var vals []types.Value
+	var freqs []float64
+	for _, r := range keep {
+		vals = append(vals, r.v)
+		freqs = append(freqs, r.w/rows)
+	}
+	return vals, freqs
 }
 
 func (s *Session) analyze(ctx context.Context, st *sql.Analyze) (*types.Result, error) {
@@ -793,6 +858,15 @@ func (s *Session) analyzeTable(ctx context.Context, tx *txState, name string) er
 			if l.max.Type != types.Unknown && (a.max.Type == types.Unknown || types.Compare(l.max, a.max) > 0) {
 				a.max = l.max
 			}
+			// Each file's reservoir stands for that file's rows: weigh
+			// its values so a small file does not count as much as a
+			// large one.
+			if len(l.sample) > 0 {
+				w := float64(l.seen) / float64(len(l.sample))
+				for range l.sample {
+					a.wts = append(a.wts, w)
+				}
+			}
 			a.sample = append(a.sample, l.sample...)
 		}
 		return nil
@@ -815,7 +889,8 @@ func (s *Session) analyzeTable(ctx context.Context, tx *txState, name string) er
 			cs.AvgWidth = float64(a.width) / float64(a.seen)
 		}
 		if len(a.sample) > 0 {
-			sort.Slice(a.sample, func(i, j int) bool { return types.Compare(a.sample[i], a.sample[j]) < 0 })
+			sort.Sort(weighted{a.sample, a.wts})
+			cs.MCV, cs.MCVFreq = mostCommon(a.sample, a.wts, cs.NDV, float64(a.n))
 			const nb = 32
 			for k := 0; k <= nb; k++ {
 				i := min(len(a.sample)-1, k*(len(a.sample)-1)/nb)
