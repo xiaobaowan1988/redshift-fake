@@ -101,6 +101,20 @@ func (e *Engine) Close() {
 		<-e.bgDone
 	}
 	e.WLM.Close()
+	flushCodegen(e.Codegen)
+}
+
+// codegenFlushTimeout bounds how long closing waits for native kernels
+// still compiling in the background.
+const codegenFlushTimeout = 10 * time.Second
+
+// flushCodegen lets compilations in progress finish so that their kernels
+// reach the on-disk cache: without it, a process that ran one query and
+// exited (rsf sql -e) never cached anything and recompiled every run.
+func flushCodegen(c exec.CodegenRunner) {
+	if f, ok := c.(interface{ Flush(time.Duration) bool }); ok {
+		f.Flush(codegenFlushTimeout)
+	}
 }
 
 func (e *Engine) newQueryID() string {

@@ -180,6 +180,10 @@ func (w *Worker) Close() {
 	}
 	w.mu.Unlock()
 	w.shutdown()
+	// Let kernels still compiling reach the on-disk cache.
+	if f, ok := w.cfg.Codegen.(interface{ Flush(time.Duration) bool }); ok {
+		f.Flush(10 * time.Second)
+	}
 }
 
 // Kill stops the worker abruptly: connections drop and the lease is left

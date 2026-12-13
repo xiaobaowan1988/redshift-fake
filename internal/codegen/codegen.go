@@ -144,7 +144,42 @@ func New(dir string) *Compiler {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil
 	}
+	removeStaleTemps(dir, staleTempAge)
 	return &Compiler{Dir: dir, CC: cc, kernels: map[string]*entry{}}
+}
+
+// staleTempAge is how old a leftover partial library must be before it is
+// removed: other processes sharing the cache directory may be compiling
+// into their own temporary files right now.
+const staleTempAge = 10 * time.Minute
+
+// removeStaleTemps deletes partial libraries (k<key>.so.<pid>.tmp) left by
+// processes that exited while compiling.
+func removeStaleTemps(dir string, age time.Duration) {
+	tmps, _ := filepath.Glob(filepath.Join(dir, "k*.so.*.tmp"))
+	for _, t := range tmps {
+		if st, err := os.Stat(t); err == nil && time.Since(st.ModTime()) > age {
+			os.Remove(t)
+		}
+	}
+}
+
+// Flush waits up to timeout for compilations in progress, so that a
+// process about to exit (a one-shot `rsf sql -e`) still stores the kernels
+// it started compiling in the on-disk cache for the next run. It reports
+// whether all of them finished.
+func (c *Compiler) Flush(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		c.Ready()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // Lookup implements exec.CodegenRunner.
@@ -164,6 +199,17 @@ func (c *Compiler) Lookup(agg any) rexec.Kernel {
 	if !ok {
 		e = &entry{done: make(chan struct{})}
 		c.kernels[key] = e
+		if _, err := os.Stat(c.libPath(key)); err == nil {
+			// Compiled by an earlier process: loading it takes
+			// milliseconds, so this query can use it already.
+			c.mu.Unlock()
+			e.k, e.err = c.build(key, g)
+			close(e.done)
+			if e.err != nil {
+				return nil
+			}
+			return e.k
+		}
 		go func() {
 			e.k, e.err = c.build(key, g)
 			close(e.done)
@@ -200,8 +246,10 @@ func (c *Compiler) Ready() {
 	}
 }
 
+func (c *Compiler) libPath(key string) string { return filepath.Join(c.Dir, "k"+key+".so") }
+
 func (c *Compiler) build(key string, g *Generated) (*kernel, error) {
-	so := filepath.Join(c.Dir, "k"+key+".so")
+	so := c.libPath(key)
 	if _, err := os.Stat(so); err != nil {
 		src := filepath.Join(c.Dir, "k"+key+".c")
 		if err := os.WriteFile(src, []byte(g.Source), 0o644); err != nil {
@@ -210,9 +258,11 @@ func (c *Compiler) build(key string, g *Generated) (*kernel, error) {
 		tmp := fmt.Sprintf("%s.%d.tmp", so, os.Getpid())
 		out, err := exec.Command(c.CC, "-O3", "-fwrapv", "-fno-math-errno", "-shared", "-fPIC", "-o", tmp, src, "-lm").CombinedOutput()
 		if err != nil {
+			os.Remove(tmp)
 			return nil, fmt.Errorf("cc: %v: %s", err, out)
 		}
 		if err := os.Rename(tmp, so); err != nil {
+			os.Remove(tmp)
 			return nil, err
 		}
 		c.mu.Lock()

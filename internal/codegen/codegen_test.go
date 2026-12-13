@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,5 +168,70 @@ func TestCodegenMatchesInterpreter(t *testing.T) {
 	}
 	if c2.Compiles != 0 || !s.Last.Stats.CodegenUsed {
 		t.Fatalf("expected a compile-cache hit, compiles=%d", c2.Compiles)
+	}
+}
+
+// A process that runs one query and exits (rsf sql -e) must still leave
+// the kernel it started compiling in the on-disk cache, and partial
+// libraries left by crashed processes are cleaned up.
+func TestCompileCacheSurvivesShortProcesses(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "kdeadbeef.so.12345.tmp")
+	fresh := filepath.Join(dir, "kcafe.so.12346.tmp")
+	for _, f := range []string{stale, fresh} {
+		if err := os.WriteFile(f, []byte("partial"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	c := New(dir)
+	if c == nil {
+		t.Skip("no C compiler")
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale partial library not removed: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("recent partial library (another process compiling?) removed: %v", err)
+	}
+	run := func(c *Compiler) bool {
+		l, err := engine.NewLocal(engine.LocalOptions{Dir: filepath.Join(dir, "eng"), Workers: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Codegen = c
+		ctx := context.Background()
+		s := l.NewSession()
+		s.Settings.ResultCache = false
+		if _, err := s.Execute(ctx, `CREATE TABLE IF NOT EXISTS g (a BIGINT, b DOUBLE)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Load(ctx, "g", [][]types.Value{{types.IntValue(1), types.FloatValue(2)}}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := s.Query(ctx, `EXPLAIN ANALYZE SELECT a, sum(b * 3) FROM g WHERE b > 0 GROUP BY a`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		used := strings.Contains(fmt.Sprint(r.Rows), "codegen_used=true")
+		l.Close() // the process would exit here
+		return used
+	}
+	if run(c) {
+		t.Fatal("first run should interpret while compiling in the background")
+	}
+	if libs, _ := filepath.Glob(filepath.Join(dir, "k*.so")); len(libs) == 0 {
+		t.Fatal("closing the engine did not wait for the compilation in progress")
+	}
+	// A new process (new compiler) finds the cached library.
+	c2 := New(dir) // Wait = 0: nothing to wait for, the library is on disk
+	if !run(c2) {
+		t.Fatal("second process did not use the cached kernel")
+	}
+	if c2.Compiles != 0 {
+		t.Fatalf("second process recompiled (%d compiles)", c2.Compiles)
 	}
 }
